@@ -1,6 +1,7 @@
 //! Run ledger and cross-turn context: exact step rebuilds, precise
 //! credential scrubbing, work logs, interrupted runs, and history replay.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1193,6 +1194,7 @@ async fn turn_messages_follow_the_request_through_steering_and_summaries() {
                 context_window_tokens: 120,
                 summary_error: None,
                 request_index: Some(0),
+                history_compacted: true,
             },
         )
         .await
@@ -1597,4 +1599,561 @@ async fn deleted_archived_and_moved_threads_release_their_tool_state() {
     .await;
     command("delete", ControlCommandKindV1::ThreadDelete, json!({})).await;
     assert_eq!(released(), ["thread-probe"; 3]);
+}
+
+/// The per-turn context message a turn's request is sent with.
+fn turn_context_text(detail: &str) -> String {
+    format!(
+        "Context for this turn, captured when it started (re-check git state before relying on it):\n{detail}"
+    )
+}
+
+const HISTORY_SUMMARY: &str = "Summary of the earlier conversation (older turns were condensed to save context; re-run tools if you need exact output):\n- asked an old question";
+
+fn compaction(request_index: usize, history_compacted: bool) -> milim_agents::ContextCompaction {
+    milim_agents::ContextCompaction {
+        elided_tool_results: 0,
+        summarized_messages: 3,
+        estimated_tokens_before: 100,
+        estimated_tokens_after: 10,
+        context_window_tokens: 120,
+        summary_error: None,
+        request_index: Some(request_index),
+        history_compacted,
+    }
+}
+
+/// A thread with one earlier turn and the turn of `run-1`, whose run
+/// summarized the earlier turn before its request, answered, and was
+/// followed by another user turn. Returns the run's last request.
+async fn thread_with_compacted_history() -> (Arc<RunManager>, Vec<ChatMessage>) {
+    let (manager, state) = manager_with_thread("test-echo").await;
+    put_run(&manager.store, "thread-fixture", "run-0", "completed", None);
+    put_run(&manager.store, "thread-fixture", "run-1", "running", None);
+    put_run(&manager.store, "thread-fixture", "run-2", "running", None);
+    project(
+        &manager,
+        "run-0",
+        json!({"id": "user-0", "role": "user", "content": "old question", "runId": "run-0"}),
+    );
+    project(
+        &manager,
+        "run-0",
+        json!({
+            "id": "assistant-0", "role": "assistant", "content": "old answer", "runId": "run-0",
+            "turnContext": turn_context_text("turn 0"),
+        }),
+    );
+    project(
+        &manager,
+        "run-1",
+        json!({"id": "user-1", "role": "user", "content": "Fix the bug", "runId": "run-1"}),
+    );
+    let journal = RunJournal::new(
+        manager.store.clone(),
+        state.privacy.clone(),
+        PrivacyMode::Off,
+        "thread-fixture",
+        "run-1",
+    );
+    // What a run sends first: the system prompt, the thread, and this turn's
+    // context right before its request.
+    let mut sent = vec![ChatMessage::text("system", "base prompt")];
+    sent.extend(control_chat_messages(&manager.store, "thread-fixture", &AGENT_TARGET).unwrap());
+    let texts = sent
+        .iter()
+        .map(ChatMessage::text_content)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        [
+            "base prompt",
+            turn_context_text("turn 0").as_str(),
+            "old question",
+            "old answer",
+            "Fix the bug"
+        ]
+    );
+    sent.insert(4, ChatMessage::text("system", turn_context_text("turn 1")));
+    commit_first_step(&journal, sent).await;
+    // The provider rejected that as too long, so the run summarized the
+    // history and sent the request again.
+    let compacted = vec![
+        ChatMessage::text("system", "base prompt"),
+        ChatMessage::text("system", HISTORY_SUMMARY),
+        ChatMessage::text("system", turn_context_text("turn 1")),
+        ChatMessage::text("user", "Fix the bug"),
+    ];
+    journal
+        .commit_context_compaction(1, &compaction(3, true))
+        .await
+        .unwrap();
+    journal
+        .commit_model_request(1, &request(compacted.clone()))
+        .await
+        .unwrap();
+    journal
+        .commit_model_response(1, "Fixed.", "", &[], "stop", Usage::default(), None)
+        .await
+        .unwrap();
+    journal.commit_turn_messages("").unwrap();
+    project(
+        &manager,
+        "run-1",
+        json!({
+            "id": "assistant-1", "role": "assistant", "content": "Fixed.", "runId": "run-1",
+            "turnContext": turn_context_text("turn 1"),
+        }),
+    );
+    project(
+        &manager,
+        "run-2",
+        json!({"id": "user-2", "role": "user", "content": "and the tests?", "runId": "run-2"}),
+    );
+    (manager, compacted)
+}
+
+fn replayed_texts(manager: &RunManager, target: &ReplayTarget<'_>) -> Vec<String> {
+    control_chat_messages(&manager.store, "thread-fixture", target)
+        .unwrap()
+        .iter()
+        .map(ChatMessage::text_content)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_run_that_compacts_earlier_turns_records_the_history_for_later_turns() {
+    let (manager, compacted) = thread_with_compacted_history().await;
+    let turn = super::turn_messages(&manager.store, "run-1")
+        .unwrap()
+        .unwrap();
+    let history = turn.history.expect("the compacted history is recorded");
+    assert_eq!(history.rows.request_id, "user-1");
+    assert_eq!(history.rows.rows, 2);
+    // The request's own context replays from the timeline, not from here.
+    assert_eq!(
+        history
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>(),
+        [HISTORY_SUMMARY]
+    );
+
+    // The next turn starts from the run's last request, byte for byte, then
+    // the run's answer and the new request.
+    let replayed = control_chat_messages(&manager.store, "thread-fixture", &AGENT_TARGET).unwrap();
+    assert_eq!(
+        serde_json::to_value(&replayed[..3]).unwrap(),
+        serde_json::to_value(&compacted[1..]).unwrap()
+    );
+    assert_eq!(
+        replayed[3..]
+            .iter()
+            .map(|message| (message.role.as_str(), message.text_content()))
+            .collect::<Vec<_>>(),
+        [
+            ("assistant", "Fixed.".to_string()),
+            ("user", "and the tests?".to_string())
+        ]
+    );
+
+    // The checkpoint is replay state: the transcript still holds every
+    // message, and none was added.
+    let rows = manager
+        .store
+        .control_projected_messages("thread-fixture")
+        .unwrap()
+        .into_iter()
+        .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["content"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "old question",
+            "old answer",
+            "Fix the bug",
+            "Fixed.",
+            "and the tests?"
+        ]
+    );
+    assert!(rows.iter().all(|row| row.get("compaction").is_none()));
+
+    // Another model still starts from the summary; a request without tools
+    // replays no run's own messages, so it gets the thread as it is.
+    let switched = replayed_texts(
+        &manager,
+        &ReplayTarget {
+            model: "another-model",
+            ..AGENT_TARGET
+        },
+    );
+    assert_eq!(switched[0], HISTORY_SUMMARY);
+    let chat = replayed_texts(
+        &manager,
+        &ReplayTarget {
+            tools: false,
+            ..AGENT_TARGET
+        },
+    );
+    assert!(!chat.contains(&HISTORY_SUMMARY.to_string()));
+    assert!(chat.contains(&"old question".to_string()));
+
+    // Deleting a later message leaves the history before the request as it
+    // was, so the checkpoint still stands.
+    delete_row(&manager, "user-2");
+    assert_eq!(
+        replayed_texts(&manager, &AGENT_TARGET),
+        [HISTORY_SUMMARY, "Fix the bug", "Fixed."]
+    );
+}
+
+/// Take a message out of the fixture thread's timeline, as `message.delete`
+/// and regenerate do.
+fn delete_row(manager: &RunManager, id: &str) {
+    manager
+        .persist_and_emit(
+            "thread-fixture",
+            None,
+            "message_deleted",
+            json!({ "message_id": id }),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_history_checkpoint_gives_way_when_the_timeline_before_it_changes() {
+    // Deleting a message the checkpoint stands for: what is left replays as
+    // it is. The summary still describes the deleted message, so it goes.
+    let (manager, _) = thread_with_compacted_history().await;
+    delete_row(&manager, "assistant-0");
+    let texts = replayed_texts(&manager, &AGENT_TARGET);
+    assert_eq!(
+        texts,
+        [
+            "old question",
+            turn_context_text("turn 1").as_str(),
+            "Fix the bug",
+            "Fixed.",
+            "and the tests?"
+        ],
+        "nothing deleted comes back and nothing kept is lost"
+    );
+
+    // Regenerating deletes the run's reply. A summary of the history can sit
+    // among the run's own messages, so without them the checkpoint is not
+    // used and the earlier turns replay in full.
+    let (manager, _) = thread_with_compacted_history().await;
+    for id in ["user-2", "assistant-1"] {
+        delete_row(&manager, id);
+    }
+    assert_eq!(
+        replayed_texts(&manager, &AGENT_TARGET),
+        [
+            turn_context_text("turn 0").as_str(),
+            "old question",
+            "old answer",
+            "Fix the bug"
+        ]
+    );
+
+    // A changed message keeps its id but not its text.
+    let (manager, _) = thread_with_compacted_history().await;
+    let checkpoint = super::turn_messages(&manager.store, "run-1")
+        .unwrap()
+        .unwrap()
+        .history
+        .unwrap();
+    let rows = manager
+        .store
+        .control_projected_messages("thread-fixture")
+        .unwrap()
+        .into_iter()
+        .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        super::super::provider::HistoryRows::of(&rows[..2], &rows[2]).as_ref(),
+        Some(&checkpoint.rows)
+    );
+    let mut edited = rows.clone();
+    edited[1]["content"] = json!("a different answer");
+    assert_ne!(
+        super::super::provider::HistoryRows::of(&edited[..2], &edited[2]).as_ref(),
+        Some(&checkpoint.rows)
+    );
+}
+
+#[tokio::test]
+async fn history_is_not_recorded_when_its_extent_is_uncertain() {
+    let (manager, state) = manager_with_thread("test-echo").await;
+    put_run(&manager.store, "thread-fixture", "run-1", "running", None);
+    for (id, role, content) in [
+        ("user-0", "user", "old question"),
+        ("assistant-0", "assistant", "old answer"),
+        ("user-1", "user", "Fix the bug"),
+    ] {
+        project(
+            &manager,
+            "run-1",
+            json!({"id": id, "role": role, "content": content}),
+        );
+    }
+    let journal = RunJournal::new(
+        manager.store.clone(),
+        state.privacy.clone(),
+        PrivacyMode::Off,
+        "thread-fixture",
+        "run-1",
+    );
+    // A system message before the request that is not recognizably this
+    // turn's context could as well be history.
+    commit_first_step(
+        &journal,
+        vec![
+            ChatMessage::text("system", "base prompt"),
+            ChatMessage::text("user", "old question"),
+            ChatMessage::text("assistant", "old answer"),
+            ChatMessage::text("system", "Linked thread context"),
+            ChatMessage::text("user", "Fix the bug"),
+        ],
+    )
+    .await;
+    assert!(manager
+        .store
+        .control_run_events_by_types("run-1", &["request_history_resolved"])
+        .unwrap()
+        .is_empty());
+    journal
+        .commit_context_compaction(1, &compaction(3, true))
+        .await
+        .unwrap();
+    journal
+        .commit_model_request(
+            1,
+            &request(vec![
+                ChatMessage::text("system", "base prompt"),
+                ChatMessage::text("system", HISTORY_SUMMARY),
+                ChatMessage::text("system", "Linked thread context"),
+                ChatMessage::text("user", "Fix the bug"),
+            ]),
+        )
+        .await
+        .unwrap();
+    journal.commit_turn_messages("partial").unwrap();
+    let turn = super::turn_messages(&manager.store, "run-1")
+        .unwrap()
+        .unwrap();
+    assert!(turn.history.is_none());
+
+    // A run that only compacted its own steps has no history to record.
+    let (manager, state) = manager_with_thread("test-echo").await;
+    put_run(&manager.store, "thread-fixture", "run-1", "running", None);
+    for (id, role, content) in [
+        ("user-0", "user", "old question"),
+        ("assistant-0", "assistant", "old answer"),
+        ("user-1", "user", "Fix the bug"),
+    ] {
+        project(
+            &manager,
+            "run-1",
+            json!({"id": id, "role": role, "content": content}),
+        );
+    }
+    let journal = RunJournal::new(
+        manager.store.clone(),
+        state.privacy.clone(),
+        PrivacyMode::Off,
+        "thread-fixture",
+        "run-1",
+    );
+    let sent = vec![
+        ChatMessage::text("system", "base prompt"),
+        ChatMessage::text("user", "old question"),
+        ChatMessage::text("assistant", "old answer"),
+        ChatMessage::text("user", "Fix the bug"),
+    ];
+    commit_first_step(&journal, sent).await;
+    assert_eq!(
+        manager
+            .store
+            .control_run_events_by_types("run-1", &["request_history_resolved"])
+            .unwrap()
+            .len(),
+        1
+    );
+    journal
+        .commit_context_compaction(1, &compaction(3, false))
+        .await
+        .unwrap();
+    journal.commit_turn_messages("partial").unwrap();
+    let turn = super::turn_messages(&manager.store, "run-1")
+        .unwrap()
+        .unwrap();
+    assert!(turn.history.is_none());
+}
+
+/// A provider with a real context limit. It rejects a request whose
+/// conversation (everything but system messages) is over `limit` characters
+/// the way providers do, writes a summary when asked for one, and otherwise
+/// answers in a word.
+struct LimitedBackend {
+    limit: usize,
+    /// Requests received, rejected ones included.
+    requests: AtomicUsize,
+    /// Summaries written.
+    summaries: AtomicUsize,
+}
+
+impl LimitedBackend {
+    fn is_summary_request(request: &CompletionRequest) -> bool {
+        let opens = |message: Option<&ChatMessage>, start: &str| {
+            message.is_some_and(|message| message.text_content().starts_with(start))
+        };
+        opens(request.messages.first(), "Condense the earlier part")
+            || opens(request.messages.last(), "[Context compaction request]")
+    }
+}
+
+#[async_trait::async_trait]
+impl milim_inference::ModelService for LimitedBackend {
+    fn name(&self) -> &str {
+        "limited"
+    }
+
+    async fn list_models(&self) -> milim_core::Result<Vec<milim_core::api::openai::Model>> {
+        Ok(vec![milim_core::api::openai::Model::local("test-echo", 0)])
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> milim_core::Result<milim_inference::EventStream> {
+        let conversation = request
+            .messages
+            .iter()
+            .filter(|message| message.role != "system")
+            .map(|message| message.text_content().chars().count())
+            .sum::<usize>();
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        if conversation > self.limit {
+            return Err(milim_core::Error::Upstream(
+                "x chat/completions -> 400 Bad Request: This model's maximum context length is 1000 tokens. However, your messages resulted in 3000 tokens (context_length_exceeded)".into(),
+            ));
+        }
+        let text = if Self::is_summary_request(&request) {
+            self.summaries.fetch_add(1, Ordering::SeqCst);
+            "- the user sent two long notes"
+        } else {
+            "Noted."
+        };
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(milim_inference::StreamEvent::Delta(
+                milim_inference::DeltaEvent::text(text),
+            )),
+            Ok(milim_inference::StreamEvent::Done {
+                finish_reason: "stop".into(),
+                usage: Usage::new(1, 1),
+            }),
+        ])))
+    }
+
+    async fn embed(&self, _model: &str, inputs: Vec<String>) -> milim_core::Result<Vec<Vec<f32>>> {
+        Ok(inputs.into_iter().map(|_| vec![0.0]).collect())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_compacted_in_one_turn_starts_the_next_turn_from_the_compacted_history() {
+    let backend = Arc::new(LimitedBackend {
+        limit: 10_000,
+        requests: AtomicUsize::new(0),
+        summaries: AtomicUsize::new(0),
+    });
+    let summaries = || backend.summaries.load(Ordering::SeqCst);
+    let store = Arc::new(UserDataStore::new(Database::open_in_memory().unwrap()).unwrap());
+    let manager = RunManager::new(store, "Fixture desktop").unwrap();
+    let mut tools = milim_tools::ToolRegistry::new();
+    tools.register(Arc::new(milim_tools::EchoTool));
+    let state = AppState::new(backend.clone(), ServerConfiguration::default())
+        .with_tools(tools)
+        .with_control(manager.clone());
+    let created = manager
+        .command(
+            state.clone(),
+            None,
+            ControlCommandV1 {
+                command_id: "create".into(),
+                kind: ControlCommandKindV1::ThreadCreate,
+                thread_id: None,
+                expected_revision: None,
+                payload: json!({
+                    "id": "thread-fixture",
+                    "title": "Fixture",
+                    "settings": { "model": "test-echo", "privacy": "off", "toolApproval": "review" }
+                }),
+                confirmation_token: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, ControlCommandStatusV1::Applied);
+
+    // Two long turns fit; the third does not, so its run summarizes the
+    // first two and sends its request again.
+    let note = |name: &str| format!("{name} note: {}", "n".repeat(4_000));
+    send_turn(&manager, &state, "send-1", &note("first")).await;
+    send_turn(&manager, &state, "send-2", &note("second")).await;
+    assert_eq!(summaries(), 0);
+    let third = send_turn(&manager, &state, "send-3", &note("third")).await;
+    assert_eq!(summaries(), 1);
+    let third = committed_requests(&manager.store, &third);
+    assert_eq!(third.len(), 2, "rejected once, then sent compacted");
+    let compacted = third[1].as_array().unwrap();
+    let has = |messages: &[Value], needle: &str| {
+        messages.iter().any(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains(needle))
+        })
+    };
+    assert!(has(&third[0].as_array().unwrap()[..], "first note"));
+    assert!(has(compacted, "- the user sent two long notes"));
+    assert!(!has(compacted, "first note") && !has(compacted, "second note"));
+    assert!(has(compacted, "third note"));
+
+    // The next turn: before this was recorded, the thread came back in full
+    // here, was rejected again, and was summarized all over again.
+    let requests_before = backend.requests.load(Ordering::SeqCst);
+    let fourth = send_turn(&manager, &state, "send-4", "and now?").await;
+    let fourth = committed_requests(&manager.store, &fourth);
+    assert_eq!(fourth.len(), 1, "the first request fits");
+    assert_eq!(summaries(), 1, "nothing is summarized twice");
+    assert_eq!(
+        backend.requests.load(Ordering::SeqCst),
+        requests_before + 1,
+        "one request, not rejected"
+    );
+    let next = fourth[0].as_array().unwrap();
+    assert_eq!(
+        &next[..compacted.len()],
+        compacted.as_slice(),
+        "the next turn extends the previous turn's last request"
+    );
+    let rest = next[compacted.len()..]
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rest, ["assistant", "system", "user"]);
+    assert_eq!(next.last().unwrap()["content"], "and now?");
+
+    // The transcript the user sees still holds every message.
+    let rows = manager
+        .store
+        .control_projected_messages("thread-fixture")
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    assert!(rows.iter().any(|row| row.contains("first note")));
+    assert!(!rows.iter().any(|row| row.contains("\"compaction\"")));
 }
