@@ -1,6 +1,7 @@
-# Dependabot security updates only. `open-pull-requests-limit: 0` disables
-# routine version-update PRs; security-update PRs are still opened, grouped
-# into one PR per ecosystem/directory.
+# Security updates for every ecosystem, plus routine version updates for
+# GitHub Actions only. `open-pull-requests-limit: 0` disables version-update
+# PRs for the npm and cargo entries; their security-update PRs are still
+# opened, grouped into one PR per ecosystem/directory.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -54,12 +55,25 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
 
+  # Workflows pin every action to a full commit SHA with the version in a
+  # trailing comment, so an action only changes when a pull request changes
+  # it. One grouped version-update PR a week keeps those pins current
+  # (Dependabot rewrites the SHA and the comment together). `/` covers
+  # .github/workflows; composite actions are separate directories.
+  # release.yml keeps `actions/upload-artifact` and `actions/download-artifact`
+  # on tags that apps/desktop/scripts/verify-release-workflow.mjs asserts, so
+  # a major bump of either needs that script updated in the same PR.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 1
     groups:
       security:
         applies-to: security-updates
+        patterns: ["*"]
+      actions:
+        applies-to: version-updates
         patterns: ["*"]

@@ -13,8 +13,10 @@ outside `[A-Za-z0-9._-]` replaced by `_`:
 | `anthropic/claude-haiku-4.5` | `evals/baselines/anthropic_claude-haiku-4.5.json` |
 | `provider:openrouter:openai/gpt-5-mini` | `evals/baselines/provider_openrouter_openai_gpt-5-mini.json` |
 
-When the file for the gate's model does not exist, the gate skips with a
-notice instead of failing.
+When the file for the gate's model does not exist, the gate does not fail,
+but it does not pass either: its preflight job raises an "Eval regression
+gate DID NOT RUN" warning and the `Agent eval regression gate` job shows as
+skipped.
 
 ## Producing a baseline
 
@@ -41,10 +43,15 @@ MILIM_CONTROL_URL=... MILIM_DEVICE_KEY=... MILIM_EVAL_MODEL=... \
   node evals/run.mjs --repeat 3 --out evals/baselines/<model>.json
 ```
 
-Check the result before committing it: no `error` samples, the commit and
-app you ran against noted in the pull request, and nothing secret in it (the
-runner never writes credentials; samples contain task ids, statuses,
-metrics, and the agent's final answer per turn).
+The failure artifacts of a baseline run go to the git-ignored
+`evals/results/artifacts/<baseline file name>/`, never next to the baseline.
+
+Check the result before committing it: no `error` samples and few
+`timeout` or `unfinished` ones (they are not graded, so they only shrink
+the baseline), a `harness` block whose `commit` is the commit you meant to
+record with `dirty: false`, and nothing secret in it (the runner never
+writes credentials; samples contain task ids, statuses, metrics, request
+hashes, and the agent's final answer per turn).
 
 ## How it is used
 
@@ -55,9 +62,14 @@ node evals/compare.mjs evals/baselines/<model>.json evals/results/gate.json --sh
 ```
 
 which fails when a shared task drops beyond noise (one-sided Fisher exact
-test, for example 3/3 to 0/3) or when significantly more tasks went down
-than up (suite-level sign test). The comparison, including the trajectory
-waste metrics, goes to the job summary and the `eval-results-gate` artifact.
+test, for example 3/3 to 0/3), when significantly more tasks went down
+than up (suite-level sign test), when graded passes pooled over the shared
+tasks drop significantly (exact stratified test), when more than 20% of
+the gate's samples were not graded (timeouts, unfinished runs, errors), or
+when a task the baseline graded has no graded gate sample. See "Compare
+runs" in `evals/README.md`. The comparison, including the trajectory waste
+metrics, goes to the job summary; the results and the failed samples'
+trajectories and workspace diffs go to the `eval-results-gate` artifact.
 
 Refresh a baseline in the same pull request as a change that is expected to
 move results (a harness change that trades one task for another, a new

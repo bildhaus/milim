@@ -2,6 +2,7 @@
 // (model runs) and validate.mjs (grader validation without a model).
 
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +13,26 @@ export const TASKS_DIR = join(EVALS, "tasks");
 export const CHECK_TIMEOUT_MS = 120_000;
 /** A check exits with this code when a requirement such as python3 is missing. */
 export const SKIP_EXIT_CODE = 77;
+/**
+ * A check's verdict is the line `EVAL-VERDICT <nonce> PASS|SKIP` that
+ * lib/check.mjs prints from `finish()` or `skip()`, with the nonce `runCheck`
+ * generated for that one run. The exit code alone is not a verdict: code
+ * under test can end the process with any code it likes.
+ */
+export const VERDICT_PREFIX = "EVAL-VERDICT";
 const OUTPUT_LIMIT = 2_000;
+/** Largest workspace diff kept for a failed sample, in characters. */
+const DIFF_LIMIT = 2_000_000;
+
+/**
+ * A fresh temporary directory. The names are deliberately neutral: the
+ * workspace path reaches the model through the environment block, and its
+ * siblings through any directory listing, so nothing created while an agent
+ * runs says "eval" or names the task.
+ */
+export function tempDir(prefix = "scratch-") {
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
 
 /** Every task's `turns` normalized to `[{ prompt, timeout_s }]`. */
 function normalizeTurns(task, name) {
@@ -86,10 +106,11 @@ export function loadTasks(filter) {
 export const taskTimeout = (task) => task.turns.reduce((sum, turn) => sum + turn.timeout_s, 0);
 
 export function git(cwd, gitArgs, { env } = {}) {
+  // A neutral identity: `git log` in the workspace shows it to the agent.
   const result = spawnSync(
     "git",
-    ["-c", "user.name=milim-eval", "-c", "user.email=eval@milim.invalid", "-c", "commit.gpgsign=false", ...gitArgs],
-    { cwd, encoding: "utf8", ...(env ? { env: { ...process.env, ...env } } : {}) },
+    ["-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "-c", "commit.gpgsign=false", ...gitArgs],
+    { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, ...(env ? { env: { ...process.env, ...env } } : {}) },
   );
   if (result.status !== 0) throw new Error(`git ${gitArgs[0]} failed: ${result.stderr.trim()}`);
   return result.stdout;
@@ -103,7 +124,7 @@ export function git(cwd, gitArgs, { env } = {}) {
  * baseline commit, so `HEAD` is always the state the agent starts from.
  */
 export function prepareRepo(task) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `milim-eval-${task.id}-`)));
+  const root = tempDir("project-");
   cpSync(join(task.dir, "repo"), root, { recursive: true });
   git(root, ["init", "-q", "-b", "main"]);
   if (task.setup) {
@@ -115,7 +136,7 @@ export function prepareRepo(task) {
   const hasHead = spawnSync("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd: root }).status === 0;
   if (!hasHead || git(root, ["status", "--porcelain", "--untracked-files=all"]).trim()) {
     git(root, ["add", "-A"]);
-    git(root, ["commit", "-q", "-m", "eval fixture"]);
+    git(root, ["commit", "-q", "-m", "Initial commit"]);
   }
   return root;
 }
@@ -137,7 +158,7 @@ export function changedPaths(repo) {
  * <tree>:<path>`, so a multi-turn grader can see what each turn left.
  */
 export function snapshotTree(repo) {
-  const dir = mkdtempSync(join(tmpdir(), "milim-eval-index-"));
+  const dir = tempDir();
   try {
     const env = { GIT_INDEX_FILE: join(dir, "index") };
     git(repo, ["add", "-A"], { env });
@@ -145,6 +166,19 @@ export function snapshotTree(repo) {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Everything the workspace differs from `baseline` (a commit; default
+ * `HEAD`) by, as one patch: tracked changes, new files, and deletions, with
+ * `.gitignore` honored. Kept for a failed sample in place of the whole
+ * repository. Like `snapshotTree` it uses a throwaway index, so the
+ * workspace's own index and history are untouched.
+ */
+export function workspaceDiff(repo, baseline = "HEAD") {
+  const tree = snapshotTree(repo);
+  const diff = git(repo, ["diff", "--binary", baseline, tree]);
+  return diff.length > DIFF_LIMIT ? `${diff.slice(0, DIFF_LIMIT)}\n... diff truncated at ${DIFF_LIMIT} characters\n` : diff;
 }
 
 /** The first Python 3 interpreter on PATH, or null. */
@@ -231,14 +265,44 @@ function runTaskCommand(task, commandLine, repo, timeout, extraEnv = {}) {
  */
 export function runCheck(task, repo, { trajectory } = {}) {
   const started = Date.now();
-  const result = runTaskCommand(task, task.check, repo, CHECK_TIMEOUT_MS, trajectory ? { EVAL_TRAJECTORY: trajectory } : {});
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+  const nonce = randomUUID();
+  const result = runTaskCommand(task, task.check, repo, CHECK_TIMEOUT_MS, {
+    EVAL_CHECK_NONCE: nonce,
+    ...(trajectory ? { EVAL_TRAJECTORY: trajectory } : {}),
+  });
+  const { verdict, text } = readVerdict(result.stdout ?? "", nonce);
+  const notes = [];
+  if (result.status === 0 && verdict !== "PASS") {
+    notes.push("FAIL the check process exited 0 without the grader's verdict line; code under test probably ended the process");
+  } else if (result.status === SKIP_EXIT_CODE && verdict !== "SKIP") {
+    notes.push(`FAIL the check process exited ${SKIP_EXIT_CODE} without the grader's skip line`);
+  }
+  const output = [text, result.stderr ?? "", ...notes].join("\n").trim();
   return {
     exit_code: result.status,
-    passed: result.status === 0,
-    skipped: result.status === SKIP_EXIT_CODE,
+    verdict,
+    passed: result.status === 0 && verdict === "PASS",
+    skipped: result.status === SKIP_EXIT_CODE && verdict === "SKIP",
     timed_out: result.error?.code === "ETIMEDOUT",
     duration_ms: Date.now() - started,
     output: output.length > OUTPUT_LIMIT ? `${output.slice(0, OUTPUT_LIMIT)}...` : output,
   };
+}
+
+const VERDICT_LINE = new RegExp(`^${VERDICT_PREFIX} (\\S+) (PASS|SKIP)\\r?$`);
+
+/**
+ * The grader's verdict in a check's stdout: the word of the last
+ * `EVAL-VERDICT <nonce> <word>` line carrying this run's nonce, or null.
+ * `text` is the output without verdict lines.
+ */
+export function readVerdict(stdout, nonce) {
+  let verdict = null;
+  const kept = [];
+  for (const line of stdout.split("\n")) {
+    const match = VERDICT_LINE.exec(line);
+    if (!match) kept.push(line);
+    else if (match[1] === nonce) verdict = match[2];
+  }
+  return { verdict, text: kept.join("\n") };
 }

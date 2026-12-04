@@ -12,6 +12,17 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A newer push to a pull request cancels that pull request's older run. Every
+# other run (a push to main, a manual dispatch) is its own group, so it is
+# never cancelled and never queued behind another run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Branch protection requires `Rust (ubuntu-latest)`, `Rust (windows-latest)`,
+# `Rust (macos-latest)`, and `Desktop frontend` from this workflow. Keep those
+# job names, and never give those jobs a path filter or an `if:` that could
+# skip them.
 jobs:
   rust:
     name: Rust (${{ matrix.os }})
@@ -21,23 +32,27 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      # No --locked here: apps/desktop/scripts/verify-release-workflow.mjs
+      # asserts this step verbatim, and the two steps above already failed if
+      # Cargo.lock was out of date.
       - name: Generated control contract
         if: matrix.os == 'ubuntu-latest'
         run: cargo run --manifest-path Cargo.toml -p milim-control-contract --bin generate-control-contract -- --check
       - name: Tauri native credential backend
         if: matrix.os != 'ubuntu-latest'
-        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features --locked
 
   # Agent-eval graders without a model (evals/README.md): every task's check
   # must fail on its untouched fixture and pass with the reference solution.
@@ -46,8 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           # Node-only job: the root packageManager field would otherwise
@@ -55,7 +70,7 @@ jobs:
           package-manager-cache: false
       - name: Syntax
         run: |
-          for file in evals/*.mjs evals/lib/*.mjs evals/fixtures-gen/*.mjs; do node --check "$file"; done
+          for file in evals/*.mjs evals/lib/*.mjs evals/ci/*.mjs evals/tests/*.mjs evals/fixtures-gen/*.mjs; do node --check "$file"; done
           for file in evals/ci/*.sh; do bash -n "$file"; done
       # --strict fails on a task skipped for a missing requirement: the
       # Rust task uses the runner's cargo, and the TypeScript task needs tsc
@@ -68,19 +83,22 @@ jobs:
         run: node evals/validate.mjs --strict
       - name: Task list loads
         run: node evals/run.mjs --dry-run
+      # compare.mjs statistics, result provenance, and the grader verdict line.
+      - name: Eval tooling unit tests
+        run: node --test evals/tests/*.test.mjs
 
   msrv:
     name: Rust MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Read declared rust-version
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check workspace on declared rust-version
         run: cargo check --workspace --all-targets --locked
 
@@ -90,11 +108,13 @@ jobs:
     env:
       CARGO_AUDIT_VERSION: 0.22.2
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: Cache cargo-audit
         id: cargo-audit-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
@@ -107,7 +127,7 @@ jobs:
         run: cargo audit --file Cargo.lock
       - name: Audit Tauri Cargo.lock
         run: cargo audit --file apps/desktop/src-tauri/Cargo.lock
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           package-manager-cache: false
@@ -118,19 +138,20 @@ jobs:
     name: Desktop frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: pnpm/action-setup@v5
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 9.15.9
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri -> target
       - name: Linux webview deps
@@ -151,48 +172,96 @@ jobs:
             patchelf \
             rpm
       - run: pnpm -C apps/desktop install --frozen-lockfile
+      # Fails when apps/desktop/src-tauri/Cargo.lock is out of date. The clippy
+      # command below is asserted verbatim by
+      # apps/desktop/scripts/verify-release-workflow.mjs, so the lockfile is
+      # checked here rather than with a --locked flag on that command.
+      - name: Tauri Cargo.lock is up to date
+        run: cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
       - name: Tauri Rust clippy
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Tauri Rust tests
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - run: pnpm -C apps/desktop verify:frontend
 
   desktop-windows-runtime:
     name: Desktop Windows close-to-tray
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: pnpm/action-setup@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 9.15.9
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri -> target
       - run: pnpm -C apps/desktop install --frozen-lockfile
       - run: pnpm -C apps/desktop verify:tauri
       - run: pnpm -C apps/desktop test:tauri-window-close
 
+  # Decides whether the two mobile jobs below run. They take 15 to 20 minutes
+  # each (one on a macOS runner) and are not required checks, so a pull
+  # request that cannot affect the mobile app skips them. Pushes to main and
+  # manual runs always build mobile, and so does any pull request this job
+  # could not classify.
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mobile: ${{ steps.filter.outputs.mobile }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # The pull-request merge commit and its parents; HEAD^1 is the base.
+          fetch-depth: 2
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          mobile=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            # The mobile app, the control contract it is generated from and
+            # tested against, the files its release-readiness test reads
+            # (VERSION, mobile-store.yml), and this workflow.
+            pattern='^(apps/mobile/|contracts/|crates/milim-control-contract/|VERSION$|\.github/workflows/(ci|mobile-store)\.yml$)'
+            if files="$(git diff --name-only --no-renames HEAD^1 HEAD)"; then
+              if ! grep -Eq "$pattern" <<<"$files"; then
+                mobile=false
+              fi
+            else
+              echo "::warning title=Changed paths::Could not list the changed files; running the mobile jobs."
+            fi
+          fi
+          echo "mobile=$mobile" >> "$GITHUB_OUTPUT"
+          echo "Mobile jobs run: $mobile" >> "$GITHUB_STEP_SUMMARY"
+
   mobile-android:
     name: Mobile Android debug
+    needs: changes
+    # `!= 'false'` so the job also runs when `changes` itself failed.
+    if: ${{ !cancelled() && needs.changes.outputs.mobile != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 9.15.9
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           cache: pnpm
           cache-dependency-path: apps/mobile/pnpm-lock.yaml
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 17
@@ -205,19 +274,21 @@ jobs:
 
   mobile-ios:
     name: Mobile iOS simulator
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mobile != 'false' }}
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 9.15.9
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           cache: pnpm
           cache-dependency-path: apps/mobile/pnpm-lock.yaml
-      - uses: ruby/setup-ruby@v1
+      - uses: ruby/setup-ruby@dded702b094698505298fa97dd589e6cd7f0db38 # v1.347.0
         with:
           ruby-version: '3.3'
           bundler-cache: false

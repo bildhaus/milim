@@ -2,8 +2,10 @@
 # drives a running milim desktop app (the real Tauri app, never a browser or
 # the Vite dev server) through /control/v1, so it needs a self-hosted runner
 # where that app is already running and paired under Settings > Mobile.
-# GitHub-hosted runners have neither the app nor a model; the scheduled
-# nightly subset instead launches the debug binary itself (nightly.yml).
+# GitHub-hosted runners have neither the app nor a model; the Desktop
+# integration workflow (nightly.yml: pushes to main and manual dispatch, no
+# schedule) and the pull-request regression gate (eval-gate.yml) instead
+# launch the debug binary themselves for a small task subset.
 #
 # The runner machine must provide MILIM_CONTROL_URL and MILIM_DEVICE_KEY (or
 # MILIM_E2E_CONTROL_FILE for a debug build) in its own environment, for
@@ -47,8 +49,8 @@ jobs:
     runs-on: [self-hosted, "${{ inputs.runner }}"]
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22.23.4'
           # Node-only job: the root packageManager field would otherwise
@@ -66,7 +68,9 @@ jobs:
           MILIM_EVAL_ARCHIVE: "1"
           MILIM_EVAL_ARTIFACT_NAME: eval-results
         run: node evals/run.mjs --out evals/results/ci.json
-      - uses: actions/upload-artifact@v6
+      # evals/results/ also holds artifacts/ci/: the trajectory, workspace
+      # diff, and check output of every sample that did not pass.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: eval-results
