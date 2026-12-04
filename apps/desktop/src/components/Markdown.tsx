@@ -311,7 +311,9 @@ function MarkdownImage({ remoteImages, ...image }: MarkdownImageProps & { remote
   const source = classifyMarkdownImageSource(image.src);
   if (source.kind === "blocked" || !image.src) return image.alt ? <span>{image.alt}</span> : null;
   if (source.kind === "remote" && remoteImages === "click") {
-    return <RemoteImage {...image} src={image.src} host={source.host} />;
+    // Keyed by URL: a click approves one image, and a different URL that later
+    // renders in the same position must start from the placeholder again.
+    return <RemoteImage key={image.src} {...image} src={image.src} host={source.host} />;
   }
   return (
     <img
