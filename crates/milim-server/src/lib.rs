@@ -88,6 +88,7 @@ pub fn build_router_with_host_policy(state: AppState, host_policy: HostPolicy) -
     cli_path::warm_login_shell_path();
     let body_limit = state.config.max_request_body_bytes;
     let cors = build_cors(&state.config.allowed_origins);
+    let host_policy = host_guard::HostGuard::new(host_policy, &state.config.allowed_origins);
 
     Router::new()
         .route("/health", get(routes::health))
@@ -542,6 +543,7 @@ pub fn build_mobile_companion_router(state: AppState) -> Router {
     let body_limit = state.config.max_request_body_bytes;
     let mut state = state;
     state.mobile_control_only = true;
+    let host_policy = host_guard::HostGuard::new(host_policy, &[]);
 
     Router::new()
         .route("/mobile", get(routes::mobile_companion_probe))

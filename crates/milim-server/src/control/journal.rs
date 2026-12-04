@@ -1,16 +1,14 @@
 //! Run ledger: the per-run journal that records model requests, responses,
 //! tool results, and composition artifacts, plus the Agent step hook.
 
-use std::borrow::Cow;
-use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use milim_control_contract::ResolvedRunCompositionV1;
 use milim_core::api::openai::{ChatMessage, Content, ContentPart, ToolCall, Usage};
 use milim_core::{Error, Result};
 use milim_inference::CompletionRequest;
+use milim_privacy::REDACTED_CREDENTIAL;
 use milim_storage::{ControlRunArtifactRecord, UserDataStore};
-use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -777,161 +775,20 @@ pub(super) fn resolved_run_composition(
     })
 }
 
-const REDACTED_CREDENTIAL: &str = "[REDACTED_CREDENTIAL]";
-
 /// A JSON field that holds a credential: a non-empty string under a
 /// credential name. Objects under such names (a tool schema's `password`
 /// property, for example) are walked like any other value.
 fn credential_field(key: &str, value: &Value) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    matches!(
-        normalized.as_str(),
-        "authorization"
-            | "apikey"
-            | "accesstoken"
-            | "refreshtoken"
-            | "bearertoken"
-            | "devicekey"
-            | "clientsecret"
-            | "password"
-            | "secret"
-    ) && value.as_str().is_some_and(|text| !text.is_empty())
-}
-
-/// The credential shapes the ledger scrubs. Each rule marks only the secret
-/// span, so the surrounding text survives and a JSON document embedded in a
-/// string (tool-call arguments) stays valid JSON.
-#[derive(Clone, Copy)]
-enum CredentialRule {
-    /// A PEM private key block, replaced whole.
-    PrivateKey,
-    /// A provider token with a recognizable prefix, replaced whole.
-    PrefixedToken,
-    /// The value of an `Authorization` header.
-    AuthorizationHeader,
-    /// A bearer token outside an `Authorization` header.
-    Bearer,
-    /// The value of a credential-named `key=value` or `"key": "value"` pair.
-    KeyValue,
-}
-
-fn credential_rules() -> &'static [(CredentialRule, Regex)] {
-    static RULES: OnceLock<Vec<(CredentialRule, Regex)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        vec![
-            (
-                CredentialRule::PrivateKey,
-                Regex::new(
-                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                )
-                .unwrap(),
-            ),
-            (
-                CredentialRule::PrefixedToken,
-                Regex::new(
-                    r"(?:sk-(?:proj-|ant-|or-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})",
-                )
-                .unwrap(),
-            ),
-            (
-                CredentialRule::AuthorizationHeader,
-                Regex::new(
-                    r#"(?i)authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(bearer|basic|token|bot|digest)\s+)?([A-Za-z0-9._~+/-]{8,}=*)"#,
-                )
-                .unwrap(),
-            ),
-            (
-                CredentialRule::Bearer,
-                Regex::new(r"(?i)bearer\s+([A-Za-z0-9._~+/-]{16,}=*)").unwrap(),
-            ),
-            (
-                CredentialRule::KeyValue,
-                Regex::new(
-                    r#"(?i)(?:api[_-]?key|device[_-]?key|secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?([^\s"'\\&;,]{8,})"#,
-                )
-                .unwrap(),
-            ),
-        ]
-    })
-}
-
-/// Whether a value in credential position looks like a secret rather than a
-/// reference (`$TOKEN`, `${KEY}`, `<your key>`), a marker (`[EMAIL_1]`), or
-/// an ordinary word.
-fn secret_like(value: &str) -> bool {
-    !value.starts_with(['$', '{', '<', '%', '*', '['])
-        && value.len() >= 8
-        && (value.len() >= 20 || value.bytes().any(|byte| byte.is_ascii_digit()))
-}
-
-/// Whether a match at `start` begins a token rather than continuing a word,
-/// counting an escape like `\n` inside JSON-encoded text as a separator.
-fn starts_token(text: &str, start: usize) -> bool {
-    let before = &text.as_bytes()[..start];
-    match before {
-        [] => true,
-        [.., b'\\', b'n' | b'r' | b't'] => true,
-        [.., last] => !(last.is_ascii_alphanumeric() || matches!(last, b'_' | b'-')),
-    }
-}
-
-fn credential_span(
-    rule: CredentialRule,
-    text: &str,
-    captures: &Captures<'_>,
-) -> Option<Range<usize>> {
-    let whole = captures.get(0)?;
-    match rule {
-        CredentialRule::PrivateKey => Some(whole.range()),
-        CredentialRule::PrefixedToken => {
-            let token = whole.as_str();
-            (starts_token(text, whole.start())
-                && (!token.starts_with("sk-") || token.bytes().any(|byte| byte.is_ascii_digit())))
-            .then(|| whole.range())
-        }
-        CredentialRule::AuthorizationHeader => {
-            let value = captures.get(2)?;
-            (captures.get(1).is_some() || secret_like(value.as_str())).then(|| value.range())
-        }
-        CredentialRule::Bearer => {
-            let value = captures.get(1)?;
-            (starts_token(text, whole.start()) && secret_like(value.as_str()))
-                .then(|| value.range())
-        }
-        CredentialRule::KeyValue => {
-            let value = captures.get(1)?;
-            secret_like(value.as_str()).then(|| value.range())
-        }
-    }
+    milim_privacy::is_credential_field_name(key)
+        && value.as_str().is_some_and(|text| !text.is_empty())
 }
 
 /// Replace each credential span in `text` with a marker, leaving the rest of
-/// the text untouched.
+/// the text untouched. The detectors are the ones the outbound privacy gate
+/// uses, so the ledger never masks a credential that Block or Redact would
+/// let through.
 fn scrub_credential_text(text: &str) -> String {
-    let mut scrubbed = Cow::Borrowed(text);
-    for (rule, regex) in credential_rules() {
-        let spans = regex
-            .captures_iter(&scrubbed)
-            .filter_map(|captures| credential_span(*rule, &scrubbed, &captures))
-            .collect::<Vec<_>>();
-        if spans.is_empty() {
-            continue;
-        }
-        let mut next = String::with_capacity(scrubbed.len());
-        let mut cursor = 0;
-        for span in spans {
-            next.push_str(&scrubbed[cursor..span.start]);
-            next.push_str(REDACTED_CREDENTIAL);
-            cursor = span.end;
-        }
-        next.push_str(&scrubbed[cursor..]);
-        scrubbed = Cow::Owned(next);
-    }
-    scrubbed.into_owned()
+    milim_privacy::scrub_credentials(text)
 }
 
 fn scrub_credential_value(value: &Value) -> Value {
