@@ -55,6 +55,13 @@ impl RunManager {
             accepted.config.native_session_cursor.as_deref(),
             &accepted.text,
         );
+        // Recalled memories lead the turn's prompt. The runtime keeps its own
+        // history, so nothing is known to be in it already.
+        let recalled = super::agent::recalled_memories(state, thread_id, accepted, &[]).await;
+        let prompt = match recalled {
+            Some(memories) => format!("{memories}\n\n{prompt}"),
+            None => prompt,
+        };
         let prompt = if let Some(context) =
             linked_run_context(&accepted.config, &accepted.mailbox_context)
         {
