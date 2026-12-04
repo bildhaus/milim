@@ -40,6 +40,7 @@ mod turns;
 mod user_decisions;
 mod views;
 
+pub(crate) use harness::canonical_harness_headers;
 pub(crate) use replay::{completion_request_from_value, completion_request_value};
 
 const CONTROL_EVENT_CAPACITY: usize = 1_024;

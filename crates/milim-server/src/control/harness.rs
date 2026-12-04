@@ -26,6 +26,19 @@ use crate::AppState;
 /// finish exiting.
 const HARNESS_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Headers a canonical run hands the harness bridges. No client request is
+/// behind a server-owned run, so they carry only the loopback address the
+/// runtime calls back on, never a caller credential.
+pub(crate) fn canonical_harness_headers(port: u16) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::HOST,
+        HeaderValue::from_str(&format!("127.0.0.1:{port}"))
+            .map_err(|error| Error::Other(format!("invalid control host header: {error}")))?,
+    );
+    Ok(headers)
+}
+
 impl RunManager {
     pub(super) async fn run_harness(
         &self,
@@ -59,12 +72,7 @@ impl RunManager {
         .join("\n\n");
         let (prompt, developer_instructions) =
             account_runtime_harness_prompt(&accepted.config.adapter, prompt, instructions);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::HOST,
-            HeaderValue::from_str(&format!("127.0.0.1:{}", state.config.port))
-                .map_err(|error| Error::Other(format!("invalid control host header: {error}")))?,
-        );
+        let headers = canonical_harness_headers(state.config.port)?;
         let request = crate::routes::HarnessRunRequest {
             prompt,
             developer_instructions,
