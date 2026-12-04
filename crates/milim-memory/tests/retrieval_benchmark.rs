@@ -4,8 +4,11 @@
 //! production `MemoryStore::benchmark` path scores the labelled queries. The
 //! keyword-only run uses an embedder that is always unavailable, so ranking is
 //! pure FTS5/BM25. The hybrid run uses the deterministic pseudo-embedding test
-//! backend so rank fusion is exercised without a real model. Floors sit a
-//! small margin below the measured values: a drop means retrieval regressed.
+//! backend, whose similarity ranking is noise, so it measures whether a weak
+//! semantic ranking can bury exact-term matches. Floors sit a small margin
+//! below the measured values: a drop means retrieval regressed. The fixture's
+//! unrelated queries check the other direction: a turn about none of the
+//! memories must retrieve none of them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,8 +46,12 @@ fn scope_input(scopes: &Value, name: &str) -> MemoryScopeInput {
     }
 }
 
-async fn run_fixture(embedder: SharedService) -> MemoryBenchmarkReport {
-    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture is valid JSON");
+/// Register the fixture's memories; returns the store and the node id of
+/// each fixture memory id.
+async fn fixture_store(
+    fixture: &Value,
+    embedder: SharedService,
+) -> (MemoryStore, HashMap<String, String>) {
     let scopes = &fixture["scopes"];
     let store = MemoryStore::new(Database::open_in_memory().unwrap(), embedder).unwrap();
 
@@ -66,9 +73,18 @@ async fn run_fixture(embedder: SharedService) -> MemoryBenchmarkReport {
             )
             .await
             .unwrap();
+        assert!(!registration.duplicate, "fixture memories are distinct");
         let previous = node_ids.insert(text(memory, "id").to_string(), registration.node.id);
         assert!(previous.is_none(), "duplicate fixture memory id");
     }
+    assert!(node_ids.len() >= 30, "fixture needs at least 30 memories");
+    (store, node_ids)
+}
+
+async fn run_fixture(embedder: SharedService) -> MemoryBenchmarkReport {
+    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture is valid JSON");
+    let scopes = &fixture["scopes"];
+    let (store, node_ids) = fixture_store(&fixture, embedder).await;
 
     let cases = fixture["queries"]
         .as_array()
@@ -107,7 +123,6 @@ async fn run_fixture(embedder: SharedService) -> MemoryBenchmarkReport {
                 .unwrap_or_default(),
         })
         .collect::<Vec<_>>();
-    assert!(node_ids.len() >= 30, "fixture needs at least 30 memories");
     assert!(cases.len() >= 20, "fixture needs at least 20 queries");
 
     let top_k = fixture["top_k"].as_u64().expect("top_k") as usize;
@@ -166,12 +181,50 @@ async fn hybrid_retrieval_with_pseudo_embeddings_meets_recall_and_mrr_floors() {
         "hybrid (pseudo-embedding)",
         &report,
         // The pseudo-embedding is a byte histogram, so its semantic ranking is
-        // mostly noise, and fusion ties break on random node ids. Measured
-        // across runs: recall@5 0.714-0.738, MRR 0.466-0.493. The floor
-        // catches fusion burying lexical matches, not embedding quality.
+        // noise. With equal-weight fusion and no similarity floor that noise
+        // buried exact-term matches (recall@5 0.714-0.738, MRR 0.466-0.493).
+        // The similarity floor now keeps it out, so the hybrid run matches
+        // the keyword-only one. Measured: recall@5 0.976, MRR 0.946-0.948.
         Floors {
-            recall_at_k: 0.65,
-            mean_reciprocal_rank: 0.42,
+            recall_at_k: 0.95,
+            mean_reciprocal_rank: 0.90,
         },
     );
+}
+
+/// Turns about none of the fixture's memories retrieve nothing, with or
+/// without embeddings, even though every scope holds more than five.
+#[tokio::test]
+async fn unrelated_queries_retrieve_nothing() {
+    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture is valid JSON");
+    let queries = fixture["unrelated_queries"]
+        .as_array()
+        .expect("unrelated_queries array");
+    assert!(queries.len() >= 8, "fixture needs unrelated queries");
+    let embedders: [(&str, SharedService); 2] = [
+        (
+            "keyword-only",
+            Arc::new(milim_inference::unavailable::UnavailableBackend::new()),
+        ),
+        (
+            "hybrid (pseudo-embedding)",
+            Arc::new(milim_inference::test_backend::TestBackend::new()),
+        ),
+    ];
+    for (label, embedder) in embedders {
+        let (store, _) = fixture_store(&fixture, embedder).await;
+        for query in queries {
+            let query = query.as_str().expect("unrelated query is a string");
+            // 20 candidates across every scope, as a chat turn asks for.
+            let hits = store
+                .search_graph("fixture-embedding", query, &[], 20, false)
+                .await
+                .unwrap();
+            let titles = hits
+                .iter()
+                .map(|hit| format!("{} ({:.2})", hit.node.title, hit.score))
+                .collect::<Vec<_>>();
+            assert!(titles.is_empty(), "{label}: {query:?} retrieved {titles:?}");
+        }
+    }
 }

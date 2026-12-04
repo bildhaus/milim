@@ -610,5 +610,16 @@
         "milim-release"
       ]
     }
+  ],
+  "unrelated_queries": [
+    "draw a pelican riding a bicycle as an SVG",
+    "translate this paragraph into French and keep the tone formal",
+    "what is the weather like in Lisbon tomorrow?",
+    "write a haiku about autumn leaves falling",
+    "explain how a hash map handles collisions internally",
+    "thanks, that looks great!",
+    "summarize the plot of Moby Dick in three sentences",
+    "ok go ahead",
+    "what does a red-black tree guarantee about lookup time complexity?"
   ]
 }
