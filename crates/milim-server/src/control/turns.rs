@@ -166,19 +166,8 @@ impl RunManager {
             });
         }
         let run_id = self.start_turn(state, thread_id.clone(), accepted)?;
-        let run = self
-            .store
-            .control_run(&run_id)?
-            .map(run_snapshot)
-            .transpose()?;
-        let run_capabilities = run.as_ref().map(|run| run.capabilities.clone());
-        let native_session_id = run
-            .as_ref()
-            .and_then(|run| run.config.native_session_id.clone());
-        let revision = self
-            .store
-            .control_thread(&thread_id)?
-            .map(|value| value.revision);
+        let (run_capabilities, native_session_id, revision) =
+            self.launched_run_details(&thread_id, &run_id);
         Ok(ControlCommandResultV1 {
             command_id: command.command_id.clone(),
             status: ControlCommandStatusV1::Accepted,
@@ -193,6 +182,39 @@ impl RunManager {
                 "native_session_id": native_session_id,
             }),
         })
+    }
+
+    /// What an accepted-turn result reports about the run it just launched:
+    /// its capabilities, native session, and the thread revision. The run is
+    /// already going, so a failed read here leaves a detail empty instead of
+    /// failing the command; a failed command would invite a retry that sends
+    /// the same turn twice.
+    fn launched_run_details(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> (
+        Option<milim_control_contract::RunCapabilitiesV1>,
+        Option<String>,
+        Option<u64>,
+    ) {
+        let run = self
+            .store
+            .control_run(run_id)
+            .ok()
+            .flatten()
+            .and_then(|run| run_snapshot(run).ok());
+        let revision = self
+            .store
+            .control_thread(thread_id)
+            .ok()
+            .flatten()
+            .map(|thread| thread.revision);
+        (
+            run.as_ref().map(|run| run.capabilities.clone()),
+            run.and_then(|run| run.config.native_session_id),
+            revision,
+        )
     }
 
     pub(super) fn steer_turn(
@@ -409,23 +431,13 @@ impl RunManager {
             unattended: false,
         };
         let run_id = self.start_turn(state, thread_id.clone(), accepted)?;
-        let run = self
-            .store
-            .control_run(&run_id)?
-            .map(run_snapshot)
-            .transpose()?;
-        let run_capabilities = run.as_ref().map(|run| run.capabilities.clone());
-        let native_session_id = run
-            .as_ref()
-            .and_then(|run| run.config.native_session_id.clone());
+        let (run_capabilities, native_session_id, revision) =
+            self.launched_run_details(&thread_id, &run_id);
         Ok(ControlCommandResultV1 {
             command_id: command.command_id.clone(),
             status: ControlCommandStatusV1::Accepted,
             thread_id: Some(thread_id.clone()),
-            revision: self
-                .store
-                .control_thread(&thread_id)?
-                .map(|thread| thread.revision),
+            revision,
             run_id: Some(run_id),
             queue_id: None,
             confirmation_token: None,

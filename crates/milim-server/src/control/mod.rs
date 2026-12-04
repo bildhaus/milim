@@ -40,6 +40,7 @@ mod turns;
 mod user_decisions;
 mod views;
 
+#[cfg(test)]
 pub(crate) use harness::canonical_harness_headers;
 pub(crate) use replay::{completion_request_from_value, completion_request_value};
 

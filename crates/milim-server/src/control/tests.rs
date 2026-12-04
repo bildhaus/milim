@@ -3573,3 +3573,291 @@ async fn restore_admission_rejects_commands_and_releases_only_failed_restores() 
         .await
         .is_err());
 }
+
+/// A manager over a file-backed store, with a second connection to the same
+/// database that tests use to make chosen writes fail.
+struct FaultInjection {
+    manager: Arc<RunManager>,
+    state: AppState,
+    injector: Database,
+    path: std::path::PathBuf,
+}
+
+impl FaultInjection {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("milim-control-fault-{}.db", Uuid::new_v4()));
+        let store = Arc::new(UserDataStore::new(Database::open(&path).unwrap()).unwrap());
+        let manager = RunManager::new(store, "Fault fixture").unwrap();
+        let state = AppState::new(Arc::new(TestBackend::new()), ServerConfiguration::default())
+            .with_control(manager.clone());
+        let injector = Database::open(&path).unwrap();
+        Self {
+            manager,
+            state,
+            injector,
+            path,
+        }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.injector.conn().execute_batch(sql).unwrap();
+    }
+}
+
+impl Drop for FaultInjection {
+    fn drop(&mut self) {
+        for extension in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(self.path.with_extension(extension));
+        }
+    }
+}
+
+fn send_command(command_id: &str, text: &str) -> ControlCommandV1 {
+    ControlCommandV1 {
+        command_id: command_id.into(),
+        kind: ControlCommandKindV1::TurnSend,
+        thread_id: Some("thread-fixture".into()),
+        expected_revision: None,
+        payload: json!({ "text": text, "attachments": [] }),
+        confirmation_token: None,
+    }
+}
+
+#[tokio::test]
+async fn command_receipts_answer_only_the_command_they_were_written_for() {
+    let (manager, state) = manager_and_state();
+    let device = || Some("device-a".to_string());
+    let create = create_command("bound-create", "mock-echo");
+    let first = manager
+        .command(state.clone(), device(), create.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.status, ControlCommandStatusV1::Applied);
+    let replay = manager
+        .command(state.clone(), device(), create.clone())
+        .await
+        .unwrap();
+    assert_eq!(replay.status, ControlCommandStatusV1::Applied);
+    assert_eq!(replay.thread_id, first.thread_id);
+
+    // The same id with another payload, another kind, or from another
+    // device is a different command: it neither runs nor reads the result.
+    let mut other_payload = create.clone();
+    other_payload.payload["id"] = json!("thread-other");
+    let other_kind = send_command("bound-create", "hello");
+    for (sender, reused) in [
+        (device(), other_payload),
+        (device(), other_kind),
+        (Some("device-b".to_string()), create.clone()),
+        (None, create.clone()),
+    ] {
+        let conflict = manager
+            .command(state.clone(), sender, reused)
+            .await
+            .unwrap();
+        assert_eq!(conflict.status, ControlCommandStatusV1::Conflict);
+        assert_eq!(conflict.data["code"], "command_id_reused");
+        assert!(conflict.revision.is_none() && conflict.run_id.is_none());
+    }
+    assert!(manager
+        .store
+        .control_thread("thread-other")
+        .unwrap()
+        .is_none());
+    assert!(manager.store.control_runs(false).unwrap().is_empty());
+    let receipt = manager
+        .store
+        .control_command_receipt("bound-create")
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.command_kind, "thread.create");
+    assert_eq!(receipt.device_id.as_deref(), Some("device-a"));
+}
+
+#[tokio::test]
+async fn retried_upload_command_matches_its_inlined_receipt() {
+    let (manager, state) = manager_and_state();
+    manager
+        .command(state.clone(), None, create_command("create", "mock-echo"))
+        .await
+        .unwrap();
+    let upload = manager
+        .put_attachment_upload(
+            "device-a",
+            "attachment-1",
+            "notes.txt",
+            "text/plain",
+            5,
+            b"hello".to_vec(),
+        )
+        .unwrap();
+    let command = ControlCommandV1 {
+        command_id: "upload-send".into(),
+        kind: ControlCommandKindV1::TurnSend,
+        thread_id: Some("thread-fixture".into()),
+        expected_revision: None,
+        payload: json!({
+            "text": "inspect",
+            "attachments": [{
+                "id": "attachment-1",
+                "name": "notes.txt",
+                "mime": "text/plain",
+                "size": 5,
+                "upload_id": upload.upload_id,
+                "truncated": false
+            }]
+        }),
+        confirmation_token: None,
+    };
+    let first = manager
+        .command(state.clone(), Some("device-a".into()), command.clone())
+        .await
+        .unwrap();
+    // The receipt stores the upload inlined; the retry still names it.
+    let stored: Value = serde_json::from_str(
+        &manager
+            .store
+            .control_command_receipt("upload-send")
+            .unwrap()
+            .unwrap()
+            .request_json,
+    )
+    .unwrap();
+    assert!(stored["payload"]["attachments"][0]
+        .get("upload_id")
+        .is_none());
+    let retry = manager
+        .command(state.clone(), Some("device-a".into()), command)
+        .await
+        .unwrap();
+    assert_eq!(retry.status, first.status, "{retry:?}");
+    assert_eq!(retry.run_id, first.run_id);
+    assert_eq!(retry.message, first.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_command_failures_leave_no_receipt_but_rejections_are_replayed() {
+    let fixture = FaultInjection::new();
+    let (manager, state) = (&fixture.manager, &fixture.state);
+    fixture.sql(
+        "CREATE TRIGGER fail_thread_insert BEFORE INSERT ON user_sessions
+         BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+    );
+    let create = create_command("flaky-create", "mock-echo");
+    let failed = manager
+        .command(state.clone(), None, create.clone())
+        .await
+        .unwrap();
+    assert_eq!(failed.status, ControlCommandStatusV1::Failed);
+    assert!(failed
+        .message
+        .as_deref()
+        .is_some_and(|message| message.contains("injected storage failure")));
+    assert!(manager
+        .store
+        .control_command_receipt("flaky-create")
+        .unwrap()
+        .is_none());
+
+    // Once storage recovers, the same command id simply works.
+    fixture.sql("DROP TRIGGER fail_thread_insert;");
+    let retried = manager.command(state.clone(), None, create).await.unwrap();
+    assert_eq!(retried.status, ControlCommandStatusV1::Applied);
+
+    // A request the server rejects fails the same way every time, so its
+    // result stays recorded even after the cause is gone.
+    let mut missing = send_command("send-missing", "hello");
+    missing.thread_id = Some("thread-later".into());
+    let rejected = manager
+        .command(state.clone(), None, missing.clone())
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, ControlCommandStatusV1::Failed);
+    let mut later = create_command("create-later", "mock-echo");
+    later.payload["id"] = json!("thread-later");
+    manager.command(state.clone(), None, later).await.unwrap();
+    let replayed = manager.command(state.clone(), None, missing).await.unwrap();
+    assert_eq!(replayed.status, ControlCommandStatusV1::Failed);
+    assert_eq!(replayed.message, rejected.message);
+    assert!(manager.store.control_runs(false).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrecorded_command_outcome_is_reported_uncertain_instead_of_rerun() {
+    let fixture = FaultInjection::new();
+    let (manager, state) = (&fixture.manager, &fixture.state);
+    manager
+        .command(state.clone(), None, create_command("create", "mock-echo"))
+        .await
+        .unwrap();
+    // The effect runs, but its result can never be written: the state a
+    // crash between the two leaves behind.
+    fixture.sql(
+        "CREATE TRIGGER fail_receipt_finalize BEFORE UPDATE ON user_command_receipts
+         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+    );
+    let send = send_command("send-once", "hello");
+    let accepted = manager
+        .command(state.clone(), None, send.clone())
+        .await
+        .unwrap();
+    assert_eq!(accepted.status, ControlCommandStatusV1::Accepted);
+    fixture.sql("DROP TRIGGER fail_receipt_finalize;");
+
+    let retry = manager.command(state.clone(), None, send).await.unwrap();
+    assert_eq!(retry.status, ControlCommandStatusV1::Failed);
+    assert_eq!(retry.data["code"], "command_outcome_uncertain");
+    assert_eq!(retry.data["uncertain"], true);
+    assert!(retry.run_id.is_none());
+    for _ in 0..200 {
+        if manager.store.control_runs(true).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(manager.store.control_runs(false).unwrap().len(), 1);
+    assert!(manager.store.control_queued_turns(None).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_finishes_after_its_caller_goes_away() {
+    let (manager, state) = manager_and_state();
+    manager
+        .command(state.clone(), None, create_command("create", "mock-echo"))
+        .await
+        .unwrap();
+    // Hold the thread lock so the command is parked mid-flight, then drop
+    // the caller's future the way a closed connection drops its handler.
+    let lease = manager.lock_for_thread("thread-fixture");
+    let held = lease.lock().await;
+    let caller = {
+        let (manager, state) = (manager.clone(), state.clone());
+        tokio::spawn(async move {
+            manager
+                .command(state, None, send_command("send-detached", "hello"))
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    drop(held);
+    drop(lease);
+
+    let mut receipt = None;
+    for _ in 0..400 {
+        receipt = manager
+            .store
+            .control_command_receipt("send-detached")
+            .unwrap()
+            .filter(|receipt| !receipt.result_json.contains("command_outcome_uncertain"));
+        if receipt.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let result: ControlCommandResultV1 =
+        serde_json::from_str(&receipt.expect("command completed").result_json).unwrap();
+    assert_eq!(result.status, ControlCommandStatusV1::Accepted);
+    assert_eq!(manager.store.control_runs(false).unwrap().len(), 1);
+}

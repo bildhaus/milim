@@ -895,6 +895,11 @@ fn explicit_skill_block(skills: &[milim_skills::SkillDef]) -> Option<String> {
 
 /// Dispatch every schedule occurrence due at `now_unix` through the canonical
 /// control ledger. The durable command receipts make retries idempotent.
+///
+/// An occurrence whose dispatch fails stays due and is retried on later
+/// calls, at most [`milim_automation::MAX_DISPATCH_ATTEMPTS`] times. After
+/// that it is skipped, so one failing occurrence cannot hold back the
+/// schedule's later ones.
 pub async fn fire_due(state: &AppState, now_unix: i64) -> Result<usize> {
     let Some(schedules) = state.schedules.clone() else {
         return Ok(0);
@@ -909,9 +914,21 @@ pub async fn fire_due(state: &AppState, now_unix: i64) -> Result<usize> {
         jobs.spawn(async move {
             let _permit = limit.acquire_owned().await.ok();
             let schedule_id = occurrence.schedule.id.clone();
-            let outcome = fire_schedule(state, occurrence).await?;
-            schedules.mark_ran(&schedule_id, now_unix)?;
-            Ok::<ScheduleDispatchOutcome, Error>(outcome)
+            let scheduled_for = occurrence.scheduled_for;
+            match fire_schedule(state.clone(), occurrence).await {
+                Ok(outcome) => {
+                    schedules.mark_ran(&schedule_id, now_unix)?;
+                    Ok::<ScheduleDispatchOutcome, Error>(outcome)
+                }
+                Err(error) => {
+                    let attempts = schedules.record_failed_dispatch(&schedule_id, scheduled_for);
+                    if attempts >= milim_automation::MAX_DISPATCH_ATTEMPTS {
+                        skip_failed_occurrence(&state, &schedule_id, scheduled_for, &error);
+                        schedules.mark_ran(&schedule_id, now_unix)?;
+                    }
+                    Err(error)
+                }
+            }
         });
     }
 
@@ -934,6 +951,32 @@ pub async fn fire_due(state: &AppState, now_unix: i64) -> Result<usize> {
     match first_error {
         Some(error) => Err(error),
         None => Ok(fired),
+    }
+}
+
+/// Thread that holds one schedule occurrence's turn.
+fn schedule_thread_id(schedule_id: &str, scheduled_for: i64) -> String {
+    format!("schedule-{schedule_id}-{scheduled_for}")
+}
+
+/// Report an occurrence the scheduler is giving up on: always in the log,
+/// and in the occurrence's own thread when that much of it was created.
+fn skip_failed_occurrence(state: &AppState, schedule_id: &str, scheduled_for: i64, error: &Error) {
+    tracing::error!(
+        schedule_id,
+        scheduled_for,
+        "scheduled run was skipped after {} failed dispatch attempts: {error}",
+        milim_automation::MAX_DISPATCH_ATTEMPTS
+    );
+    let Some(control) = state.control.as_ref() else {
+        return;
+    };
+    let thread_id = schedule_thread_id(schedule_id, scheduled_for);
+    if matches!(control.store().control_thread(&thread_id), Ok(Some(_))) {
+        let _ = control.record_schedule_error(
+            &thread_id,
+            &format!("This scheduled run could not be started and was skipped: {error}"),
+        );
     }
 }
 
@@ -961,7 +1004,22 @@ async fn fire_schedule(
     } else {
         schedule.model.trim().to_string()
     };
-    let thread_id = format!("schedule-{}-{}", schedule.id, occurrence.scheduled_for);
+    let thread_id = schedule_thread_id(&schedule.id, occurrence.scheduled_for);
+    // `thread.create` with a fixed thread id is idempotent, so each retry of
+    // a failed dispatch may use its own command id. A failure recorded under
+    // an earlier id (or an outcome left uncertain by a crash) then cannot be
+    // replayed to every later attempt. The turn itself keeps one id per
+    // occurrence, so it is never sent twice.
+    let create_command_id = match occurrence.failed_attempts {
+        0 => format!(
+            "schedule:{}:{}:create",
+            schedule.id, occurrence.scheduled_for
+        ),
+        attempt => format!(
+            "schedule:{}:{}:create:retry-{attempt}",
+            schedule.id, occurrence.scheduled_for
+        ),
+    };
     let origin = ThreadOriginV1::Schedule {
         schedule_id: schedule.id.clone(),
         schedule_name: schedule.name.clone(),
@@ -972,10 +1030,7 @@ async fn fire_schedule(
             state.clone(),
             Some("system:scheduler".to_string()),
             ControlCommandV1 {
-                command_id: format!(
-                    "schedule:{}:{}:create",
-                    schedule.id, occurrence.scheduled_for
-                ),
+                command_id: create_command_id,
                 kind: ControlCommandKindV1::ThreadCreate,
                 thread_id: None,
                 expected_revision: None,
@@ -1000,7 +1055,12 @@ async fn fire_schedule(
             },
         )
         .await?;
-    if created.status == ControlCommandStatusV1::Failed {
+    // Whatever the command reported, the occurrence can proceed once its
+    // thread exists: an earlier attempt may have created it without managing
+    // to record that.
+    if created.status != ControlCommandStatusV1::Applied
+        && control.store().control_thread(&thread_id)?.is_none()
+    {
         return Err(Error::Other(created.message.unwrap_or_else(|| {
             "The scheduled run thread could not be created.".to_string()
         })));
@@ -1150,6 +1210,7 @@ mod tests {
         milim_automation::DueSchedule {
             schedule,
             scheduled_for: 3_600,
+            failed_attempts: 0,
         }
     }
 
@@ -1243,5 +1304,120 @@ mod tests {
                     .as_str()
                     .is_some_and(|message| message.contains("reattach it"))
         }));
+    }
+
+    fn hourly_schedule(id: &str) -> milim_automation::Schedule {
+        milim_automation::Schedule {
+            id: id.to_string(),
+            name: "Hourly".to_string(),
+            cron: "0 0 * * * *".to_string(),
+            agent_id: None,
+            model: "test-echo".to_string(),
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+            enabled: true,
+            workspace: None,
+            privacy: "off".to_string(),
+            timezone_mode: "utc".to_string(),
+            created_unix: 0,
+            last_run: None,
+        }
+    }
+
+    fn schedule_store(schedule: &milim_automation::Schedule) -> milim_automation::ScheduleStore {
+        let schedules =
+            milim_automation::ScheduleStore::new(Database::open_in_memory().unwrap()).unwrap();
+        schedules.upsert(schedule).unwrap();
+        schedules
+    }
+
+    #[tokio::test]
+    async fn recorded_create_failure_does_not_wedge_its_schedule() {
+        let (state, control, store) = control_state();
+        let state = state.with_schedules(schedule_store(&hourly_schedule("wedged")));
+        // An earlier build stored this occurrence's failed `thread.create`
+        // and answered every later tick from that receipt.
+        store
+            .control_put_command_receipt(&milim_storage::ControlCommandReceiptRecord {
+                command_id: "schedule:wedged:3600:create".to_string(),
+                device_id: Some("system:scheduler".to_string()),
+                thread_id: None,
+                command_kind: "thread.create".to_string(),
+                request_json: "{}".to_string(),
+                result_json: serde_json::json!({
+                    "command_id": "schedule:wedged:3600:create",
+                    "status": "failed",
+                    "message": "sqlite: database is locked",
+                    "data": null,
+                })
+                .to_string(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+
+        assert!(fire_due(&state, 10_000).await.is_err());
+        let schedules = state.schedules.clone().unwrap();
+        let due = schedules.due(10_000).unwrap();
+        assert_eq!(due.len(), 1, "a failed occurrence stays due for its retry");
+        assert_eq!(due[0].failed_attempts, 1);
+
+        // The retry creates the thread under its own command id.
+        assert_eq!(fire_due(&state, 10_030).await.unwrap(), 1);
+        assert!(schedules.due(10_060).unwrap().is_empty());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(store
+            .control_thread("schedule-wedged-3600")
+            .unwrap()
+            .is_some());
+        assert_eq!(store.control_runs(false).unwrap().len(), 1);
+        drop(control);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn occurrence_that_keeps_failing_is_skipped_after_bounded_retries() {
+        let path =
+            std::env::temp_dir().join(format!("milim-schedule-fault-{}.db", uuid::Uuid::new_v4()));
+        let store = Arc::new(UserDataStore::new(Database::open(&path).unwrap()).unwrap());
+        let control = control::RunManager::new(store.clone(), "Schedule fault fixture").unwrap();
+        let state = AppState::new(Arc::new(TestBackend::new()), ServerConfiguration::default())
+            .with_control(control)
+            .with_schedules(schedule_store(&hourly_schedule("flaky")));
+        let injector = Database::open(&path).unwrap();
+        injector
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_thread_insert BEFORE INSERT ON user_sessions
+                 BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+            )
+            .unwrap();
+        let schedules = state.schedules.clone().unwrap();
+
+        for attempt in 1..=milim_automation::MAX_DISPATCH_ATTEMPTS {
+            let now = 10_000 + i64::from(attempt) * 30;
+            assert_eq!(schedules.due(now).unwrap().len(), 1, "attempt {attempt}");
+            let error = fire_due(&state, now).await.unwrap_err();
+            assert!(error.to_string().contains("injected storage failure"));
+        }
+        // The occurrence is given up on instead of being retried forever.
+        assert!(schedules.due(10_200).unwrap().is_empty());
+        assert!(store.control_runs(false).unwrap().is_empty());
+
+        // The schedule's next occurrence fires normally once storage works.
+        injector
+            .conn()
+            .execute_batch("DROP TRIGGER fail_thread_insert;")
+            .unwrap();
+        let next = schedules.due(20_000).unwrap();
+        assert_eq!(next[0].scheduled_for, 10_800);
+        assert_eq!(next[0].failed_attempts, 0);
+        assert_eq!(fire_due(&state, 20_000).await.unwrap(), 1);
+        assert!(store
+            .control_thread("schedule-flaky-10800")
+            .unwrap()
+            .is_some());
+
+        for extension in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(extension));
+        }
     }
 }
