@@ -145,6 +145,24 @@ pub struct Database {
     options: DatabaseOptions,
 }
 
+/// How much of a checkpointed WAL (or a finished rollback journal) SQLite
+/// leaves on disk.
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+impl Drop for Database {
+    /// Refresh query-planner statistics on a clean close, as SQLite
+    /// recommends for long-lived connections. The work is bounded, never
+    /// waits on another connection, and a failure (a read-only connection, a
+    /// busy database) changes nothing.
+    fn drop(&mut self) {
+        if self.path.is_some() {
+            let _ = self.conn.execute_batch(
+                "PRAGMA busy_timeout = 0; PRAGMA analysis_limit = 400; PRAGMA optimize;",
+            );
+        }
+    }
+}
+
 impl Database {
     /// Open (creating if needed) a database file with WAL + foreign keys on.
     pub fn open(path: &Path) -> Result<Self> {
@@ -155,6 +173,15 @@ impl Database {
     pub fn open_with_options(path: &Path, options: DatabaseOptions) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        // The database holds chats and settings in plaintext, so only its
+        // owner may read it. SQLite gives the WAL, shared-memory, and
+        // rollback-journal files it creates later the main file's mode.
+        crate::private_file::ensure_owner_only_file(path)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            crate::private_file::restrict_to_owner(Path::new(&sidecar))?;
         }
         let conn = Connection::open(path).map_err(sqlite)?;
         Self::configure(&conn, options)?;
@@ -198,6 +225,10 @@ impl Database {
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(sqlite)?;
         }
+        // Without a limit a WAL that grew during a burst of writes keeps its
+        // size on disk after it is checkpointed.
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)
+            .map_err(sqlite)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(sqlite)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -230,9 +261,27 @@ impl Database {
     }
 
     /// Apply migrations for one subsystem, allowing shared database files.
+    ///
+    /// Refuses a database whose recorded version is newer than the newest
+    /// migration given: it was written by a later milim, and an older binary
+    /// (an update rollback, an old portable build) would fail on it with
+    /// opaque SQL errors or write rows that lack newer columns.
     pub fn migrate_scoped(&self, scope: &str, migrations: &[Migration]) -> Result<()> {
         self.ensure_migrations_table(scope)?;
         let current = self.schema_version_scoped(scope)?;
+        let newest = migrations.iter().map(|m| m.version).max().unwrap_or(0);
+        if current > newest {
+            let file = self
+                .path
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "the in-memory database".to_string());
+            return Err(Error::Other(format!(
+                "{file} was written by a newer version of milim: its \"{scope}\" schema is \
+                 version {current}, and this version of milim supports up to version {newest}. \
+                 Update milim to open it, or restore a backup made with this version."
+            )));
+        }
         for m in migrations {
             if m.version > current {
                 self.conn
@@ -374,6 +423,7 @@ impl Database {
         self.conn
             .execute("VACUUM INTO ?1", params![target.to_string_lossy().as_ref()])
             .map_err(sqlite)?;
+        crate::private_file::restrict_to_owner(target)?;
         let snapshot = Connection::open(target).map_err(sqlite)?;
         let check: String = snapshot
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
@@ -718,6 +768,13 @@ const USER_DATA_MIGRATIONS: &[Migration] = &[
         CREATE INDEX IF NOT EXISTS idx_user_session_messages_compaction_created
             ON user_session_messages(json_extract(message_json, '$.compaction.createdAt'))
             WHERE json_extract(message_json, '$.compaction.summary') IS NOT NULL;",
+    },
+    Migration {
+        version: 13,
+        name: "drop_duplicate_timeline_index",
+        // The primary key (thread_id, epoch, seq) already indexes these
+        // columns; the copy only cost a second write per timeline event.
+        sql: "DROP INDEX IF EXISTS idx_user_timeline_thread_seq;",
     },
 ];
 
@@ -6582,6 +6639,230 @@ mod tests {
     }
     use super::*;
     use std::sync::Arc;
+
+    fn temp_db_dir(name: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "milim-storage-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_database_from_a_newer_milim_is_refused_with_both_versions_named() {
+        let newer = [
+            Migration {
+                version: 1,
+                name: "notes",
+                sql: "CREATE TABLE notes (id TEXT PRIMARY KEY);",
+            },
+            Migration {
+                version: 2,
+                name: "notes_body",
+                sql: "ALTER TABLE notes ADD COLUMN body TEXT NOT NULL DEFAULT '';",
+            },
+        ];
+        let db = Database::open_in_memory().unwrap();
+        db.migrate_scoped("notes", &newer).unwrap();
+
+        // An older binary knows only the first migration.
+        let error = db
+            .migrate_scoped("notes", &newer[..1])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("newer version of milim"), "{error}");
+        assert!(error.contains("\"notes\" schema is version 2"), "{error}");
+        assert!(error.contains("supports up to version 1"), "{error}");
+        assert_eq!(db.schema_version_scoped("notes").unwrap(), 2);
+
+        // The same and newer binaries still open it, and other scopes in the
+        // file are judged on their own version.
+        db.migrate_scoped("notes", &newer).unwrap();
+        db.migrate_scoped("secrets", SECRETS_MIGRATIONS).unwrap();
+    }
+
+    #[test]
+    fn user_data_from_a_newer_milim_does_not_open() {
+        let dir = temp_db_dir("downgrade");
+        let path = dir.join("milim.db");
+        let newest = USER_DATA_MIGRATIONS.last().unwrap().version;
+        {
+            let db = Database::open(&path).unwrap();
+            db.migrate_scoped("user_data", USER_DATA_MIGRATIONS)
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO _migrations (scope, version, name) VALUES ('user_data', ?1, 'from_the_future')",
+                    params![newest + 1],
+                )
+                .unwrap();
+        }
+        let error = match UserDataStore::new(Database::open(&path).unwrap()) {
+            Ok(_) => panic!("a newer schema must not open"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("milim.db"), "{error}");
+        assert!(
+            error.contains(&format!("version {}", newest + 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("up to version {newest}")),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_files_are_readable_by_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let sidecar = |path: &Path, suffix: &str| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let dir = temp_db_dir("permissions");
+
+        // A new database, and the WAL files SQLite creates beside it.
+        let fresh = dir.join("fresh.db");
+        let db = Database::open(&fresh).unwrap();
+        db.migrate(SECRETS_MIGRATIONS).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let file = sidecar(&fresh, suffix);
+            assert!(file.exists(), "{}", file.display());
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        drop(db);
+
+        // A database left world-readable by an earlier version is tightened
+        // when it is next opened, sidecar files included.
+        let legacy = dir.join("legacy.db");
+        {
+            let conn = Connection::open(&legacy).unwrap();
+            conn.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let legacy_files = [
+            legacy.clone(),
+            sidecar(&legacy, "-wal"),
+            sidecar(&legacy, "-shm"),
+        ];
+        for file in &legacy_files[1..] {
+            std::fs::write(file, b"").unwrap();
+        }
+        for file in &legacy_files {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let db = Database::open(&legacy).unwrap();
+        for file in &legacy_files {
+            if file.exists() {
+                assert_eq!(mode(file), 0o600, "{}", file.display());
+            }
+        }
+        assert_eq!(mode(&legacy), 0o600);
+        let rows: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wal_size_is_bounded_and_a_clean_close_refreshes_planner_statistics() {
+        let dir = temp_db_dir("maintenance");
+        let path = dir.join("stats.db");
+        {
+            let db = Database::open(&path).unwrap();
+            let limit: i64 = db
+                .conn()
+                .pragma_query_value(None, "journal_size_limit", |row| row.get(0))
+                .unwrap();
+            assert_eq!(limit, JOURNAL_SIZE_LIMIT_BYTES);
+            db.conn()
+                .execute_batch(
+                    "CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL);
+                     CREATE INDEX idx_events_kind ON events(kind);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                     INSERT INTO events (id, kind) SELECT i, 'kind-' || (i % 7) FROM n;",
+                )
+                .unwrap();
+            let matched: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind = 'kind-3'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(matched > 0);
+            // Dropping the handle is the clean close.
+        }
+        let db = Database::open(&path).unwrap();
+        let analyzed: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_stat1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(analyzed, 1, "PRAGMA optimize should have analyzed `events`");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_duplicate_timeline_index_is_dropped_and_the_primary_key_serves_its_queries() {
+        let db = Database::open_in_memory().unwrap();
+        let before_drop = USER_DATA_MIGRATIONS
+            .iter()
+            .position(|migration| migration.name == "drop_duplicate_timeline_index")
+            .unwrap();
+        let index_count = |db: &Database| -> i64 {
+            db.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_user_timeline_thread_seq'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        db.migrate_scoped("user_data", &USER_DATA_MIGRATIONS[..before_drop])
+            .unwrap();
+        assert_eq!(index_count(&db), 1);
+        db.migrate_scoped("user_data", USER_DATA_MIGRATIONS)
+            .unwrap();
+        assert_eq!(index_count(&db), 0);
+
+        let plan: Vec<String> = db
+            .conn()
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT data_json FROM user_timeline_events
+                 WHERE thread_id = 't' AND epoch = 'e' AND seq > 5 ORDER BY seq",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("USING INDEX sqlite_autoindex_user_timeline_events_")
+                && plan.contains("(thread_id=? AND epoch=? AND seq>?)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
 
     #[test]
     fn migrations_apply_once_and_track_version() {
