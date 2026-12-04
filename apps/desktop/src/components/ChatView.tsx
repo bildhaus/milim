@@ -24,6 +24,7 @@ import {
   requestComposerCompletion,
   codexRuntimeModel,
   inferAttachmentMime,
+  isAmbiguousControlFailure,
   createControlCommandId,
   getControlBootstrap,
   getControlEffectiveRunPreview,
@@ -60,6 +61,7 @@ import {
   runWorkspaceGitAction,
   saveArtifactFile,
   sendControlCommand,
+  sendControlCommandWithRetry,
   searchGraphMemory,
   selectSkills,
   setComputerUse,
@@ -232,6 +234,11 @@ import {
   sanitizeAiThreadTitle,
   shouldReplaceThreadTitle,
 } from "../lib/threadTitles";
+import {
+  backgroundThreadNoticeMessage,
+  threadNoticeRoute,
+  unconfirmedSendMessage,
+} from "../lib/threadNotices";
 import {
   chatExportFilename,
   exportedSessionCandidate,
@@ -6721,6 +6728,23 @@ export function ChatView({
     }
   }
 
+  /** Shows a turn's notice on the thread that raised it, even after a switch. */
+  function notifyThread(sessionId: string, notice: ChatNotice) {
+    const sessions = useSessions.getState();
+    const route = threadNoticeRoute(sessions.activeId, sessionId, notice.tone);
+    if (route === "chat") {
+      setChatNotice(notice);
+    } else if (route === "app") {
+      useUiPreferences.getState().pushNotice({
+        tone: notice.tone,
+        message: backgroundThreadNoticeMessage(
+          sessions.sessions.find((session) => session.id === sessionId)?.title,
+          notice.message,
+        ),
+      });
+    }
+  }
+
   async function runCanonicalControlTurn(
     convo: ChatMessage[],
     options: RunTurnOptions,
@@ -6752,7 +6776,7 @@ export function ChatView({
       if (options.canonicalAction !== "regenerate") {
         setMessages(sessionId, baseMessages, { autoTitle: false });
       }
-      setChatNotice({ tone: "error", message });
+      notifyThread(sessionId, { tone: "error", message });
       return { status: "error", messages: sessionMessages(sessionId, convo), error: message };
     }
     const controller = claimTurnGeneration({
@@ -6769,12 +6793,15 @@ export function ChatView({
     }
     store.setSessionHostBusy(sessionId, true);
     let accepted = false;
+    // Set when the send failed without a definite answer even after its
+    // retry: the runtime may have accepted the turn.
+    let sendUnconfirmed = false;
     let activeRunId: string | null = null;
     if (options.canonicalAction !== "regenerate") {
       setMessages(sessionId, convo, { autoTitle: autoTitleChats });
     }
     try {
-      const command = await sendControlCommand({
+      const command = await sendControlCommandWithRetry({
         command_id: createControlCommandId(),
         kind:
           options.canonicalAction === "regenerate"
@@ -6794,10 +6821,13 @@ export function ChatView({
                 ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
                 ...(last.answersDecision ? { answers_decision: last.answersDecision } : {}),
               },
+      }).catch((error: unknown) => {
+        sendUnconfirmed = isAmbiguousControlFailure(error);
+        throw error;
       });
       if (command.status === "queued") {
         store.setSessionHostBusy(sessionId, true);
-        setChatNotice({
+        notifyThread(sessionId, {
           tone: "info",
           message: "Message queued by the milim runtime and safe to close or reload.",
         });
@@ -6877,10 +6907,16 @@ export function ChatView({
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!accepted && options.canonicalAction !== "regenerate") {
+      // Only a definite rejection removes the optimistic user message. After
+      // an unconfirmed send the runtime may be running the turn, so the
+      // message stays and the notice says its delivery is unknown.
+      if (!accepted && !sendUnconfirmed && options.canonicalAction !== "regenerate") {
         setMessages(sessionId, baseMessages, { autoTitle: false });
       }
-      setChatNotice({ tone: "error", message });
+      notifyThread(sessionId, {
+        tone: "error",
+        message: sendUnconfirmed ? unconfirmedSendMessage(message) : message,
+      });
       return { status: "error", messages: sessionMessages(sessionId), error: message };
     } finally {
       if (activeRunId && canonicalRunIdsRef.current.get(sessionId) === activeRunId) {
