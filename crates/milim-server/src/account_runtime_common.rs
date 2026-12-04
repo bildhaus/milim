@@ -14,8 +14,7 @@ use crate::codex_bridge::AccountWorkerEvent;
 /// Normalizes a requested tool approval policy to `review`, `open`, or
 /// `guarded`. Anything else, including no policy, is `guarded`.
 ///
-/// The OpenCode and Pi bridges match the requested policy exactly instead, so
-/// a missing or unrecognized policy is not treated as `guarded` there.
+/// All four bridges (Claude, Codex, OpenCode and Pi) normalize through this.
 pub(crate) fn account_runtime_policy(value: Option<&str>) -> &'static str {
     match value.map(str::trim) {
         Some("review") => "review",

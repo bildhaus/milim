@@ -61,10 +61,10 @@ for (const needle of [
   "path: apps/desktop/tester-artifacts/release-upgrade",
   "node scripts/generate-release-manifest.mjs",
   "node scripts/verify-release-manifest.mjs",
-  "actions/upload-artifact@v6",
+  "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
   "release-manifest-${{ matrix.artifact }}",
   "updater-checksums-${{ matrix.artifact }}",
-  "actions/download-artifact@v8",
+  "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2",
   "node apps/desktop/scripts/merge-release-manifests.mjs release-manifests release-published",
   "milim-windows-x64-portable.exe",
   "milim-macos-universal.dmg",
@@ -221,14 +221,14 @@ for (const needle of [
   "permissions:\n      contents: read",
   checkoutReleaseTagRef,
   "pnpm -C apps/desktop install --frozen-lockfile",
-  "uses: actions/upload-artifact@v6",
+  "uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
 ]) {
   assertIncludes(runtimeEvidenceJob, needle, "runtime evidence job");
 }
 for (const line of [
   "        run: pnpm -C apps/desktop perf:canonical",
   "          MILIM_PERF_ARTIFACT_DIR: ${{ github.workspace }}/apps/desktop/tester-artifacts/runtime-evidence",
-  "        uses: actions/upload-artifact@v6",
+  "        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
   "          name: runtime-evidence-windows",
   "          path: apps/desktop/tester-artifacts/runtime-evidence",
   "          if-no-files-found: error",
@@ -242,7 +242,7 @@ assertNotIncludes(runtimeEvidenceJob, "            . -> target", "runtime eviden
 assertBefore(
   runtimeEvidenceJob,
   "pnpm -C apps/desktop perf:canonical",
-  "actions/upload-artifact@v6",
+  "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
   "runtime evidence job",
 );
 

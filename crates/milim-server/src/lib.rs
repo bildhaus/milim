@@ -711,8 +711,8 @@ where
     .await
 }
 
-/// Build a CORS layer. An empty allow-list yields a permissive dev policy
-/// (loopback tooling); a non-empty list restricts to those origins.
+/// Build a CORS layer. An empty allow-list grants no browser origin
+/// cross-origin access; a non-empty list allows exactly those origins.
 fn build_cors(origins: &[String]) -> CorsLayer {
     if origins.is_empty() {
         return CorsLayer::new();

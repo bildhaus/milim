@@ -48,7 +48,7 @@ Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim
 | milim shows "milim could not start" | Startup could not open the local database, bind its loopback servers, or initialize the chat runtime. The alert names the failure; details are in the diagnostics log. Fix the reported cause, then relaunch. |
 | A database "was written by a newer version of milim" | An older milim was started on data that a newer one already upgraded (for example after rolling back an update). milim refuses to open it rather than risk damaging it; the message names the schema version found and the newest one this build supports. Install the newer version again, or restore a backup made with the older one. |
 | Request rejected with "request Origin is not allowed for this listener" | A browser page on another site called the local server. Serve the page from `localhost`, or add its origin to `allowedOrigins` in the server config. |
-| Desktop recovery screen appears | Open the local logs for the recorded failure, then restart milim from the same screen. Saved chats and settings remain on device. |
+| Desktop recovery screen appears | Open the local logs for the recorded failure. **New chat** or **Open a different chat** reloads the window on another chat without stopping running chats; **Restart milim** restarts the app and interrupts unfinished runs. Saved chats and settings remain on device. |
 
 ## Next reading path
 

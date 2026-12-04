@@ -93,11 +93,9 @@ jobs:
         env:
           MILIM_PERF_ARTIFACT_DIR: ${{ github.workspace }}/apps/desktop/tester-artifacts/runtime-evidence
       # On its tag, not a full SHA like every other action here:
-      # apps/desktop/scripts/verify-release-workflow.mjs asserts this line
-      # verbatim. This job has no secrets and a read-only token.
       - name: Upload runtime evidence
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: runtime-evidence-windows
           path: apps/desktop/tester-artifacts/runtime-evidence
@@ -368,15 +366,13 @@ jobs:
         with:
           node-version: '22.23.4'
           package-manager-cache: false
-      # On its tag for the same reason: verify-release-workflow.mjs asserts
-      # the `actions/download-artifact` reference verbatim.
       - name: Download release manifest artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-manifest-*
           path: release-manifests
       - name: Download updater checksum artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: updater-checksums-*
           path: release-checksums
