@@ -51,14 +51,45 @@ const item = (
     "overlapping timeline pages should not duplicate an epoch:seq item",
   );
   appendControlTimelineItems(timeline, known, [
-    { ...item(3, "assistant_delta", { text: "c" }), epoch: "epoch-2" },
     item(0, "run_status", { status: "accepted" }),
   ]);
   assert.deepEqual(
     timeline.map((entry) => `${entry.epoch}:${entry.seq}`),
-    ["epoch-1:0", "epoch-1:1", "epoch-1:2", "epoch-1:3", "epoch-2:3"],
-    "a new epoch keeps its item and an out-of-order page is re-sorted by seq",
+    ["epoch-1:0", "epoch-1:1", "epoch-1:2", "epoch-1:3"],
+    "an out-of-order page is re-sorted by seq",
   );
+
+  // A rewritten timeline restarts seq under a new epoch. Its items replace the
+  // old epoch's instead of interleaving with them by seq.
+  const epoch2 = (seq: number, text: string): ControlTimelineItemV1 => ({
+    ...item(seq, "assistant_delta", { text }),
+    id: `epoch-2-event-${seq}`,
+    epoch: "epoch-2",
+  });
+  appendControlTimelineItems(timeline, known, [epoch2(1, "x"), epoch2(2, "y")]);
+  assert.deepEqual(
+    timeline.map((entry) => `${entry.epoch}:${entry.seq}`),
+    ["epoch-2:1", "epoch-2:2"],
+    "a page from a new epoch should drop every item from the old epoch",
+  );
+  assert.deepEqual([...known].sort(), ["epoch-2:1", "epoch-2:2"], "the dedupe keys should follow the epoch change");
+  appendControlTimelineItems(timeline, known, [epoch2(2, "y"), epoch2(3, "z")]);
+  assert.deepEqual(
+    timeline.map((entry) => entry.seq),
+    [1, 2, 3],
+    "later pages of the new epoch should merge as usual",
+  );
+  appendControlTimelineItems(timeline, known, [], "epoch-3");
+  assert.deepEqual(timeline, [], "an empty page that reports a new epoch should still drop the old items");
+  assert.equal(known.size, 0, "an empty page from a new epoch should clear the dedupe keys");
+  appendControlTimelineItems(timeline, known, [epoch2(9, "stale"), { ...epoch2(1, "new"), epoch: "epoch-3" }], "epoch-3");
+  assert.deepEqual(
+    timeline.map((entry) => `${entry.epoch}:${entry.seq}`),
+    ["epoch-3:1"],
+    "items that do not belong to the page's epoch should be ignored",
+  );
+  appendControlTimelineItems(timeline, known, []);
+  assert.equal(timeline.length, 1, "an empty page with no epoch should change nothing");
 }
 
 assert.deepEqual(

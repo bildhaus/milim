@@ -23,3 +23,9 @@ export function mcpAppFallbackText(value: unknown): string | undefined {
   if (!text) return undefined;
   return text.length > 8000 ? `${text.slice(0, 7997)}...` : text;
 }
+
+/** Host identity sent to MCP Apps during the `ui/initialize` handshake. */
+export function mcpAppHostInfo(appVersion: string | null | undefined): { name: string; version: string } {
+  // The version is unknown outside the desktop shell and until it has loaded.
+  return { name: "milim", version: appVersion?.trim() || "0.0.0" };
+}

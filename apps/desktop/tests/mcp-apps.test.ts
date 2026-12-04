@@ -11,7 +11,8 @@ import {
   niceChartTicks,
   parseNativeChartSpec,
 } from "../src/components/NativeChartView.js";
-import { mcpAppFallbackText, parseMcpAppArguments } from "../src/lib/mcpApps.js";
+import { readFileSync } from "node:fs";
+import { mcpAppFallbackText, mcpAppHostInfo, parseMcpAppArguments } from "../src/lib/mcpApps.js";
 import { groupCompletedStreamActivity } from "../src/lib/streamParts.js";
 import { accountRuntimeToolPart, toolCompletedPart } from "../src/lib/turnEvents.js";
 
@@ -31,6 +32,18 @@ assert(
   mcpAppFallbackText({ content: [{ type: "text", text: "Fallback chart data" }] }) === "Fallback chart data",
   "text fallback should remain available when the app cannot load",
 );
+
+// MCP Apps are told the real app version, not a number frozen in the source.
+assert(mcpAppHostInfo("0.2.77").name === "milim", "the host should identify itself as milim");
+assert(mcpAppHostInfo(" 0.2.77 ").version === "0.2.77", "the host version should be the running app version");
+assert(mcpAppHostInfo(null).version === "0.0.0", "an unknown version should still be a valid version string");
+assert(mcpAppHostInfo("  ").version === "0.0.0", "a blank version should still be a valid version string");
+const mcpAppViewSource = readFileSync(new URL("../../src/components/McpAppView.tsx", import.meta.url), "utf8");
+assert(
+  mcpAppViewSource.includes("mcpAppHostInfo(useUpdateStore.getState().currentVersion)"),
+  "the App bridge should report the version the update store read from the desktop shell",
+);
+assert(!/version:\s*"\d+\.\d+\.\d+"/.test(mcpAppViewSource), "McpAppView must not hardcode a host version");
 
 const appPart = toolCompletedPart({
   type: "tool_result",

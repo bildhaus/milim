@@ -516,7 +516,7 @@ export function isTauriRuntime(): boolean {
 /** `isTauriRuntime()` sampled once at module load, for render-time checks. */
 export const inTauri = isTauriRuntime();
 
-let tokenPromise: Promise<string | null> | null = null;
+let tokenPromise: Promise<string> | null = null;
 let apiBasePromise: Promise<string> | null = null;
 let startupProviderRefreshPromise: Promise<boolean> | null = null;
 let codexRateLimitCache:
@@ -528,16 +528,29 @@ let accountRuntimeCatalogInFlight = new Map<
   Promise<Record<AccountRuntimeKind, ModelInfo[]>>
 >();
 
+// Only a successful lookup is cached. A failed one (the backend was not ready
+// yet) falls back for that call and is retried by the next, instead of leaving
+// every later request without a token or on the wrong port until reload.
 async function localApiToken(): Promise<string | null> {
   if (!inTauri) return null;
-  tokenPromise ??= invoke<string>("api_token").catch(() => null);
-  return tokenPromise;
+  const lookup = (tokenPromise ??= invoke<string>("api_token"));
+  try {
+    return await lookup;
+  } catch {
+    if (tokenPromise === lookup) tokenPromise = null;
+    return null;
+  }
 }
 
 async function localApiBaseUrl(): Promise<string> {
   if (!inTauri) return DEFAULT_BASE;
-  apiBasePromise ??= invoke<string>("api_base_url").catch(() => DEFAULT_BASE);
-  return apiBasePromise;
+  const lookup = (apiBasePromise ??= invoke<string>("api_base_url"));
+  try {
+    return await lookup;
+  } catch {
+    if (apiBasePromise === lookup) apiBasePromise = null;
+    return DEFAULT_BASE;
+  }
 }
 
 export async function apiBaseUrl(): Promise<string> {
@@ -906,6 +919,71 @@ async function authFetch(
   return fetch(resolvedInput, { ...init, headers });
 }
 
+/** Control requests are short JSON exchanges with the local service. */
+const CONTROL_REQUEST_TIMEOUT_MS = 30_000;
+
+/** The local service did not answer a control request in time. It may still have applied it. */
+export class ControlRequestTimeoutError extends Error {
+  constructor() {
+    super("The milim service did not respond in time. Check that milim is still running, then try again.");
+    this.name = "ControlRequestTimeoutError";
+  }
+}
+
+/** The local service answered a control request with an HTTP error status. */
+export class ControlRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ControlRequestError";
+    this.status = status;
+  }
+}
+
+/**
+ * `authFetch` for the non-streaming `/control/v1` endpoints, with a deadline
+ * that also covers reading the body, so a stalled local service fails the
+ * request instead of hanging its caller. Streaming endpoints keep `authFetch`.
+ */
+async function controlFetch(
+  input: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CONTROL_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await authFetch(input, { ...init, signal: controller.signal });
+    const body = await response.arrayBuffer();
+    return new Response(body.byteLength ? body : null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) throw new ControlRequestTimeoutError();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * True when a failed control command may still have been applied: no usable
+ * response arrived (network error, timeout, unreadable body) or the service
+ * failed while handling it (5xx). A 4xx or an explicit result is a definite
+ * answer. Ambiguous commands are retried with the same `command_id`, which the
+ * service answers from its receipt instead of applying twice.
+ */
+export function isAmbiguousControlFailure(error: unknown): boolean {
+  if (error instanceof ControlRequestError) return error.status >= 500;
+  return (
+    error instanceof ControlRequestTimeoutError ||
+    error instanceof TypeError ||
+    error instanceof SyntaxError
+  );
+}
+
 export interface MobileCompanionPairing {
   id: string;
   expires_at: number;
@@ -938,7 +1016,7 @@ export type ControlEventV1 = Omit<GeneratedControlEventV1, "data"> & {
 };
 
 export async function getControlBootstrap(): Promise<ControlBootstrapV1> {
-  const response = await authFetch(`${BASE}/control/v1/bootstrap`);
+  const response = await controlFetch(`${BASE}/control/v1/bootstrap`);
   if (!response.ok) {
     throw new Error(await responseErrorMessage(response, "Control bootstrap failed."));
   }
@@ -953,7 +1031,7 @@ export async function getControlTimeline(
   if (query.tail != null) params.set("tail", String(query.tail));
   if (query.afterSeq != null) params.set("after_seq", String(query.afterSeq));
   if (query.beforeSeq != null) params.set("before_seq", String(query.beforeSeq));
-  const response = await authFetch(
+  const response = await controlFetch(
     `${BASE}/control/v1/threads/${encodeURIComponent(threadId)}/timeline?${params}`,
   );
   if (!response.ok) {
@@ -963,7 +1041,7 @@ export async function getControlTimeline(
 }
 
 export async function getControlRunInspection(runId: string): Promise<RunInspectionV1> {
-  const response = await authFetch(`${BASE}/control/v1/runs/${encodeURIComponent(runId)}`);
+  const response = await controlFetch(`${BASE}/control/v1/runs/${encodeURIComponent(runId)}`);
   if (!response.ok) {
     throw new Error(await responseErrorMessage(response, "Run details fetch failed."));
   }
@@ -974,7 +1052,7 @@ export async function getControlEffectiveRunPreview(
   threadId: string,
   request: EffectiveRunPreviewRequestV1,
 ): Promise<EffectiveRunPreviewV1> {
-  const response = await authFetch(
+  const response = await controlFetch(
     `${BASE}/control/v1/threads/${encodeURIComponent(threadId)}/effective-run`,
     {
       method: "POST",
@@ -995,7 +1073,7 @@ export async function getControlRunEvents(
 ): Promise<RunEventPageV1> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (afterSeq != null) params.set("after_seq", String(afterSeq));
-  const response = await authFetch(
+  const response = await controlFetch(
     `${BASE}/control/v1/runs/${encodeURIComponent(runId)}/events?${params}`,
   );
   if (!response.ok) {
@@ -1017,22 +1095,41 @@ export async function getControlRunDetails(
 export async function sendControlCommand(
   command: ControlCommandV1,
 ): Promise<ControlCommandResultV1> {
-  const response = await authFetch(`${BASE}/control/v1/commands`, {
+  const response = await controlFetch(`${BASE}/control/v1/commands`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(command),
   });
   if (!response.ok) {
-    throw new Error(await responseErrorMessage(response, "Control command failed."));
+    throw new ControlRequestError(
+      await responseErrorMessage(response, "Control command failed."),
+      response.status,
+    );
   }
   return response.json() as Promise<ControlCommandResultV1>;
+}
+
+/**
+ * Sends a command and, when the first attempt fails ambiguously, sends it once
+ * more with the same `command_id`. The caller sees a definite rejection at
+ * once, and an ambiguous failure only if the retry is ambiguous as well.
+ */
+export async function sendControlCommandWithRetry(
+  command: ControlCommandV1,
+): Promise<ControlCommandResultV1> {
+  try {
+    return await sendControlCommand(command);
+  } catch (error) {
+    if (!isAmbiguousControlFailure(error)) throw error;
+    return sendControlCommand(command);
+  }
 }
 
 async function openControlEventSocket(
   signal: AbortSignal,
   onEvent: (event: ControlEventV1) => void,
 ): Promise<void> {
-  const response = await authFetch(`${BASE}/control/v1/socket-ticket`, {
+  const response = await controlFetch(`${BASE}/control/v1/socket-ticket`, {
     method: "POST",
   });
   if (!response.ok) {
@@ -5073,7 +5170,7 @@ export interface ApprovalAllowance {
 
 export async function getApprovalAllowances(threadId: string): Promise<ApprovalAllowance[]> {
   const body = await parseJsonResponse<{ allowances?: ApprovalAllowance[] }>(
-    await authFetch(
+    await controlFetch(
       `${BASE}/control/v1/threads/${encodeURIComponent(threadId)}/approval-allowances`,
     ),
     "Chat allowances failed",
@@ -5087,7 +5184,7 @@ export async function revokeApprovalAllowances(
   keys?: string[],
 ): Promise<ApprovalAllowance[]> {
   const body = await parseJsonResponse<{ allowances?: ApprovalAllowance[] }>(
-    await authFetch(
+    await controlFetch(
       `${BASE}/control/v1/threads/${encodeURIComponent(threadId)}/approval-allowances`,
       {
         method: "DELETE",
