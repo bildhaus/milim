@@ -1,0 +1,103 @@
+# Weekly cargo-audit of the default branch, for both lockfiles. The
+# `Dependency audit` job in ci.yml runs the same audit, but only when a pull
+# request or a push happens to trigger it, so an advisory published against a
+# dependency nobody is touching would go unnoticed. A failing audit fails this
+# run, and the `report` job opens one tracking issue (or comments on the open
+# one) and closes it once the audit passes again.
+name: Scheduled dependency audit
+
+on:
+  schedule:
+    # Mondays, 06:17 UTC.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Dependency audit (default branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Keep in step with the `Dependency audit` job in ci.yml.
+      CARGO_AUDIT_VERSION: 0.22.2
+    outputs:
+      root: ${{ steps.root.outcome }}
+      tauri: ${{ steps.tauri.outcome }}
+    steps:
+      # Always the default branch, also when dispatched from another ref.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Cache cargo-audit
+        id: cargo-audit-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
+      - name: Install cargo-audit
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
+      # Vulnerabilities fail the job; unmaintained, unsound, and yanked
+      # advisories are printed as warnings only (same as ci.yml).
+      - name: Audit root Cargo.lock
+        id: root
+        run: cargo audit --file Cargo.lock
+      # Audit the second lockfile even when the first one failed.
+      - name: Audit Tauri Cargo.lock
+        id: tauri
+        if: ${{ !cancelled() && steps.root.outcome != 'skipped' }}
+        run: cargo audit --file apps/desktop/src-tauri/Cargo.lock
+
+  # Only this job can write issues, and it runs no repository or third-party
+  # code: just `gh` with the default token.
+  report:
+    name: Track the audit result
+    needs: audit
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update, or close the tracking issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          ROOT_OUTCOME: ${{ needs.audit.outputs.root }}
+          TAURI_OUTCOME: ${{ needs.audit.outputs.tauri }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled dependency audit is failing"
+          number="$(gh issue list --state open --limit 500 --json number,title \
+            --jq "map(select(.title == \"$title\")) | (.[0].number // empty)")"
+          details="$(printf -- '- Root `Cargo.lock`: %s\n- Tauri `apps/desktop/src-tauri/Cargo.lock`: %s\n- Run: %s' \
+            "${ROOT_OUTCOME:-did not run}" "${TAURI_OUTCOME:-did not run}" "$RUN_URL")"
+          case "$AUDIT_RESULT" in
+            failure)
+              if [ -n "$number" ]; then
+                gh issue comment "$number" --body "$(printf 'The scheduled dependency audit is still failing.\n\n%s' "$details")"
+              else
+                gh issue create --title "$title" --body "$(printf 'The weekly `Scheduled dependency audit` workflow failed on the default branch: `cargo audit` reported a vulnerability advisory for a locked dependency, or the audit could not run (see the run log).\n\n%s\n\nEvery scheduled run comments here while the audit fails, and closes this issue when it passes again.' "$details")"
+              fi
+              ;;
+            success)
+              if [ -n "$number" ]; then
+                gh issue close "$number" --comment "$(printf 'The scheduled dependency audit passes again.\n\n%s' "$details")"
+              fi
+              ;;
+            *)
+              echo "Audit result is $AUDIT_RESULT; leaving the tracking issue as it is."
+              ;;
+          esac

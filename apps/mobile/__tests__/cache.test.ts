@@ -23,6 +23,7 @@ const mockExecute = jest.fn(async (sql: string, values: unknown[] = []) => {
     const preferences_json = modelPickerPreferences.get(String(values[0]));
     return {rows: preferences_json === undefined ? [] : [{preferences_json}]};
   }
+  if (sql.includes('randomblob(?)')) return {rows: [{value: 'ab'.repeat(Number(values[0]))}]};
   return {rows: []};
 });
 const mockExecuteBatch = jest.fn(async () => {
@@ -33,7 +34,7 @@ jest.mock('@op-engineering/op-sqlite', () => ({
   open: () => ({execute: mockExecute, executeBatch: mockExecuteBatch}),
 }));
 
-const {listHosts, readDraft, readModelPickerPreferences, readTimelineTail, saveDraft, saveModelPickerPreferences, saveTimelineTail} = require('../src/storage/cache') as typeof import('../src/storage/cache');
+const {listHosts, randomHex, readDraft, readModelPickerPreferences, readTimelineTail, saveDraft, saveModelPickerPreferences, saveTimelineTail} = require('../src/storage/cache') as typeof import('../src/storage/cache');
 
 test('enables WAL before the schema batch opens its transaction', async () => {
   await listHosts();
@@ -78,4 +79,9 @@ test('partitions drafts and timeline tails by host id', async () => {
   expect(await readDraft('host-b', 'shared-thread')).toBe('draft b');
   expect((await readTimelineTail('host-a', 'shared-thread'))?.epoch).toBe('a');
   expect((await readTimelineTail('host-b', 'shared-thread'))?.epoch).toBe('b');
+});
+
+test('reads host-verification randomness from SQLite as lowercase hex', async () => {
+  expect(await randomHex()).toBe('ab'.repeat(32));
+  expect(mockCalls.at(-1)).toBe('execute:SELECT lower(hex(randomblob(?))) AS value');
 });

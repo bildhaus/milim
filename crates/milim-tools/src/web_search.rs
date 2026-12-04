@@ -73,9 +73,17 @@ struct SearchResult {
 pub struct WebSearchTool {
     api_source: Option<Arc<dyn WebSearchApiSource>>,
     query_filter: Option<WebSearchQueryFilter>,
+    result_hosts: Option<crate::FetchHostTrust>,
 }
 
 impl WebSearchTool {
+    /// Let `http_fetch` read the results: every result URL's host joins
+    /// `trust`.
+    pub fn trusting_result_hosts(mut self, trust: crate::FetchHostTrust) -> Self {
+        self.result_hosts = Some(trust);
+        self
+    }
+
     /// Use a keyed API when `source` yields one; DuckDuckGo otherwise.
     pub fn with_api_source(mut self, source: Arc<dyn WebSearchApiSource>) -> Self {
         self.api_source = Some(source);
@@ -172,6 +180,11 @@ impl Tool for WebSearchTool {
             None => ("DuckDuckGo", search_duckduckgo(&sent).await?),
         };
         results.truncate(max_results);
+        if let Some(trust) = &self.result_hosts {
+            results
+                .iter()
+                .for_each(|result| trust.trust_url(&result.url));
+        }
         Ok(json!({
             "query": sent,
             "query_redacted": sent != query,

@@ -20,7 +20,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use crate::account_profiles::ResolvedAccountProfile;
 use crate::account_runtime_common::{
     account_runtime_policy, clean_optional, cli_path_warning, compact_json, is_cli_path_warning,
-    publish_worker, runtime_event_with_worker, tools_allowed, AccountWorkerEventSource,
+    publish_worker, runtime_event_with_worker, tools_allowed, AccountWorkerEventSource, StderrTail,
 };
 use crate::account_runtime_events::{
     canonicalize_runtime_stream, serialize_runtime_event, HarnessEvent,
@@ -29,6 +29,9 @@ use crate::privacy::Unredactor;
 
 const CODEX_MODEL_FALLBACK: &str = "gpt-5.4";
 const CODEX_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long `codex app-server` may take to answer `initialize`. A healthy
+/// one answers in well under a second.
+const CODEX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_CLIENT_NAME: &str = "milim";
 const CODEX_CLIENT_TITLE: &str = "Milim";
 pub(crate) const MAX_ACCOUNT_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -1474,6 +1477,7 @@ struct CodexProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
+    stderr: Option<StderrTail>,
     next_id: u64,
 }
 
@@ -1538,11 +1542,21 @@ impl CodexProcess {
         experimental: bool,
     ) -> Result<Self> {
         let mut command = codex_command(profile);
+        command.arg("app-server");
+        Self::launch(command, experimental, CODEX_HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Start an app-server from `command` and complete its `initialize`
+    /// handshake within `handshake_timeout`.
+    async fn launch(
+        mut command: Command,
+        experimental: bool,
+        handshake_timeout: Duration,
+    ) -> Result<Self> {
         command
-            .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         // Don't flash a console window when spawning codex on Windows.
         #[cfg(windows)]
@@ -1563,15 +1577,37 @@ impl CodexProcess {
         let stdout = child.stdout.take().ok_or_else(|| {
             Error::Upstream("codex app-server stdout was not available".to_string())
         })?;
+        let stderr = child.stderr.take().map(StderrTail::capture);
         let mut proc = Self {
             _tree: tree,
             child,
             stdin,
             stdout: BufReader::new(stdout).lines(),
+            stderr,
             next_id: 1,
         };
-        proc.initialize(experimental).await?;
+        match tokio::time::timeout(handshake_timeout, proc.initialize(experimental)).await {
+            Ok(initialized) => initialized?,
+            // Dropping `proc` on the way out kills the unresponsive process.
+            Err(_) => {
+                let message = format!(
+                    "codex app-server did not answer within {} seconds of starting. Run \
+                     `codex` in a terminal to check that it starts and is signed in, then \
+                     try again.",
+                    handshake_timeout.as_secs_f32()
+                );
+                return Err(Error::Upstream(proc.explain(message).await));
+            }
+        }
         Ok(proc)
+    }
+
+    /// `message`, with what the app-server last wrote to stderr.
+    async fn explain(&mut self, message: String) -> String {
+        match self.stderr.as_mut() {
+            Some(stderr) => stderr.explain(message).await,
+            None => message,
+        }
     }
 
     async fn initialize(&mut self, experimental: bool) -> Result<()> {
@@ -1635,21 +1671,42 @@ impl CodexProcess {
     }
 
     async fn write_value(&mut self, value: &Value) -> Result<()> {
-        let line = serde_json::to_string(value)?;
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        Ok(())
+        let mut line = serde_json::to_string(value)?;
+        line.push('\n');
+        let written = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        }
+        .await;
+        match written {
+            Ok(()) => Ok(()),
+            // A closed pipe means the app-server is gone; say how it went.
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                Err(Error::Upstream(self.ended_message().await))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Why the app-server is no longer answering: its exit status, when it
+    /// has one, and what it last wrote to stderr.
+    async fn ended_message(&mut self) -> String {
+        // The exit status can trail the closed pipe by a moment.
+        let status = tokio::time::timeout(Duration::from_millis(250), self.child.wait())
+            .await
+            .ok()
+            .and_then(|status| status.ok());
+        let message = match status {
+            Some(status) => format!("codex app-server exited with {status}"),
+            None => "codex app-server closed stdout".to_string(),
+        };
+        self.explain(message).await
     }
 
     async fn read_value(&mut self) -> Result<Value> {
-        let line = self.stdout.next_line().await?.ok_or_else(|| {
-            let status = self.child.try_wait().ok().flatten();
-            match status {
-                Some(status) => Error::Upstream(format!("codex app-server exited with {status}")),
-                None => Error::Upstream("codex app-server closed stdout".to_string()),
-            }
-        })?;
+        let Some(line) = self.stdout.next_line().await? else {
+            return Err(Error::Upstream(self.ended_message().await));
+        };
         serde_json::from_str(&line).map_err(|e| {
             Error::Upstream(format!(
                 "codex app-server emitted invalid JSON: {e}; line={line}"
@@ -3365,5 +3422,89 @@ mod tests {
         assert!(is_cli_path_warning(&message));
         assert!(message.contains("codex"));
         assert!(message.contains("macOS"));
+    }
+
+    #[cfg(unix)]
+    fn fake_app_server(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script);
+        command
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_server_that_never_answers_fails_the_handshake_with_its_stderr() {
+        let started = std::time::Instant::now();
+        let error = match CodexProcess::launch(
+            fake_app_server("echo 'waiting for a login that never comes' >&2; exec sleep 30"),
+            false,
+            Duration::from_millis(300),
+        )
+        .await
+        {
+            Ok(_) => panic!("a silent app-server must not count as started"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the start is bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(error.contains("signed in"), "{error}");
+        assert!(
+            error.contains("waiting for a login that never comes"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_server_that_exits_reports_its_status_and_stderr() {
+        let error = match CodexProcess::launch(
+            fake_app_server("echo 'error: unknown subcommand app-server' >&2; exit 3"),
+            false,
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(_) => panic!("an app-server that exited must not count as started"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("codex app-server exited with"), "{error}");
+        assert!(error.contains("3"), "{error}");
+        assert!(
+            error.contains("error: unknown subcommand app-server"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_server_stderr_is_drained_and_only_its_tail_is_kept() {
+        // Far more than a pipe holds: the handshake completes only if stderr
+        // is read while the process runs.
+        let script = r#"
+            i=0
+            while [ $i -lt 4000 ]; do
+              echo "noise line $i ................................................" >&2
+              i=$((i + 1))
+            done
+            echo 'the last thing it said' >&2
+            read request
+            echo '{"id":1,"result":{}}'
+            read initialized
+            exit 7
+        "#;
+        let mut proc =
+            CodexProcess::launch(fake_app_server(script), false, Duration::from_secs(20))
+                .await
+                .map_err(|error| error.to_string())
+                .expect("handshake completes while stderr is noisy");
+        let error = proc.read_value().await.unwrap_err().to_string();
+        assert!(error.contains("codex app-server exited with"), "{error}");
+        assert!(error.contains("the last thing it said"), "{error}");
+        assert!(!error.contains("noise line 0 "), "{error}");
+        assert!(error.len() < 4096, "the tail is bounded: {}", error.len());
     }
 }

@@ -55,6 +55,61 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
     o_series || gpt_major.is_some_and(|major| major >= 5) || id.starts_with("codex-")
 }
 
+/// Whether a 400 body rejects the reasoning effort a request sent
+/// (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses).
+/// Which values a model takes is model-dependent, so the caller steps down
+/// instead of failing the turn.
+pub(crate) fn rejects_reasoning_effort(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("reasoning_effort")
+        || body.contains("reasoning.effort")
+        || (body.contains("reasoning") && body.contains("effort"))
+}
+
+/// What to send after an endpoint rejected `sent`: the highest value the
+/// error lists as supported at or below it (else the lowest listed), or,
+/// when the error lists none, the nearest of `low`/`medium`/`high` below
+/// it. `None` means leave the field out so the model's default applies.
+pub(crate) fn reasoning_effort_fallback(
+    sent: ReasoningEffort,
+    body: &str,
+) -> Option<ReasoningEffort> {
+    const ORDER: [ReasoningEffort; 7] = [
+        ReasoningEffort::None,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+        ReasoningEffort::Max,
+    ];
+    let rank = |effort: ReasoningEffort| ORDER.iter().position(|known| *known == effort);
+    let text = body.to_ascii_lowercase();
+    // "Supported values are: 'low', 'medium', and 'high'."
+    let listed: Vec<ReasoningEffort> = text
+        .find("supported values")
+        .map(|at| &text[at..])
+        .into_iter()
+        .flat_map(|rest| rest.split(|c: char| !c.is_ascii_alphabetic()))
+        .filter_map(|word| ORDER.iter().copied().find(|effort| effort.as_str() == word))
+        .filter(|effort| *effort != sent)
+        .collect();
+    if !listed.is_empty() {
+        let sent_rank = rank(sent)?;
+        return listed
+            .iter()
+            .copied()
+            .filter(|effort| rank(*effort).is_some_and(|rank| rank < sent_rank))
+            .max_by_key(|effort| rank(*effort))
+            .or_else(|| listed.iter().copied().min_by_key(|effort| rank(*effort)));
+    }
+    match sent {
+        ReasoningEffort::Max | ReasoningEffort::Xhigh => Some(ReasoningEffort::High),
+        ReasoningEffort::Minimal => Some(ReasoningEffort::Low),
+        _ => None,
+    }
+}
+
 /// Whether a 400 from the Responses API rejected `reasoning.summary`, which
 /// OpenAI allows only for verified organizations.
 pub(crate) fn rejects_reasoning_summary(body: &str) -> bool {

@@ -24,7 +24,7 @@ use tokio::process::Command;
 
 use milim_core::proc::ProcessTreeGuard;
 use milim_core::{Error, Result};
-use milim_tools::shell_command::{is_read_only, ShellDialect};
+use milim_tools::shell_command::{is_read_only_within, ShellDialect};
 use milim_tools::{Tool, ToolConcurrency, ToolEffect};
 
 use super::{
@@ -134,7 +134,7 @@ fn running_processes_note(running: &[(String, String)]) -> Option<String> {
 /// tokens) must not reach model-run commands. Only `MILIM_*` variables whose
 /// names look secret are withheld; non-secret settings such as `MILIM_HOME`
 /// and the user's unrelated environment stay inherited.
-fn milim_secret_env_keys() -> Vec<std::ffi::OsString> {
+pub(super) fn milim_secret_env_keys() -> Vec<std::ffi::OsString> {
     std::env::vars_os()
         .filter_map(|(key, _)| {
             let name = key.to_str()?;
@@ -199,6 +199,41 @@ impl BaseEnv {
             vars.push(("PATH".into(), super::search::helper_search_path().clone()));
         }
         Self { vars }
+    }
+
+    /// Keep git from running a repository's own programs during a command
+    /// that runs without approval: no fsmonitor hook, no hooks directory,
+    /// and no index refresh (which would run `post-index-change`). The
+    /// settings are added after any `GIT_CONFIG_*` entries already present.
+    fn without_git_hooks(mut self) -> Self {
+        let count = self
+            .vars
+            .iter()
+            .find(|(key, _)| key == "GIT_CONFIG_COUNT")
+            .and_then(|(_, value)| value.to_str()?.parse::<usize>().ok())
+            .unwrap_or(0);
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let settings = [("core.fsmonitor", "false"), ("core.hooksPath", null)];
+        let mut added = vec![
+            ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+            (
+                "GIT_CONFIG_COUNT".to_string(),
+                (count + settings.len()).to_string(),
+            ),
+        ];
+        for (offset, (key, value)) in settings.into_iter().enumerate() {
+            let index = count + offset;
+            added.push((format!("GIT_CONFIG_KEY_{index}"), key.to_string()));
+            added.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
+        }
+        self.vars
+            .retain(|(key, _)| !added.iter().any(|(name, _)| key == name.as_str()));
+        self.vars.extend(
+            added
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+        self
     }
 
     /// The UTF-8 variables, keyed by [`env_key`], with their original names.
@@ -778,6 +813,27 @@ impl ShellTool {
             .unwrap_or_default()
     }
 
+    /// Whether `command` runs without approval in Review: it only reads,
+    /// stays inside the workspace, and starts from the unmodified
+    /// environment. A variable an earlier command exported (`PATH`,
+    /// `BASH_ENV`, `GIT_EXTERNAL_DIFF`, `RIPGREP_CONFIG_PATH`, ...) can
+    /// decide which program a listed name runs, so any override asks.
+    fn read_only(&self, command: &str) -> bool {
+        if !self.overrides().is_empty() {
+            return false;
+        }
+        let root = root_of(&self.ctx.ws).ok();
+        let canonical = root
+            .as_ref()
+            .and_then(|root| std::fs::canonicalize(root).ok());
+        let roots = [&root, &canonical]
+            .into_iter()
+            .flatten()
+            .filter_map(|root| root.to_str())
+            .collect::<Vec<_>>();
+        is_read_only_within(command, ShellDialect::host(), &roots)
+    }
+
     /// Persist the environment a command finished with, relative to `base`.
     /// Returns the variables this command changed, as `NAME` (set, or back
     /// to its inherited value) or `-NAME` (unset).
@@ -892,6 +948,7 @@ fn shell_description(label: &str) -> String {
         "Run a command on the host with {label}. The command is non-interactive: stdin is closed, so anything that prompts fails or waits until the timeout; pass flags such as --yes or --no-edit instead.\n\
          Use it for builds, tests, git, package managers, and other programs. Don't use it to read, search, or edit files when read_file, glob, grep, or edit_file can do it.\n\
          Commands start in the directory the previous command ended in (initially the working folder), so `cd` persists, and so do environment variables a command sets with {export} or unsets (MILIM_* variables excepted); a command that calls `exit` keeps the previous directory and environment. {chaining}\n\
+         Under Review approval a plain inspection command (`git status`, `ls -la src`, `rg foo src | head`) runs without asking; a `$` expansion, a path outside the working folder, a program given by path, or a variable exported earlier makes it ask first.\n\
          timeout_secs defaults to 120 (max 600). For servers, watchers, and other long-running processes set run_in_background, then use process_output and process_kill; do not background with `&`. Output beyond 512 KB per stream keeps its beginning and end.\n\
          Example: {{\"command\": \"cargo test -p core parser::\", \"timeout_secs\": 300}}"
     )
@@ -934,9 +991,7 @@ impl Tool for ShellTool {
     }
     fn effect_for_call(&self, args: &Value) -> ToolEffect {
         match args.get("command").and_then(Value::as_str) {
-            Some(command)
-                if !runs_in_background(args) && is_read_only(command, ShellDialect::host()) =>
-            {
+            Some(command) if !runs_in_background(args) && self.read_only(command) => {
                 ToolEffect::ReadOnly
             }
             _ => ToolEffect::Command,
@@ -1023,6 +1078,11 @@ impl Tool for ShellTool {
         let root = root_of(&self.ctx.ws)?;
         let start = self.start_dir()?;
         let base = BaseEnv::capture();
+        let base = if self.read_only(command) {
+            base.without_git_hooks()
+        } else {
+            base
+        };
         let overrides = self.overrides();
         let finished = run_foreground(
             &start,
@@ -1123,14 +1183,17 @@ impl Tool for ProcessKillTool {
     }
     fn description(&self) -> &str {
         "Stop a background shell process and its child processes, returning any output not yet read.\n\
-         Use it when you are done with a server or watcher started with run_in_background, or one that hangs. Background processes are also stopped when the run ends.\n\
+         Use it when you are done with a server or watcher started with run_in_background, or one that hangs. It needs no approval: it can only stop a process this chat started. Background processes are also stopped when the run ends.\n\
          Example: {\"process_id\": \"bg-1\"}"
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false})
     }
+    /// Read-only for approval: `process_id` names an entry of this chat's
+    /// (or run's) own table, so the call can only stop a background process
+    /// the same chat started with an approved `shell` command.
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Command
+        ToolEffect::ReadOnly
     }
     fn model_text(&self, result: &Value) -> Option<String> {
         chunk_text(result)

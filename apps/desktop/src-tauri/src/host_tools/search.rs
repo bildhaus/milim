@@ -3,7 +3,8 @@
 //! Inside a git repository the file set comes from `git ls-files`, so ignored
 //! files stay out; elsewhere a bounded walk skips VCS, dependency, build, and
 //! hidden directories. `grep` runs ripgrep when it is installed and falls back
-//! to an in-process regex scan over the same file set.
+//! to an in-process regex scan over the same file set. Both tools take
+//! `include_ignored` to search everything except `.git`.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -21,7 +22,7 @@ use milim_tools::{Tool, ToolConcurrency, ToolEffect};
 
 use super::{
     arg_str, explain_io, host_tool_scoping, missing_path, optional_arg_str, optional_bool,
-    optional_u64, path_description, read_path, root_of, safe_join, HostCtx, PathDisplay,
+    optional_u64, path_description, read_path, root_of, HostCtx, PathDisplay,
 };
 
 /// Paths one `glob` call returns.
@@ -590,7 +591,9 @@ impl Tool for GlobTool {
         let offset = usize::try_from(optional_u64(&args, "offset", 0)?).unwrap_or(usize::MAX);
         let include_ignored = optional_bool(&args, "include_ignored")?;
         let root = root_of(&self.ctx.ws)?;
-        let base = safe_join(&self.ctx.ws, rel)?;
+        // Resolved like read_file and grep, so a link that stays inside the
+        // working folder (a pnpm package, say) can be the search directory.
+        let base = read_path(&self.ctx.ws, rel)?;
         let shown = if rel.is_empty() { "." } else { rel };
         if !base.exists() {
             return Err(missing_path(&self.ctx, &base, shown, "glob"));
@@ -677,6 +680,8 @@ struct GrepRequest {
     case_insensitive: bool,
     /// Matches may span lines.
     multiline: bool,
+    /// Also search files that ignore rules exclude.
+    include_ignored: bool,
     mode: GrepMode,
     before: usize,
     after: usize,
@@ -783,7 +788,7 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search file contents with a regular expression (ripgrep syntax). Honors .gitignore and skips binary files and files over 2 MiB. output_mode: files_with_matches (default, newest first), content (path:line:text, with optional context lines), or count. Filter files with glob and/or type; page through long results with offset.\n\
+        "Search file contents with a regular expression (ripgrep syntax). Honors .gitignore (set include_ignored to search ignored files too) and skips binary files and files over 2 MiB. output_mode: files_with_matches (default, newest first), content (path:line:text, with optional context lines), or count. Filter files with glob and/or type; page through long results with offset.\n\
          Use it to find where text, a call, or a config key appears. Don't use it to find files by name (use glob); for an identifier's definition or real references, code_navigation is more precise when available.\n\
          Patterns match within one line unless multiline is set, which lets `.` and `\\n` span lines (for example `struct Config \\{.*?\\}`).\n\
          Example: {\"pattern\": \"fn \\\\w+_handler\", \"type\": \"rust\", \"output_mode\": \"content\", \"context\": 2}"
@@ -795,6 +800,7 @@ impl Tool for GrepTool {
             "glob":{"type":"string","description":"Only search files matching this glob, e.g. `*.rs` or `src/**/*.ts`."},
             "type":{"type":"string","description":"Only search files of this type: a language (rust, py, js, ts, go, java, c, cpp, md, json, yaml, ...) or a file extension."},
             "case_insensitive":{"type":"boolean","description":"Match case-insensitively. Default false."},
+            "include_ignored":{"type":"boolean","description":"Also search files that .gitignore excludes, such as build output and dependencies (only .git is skipped). Default false."},
             "multiline":{"type":"boolean","description":"Let a match span lines: `.` also matches line breaks and the pattern may contain `\\n` (like rg -U --multiline-dotall). A multi-line match is shown as its full lines and counts as one result. Default false."},
             "output_mode":{"type":"string","enum":["content","files_with_matches","count"],"description":"Default files_with_matches."},
             "context":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT,"description":"Lines of context before and after each match in content mode (like grep -C). Default 0."},
@@ -864,6 +870,12 @@ impl Tool for GrepTool {
                 "\n(The pattern is not a valid regex, so it was searched as literal text.)",
             );
         }
+        if let Some(path) = result["ignored_path"].as_str() {
+            let _ = write!(
+                out,
+                "\n({path} is ignored by .gitignore, so files in it may have been skipped. Set include_ignored: true to search ignored files.)"
+            );
+        }
         Some(out)
     }
     host_tool_scoping!();
@@ -917,6 +929,7 @@ impl Tool for GrepTool {
             types,
             case_insensitive: optional_bool(&args, "case_insensitive")?,
             multiline: optional_bool(&args, "multiline")?,
+            include_ignored: optional_bool(&args, "include_ignored")?,
             mode,
             before: before as usize,
             after: after as usize,
@@ -932,12 +945,19 @@ impl Tool for GrepTool {
                 Some(searched) => searched,
                 None => (grep_builtin(&request)?, "builtin"),
             };
-            Ok::<_, Error>(render_findings(
-                found,
-                &request,
-                &PathDisplay::new(&root),
-                engine,
-            ))
+            let display = PathDisplay::new(&root);
+            let mut result = render_findings(found, &request, &display, engine);
+            // An empty search of an ignored directory is easy to misread as
+            // "the text is not there".
+            if found_nothing(&result)
+                && request.offset == 0
+                && !request.include_ignored
+                && !request.target_is_file
+                && git_ignores(&request.target)
+            {
+                result["ignored_path"] = json!(display.show(&request.target));
+            }
+            Ok::<_, Error>(result)
         })
         .await
         .map_err(|error| Error::Other(format!("grep task failed: {error}")))??;
@@ -954,6 +974,28 @@ fn search_pattern(pattern: &str) -> (String, bool) {
         Ok(_) => (pattern.to_string(), false),
         Err(_) => (regex::escape(pattern), true),
     }
+}
+
+/// Whether a rendered `grep` result has no match at all.
+fn found_nothing(result: &Value) -> bool {
+    ["files", "counts"]
+        .iter()
+        .any(|key| result[key].as_array().is_some_and(Vec::is_empty))
+        || result["output"].as_str() == Some("")
+}
+
+/// Whether git ignores the directory `dir` or one above it. `false` outside
+/// a repository and when git is unavailable. The question is asked from
+/// inside `dir`, so the root of a repository nested in an ignored folder of
+/// another one (a git worktree, say) does not count as ignored.
+fn git_ignores(dir: &Path) -> bool {
+    let mut command = helper_command("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "--quiet", "--", "."]);
+    run_bounded(command, GIT_TIMEOUT, 1024)
+        .is_ok_and(|output| output.status.is_some_and(|status| status.code() == Some(0)))
 }
 
 fn mark_literal(mut result: Value, literal: bool) -> Value {
@@ -985,6 +1027,9 @@ fn grep_ripgrep(rg: &Path, request: &GrepRequest) -> Result<Option<(Findings, bo
         });
     if request.multiline {
         command.args(["--multiline", "--multiline-dotall"]);
+    }
+    if request.include_ignored {
+        command.arg("--no-ignore");
     }
     if let Some(dir) = request.target.parent().filter(|_| request.target_is_file) {
         command.current_dir(dir);
@@ -1105,7 +1150,12 @@ fn grep_builtin(request: &GrepRequest) -> Result<(Findings, bool)> {
     let mut files = if request.target_is_file {
         vec![request.target.clone()]
     } else {
-        let mut listed = list_files(&request.target)
+        let listing = if request.include_ignored {
+            list_all_files(&request.target)
+        } else {
+            list_files(&request.target)
+        };
+        let mut listed = listing
             .into_iter()
             .filter(|file| filter.as_ref().is_none_or(|glob| glob.matches(&file.rel)))
             .filter(|file| request.type_matches(&file.path))
@@ -1454,6 +1504,7 @@ mod tests {
             types: Vec::new(),
             case_insensitive: false,
             multiline: false,
+            include_ignored: false,
             mode,
             before: 0,
             after: 0,
@@ -1581,6 +1632,169 @@ mod tests {
         rels.sort();
         assert_eq!(rels, [".gitignore", "notes.txt", "src/main.rs"]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A repository whose only matches for `needle` outside `src` are in
+    /// ignored files.
+    fn ignoring_repository() -> Option<PathBuf> {
+        if !git_available() {
+            return None;
+        }
+        let root = temp_dir();
+        write(&root, ".gitignore", "ignored/\n*.log\n");
+        write(&root, "src/main.rs", "needle\n");
+        write(&root, "debug.log", "needle\n");
+        write(&root, "ignored/deep/skip.rs", "needle\n");
+        write(&root, ".git/needle.txt", "needle\n");
+        let init = helper_command("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        Some(root)
+    }
+
+    fn sorted_files(findings: Findings, root: &Path) -> Vec<String> {
+        let Findings::Files(files) = findings else {
+            panic!("expected files")
+        };
+        let display = PathDisplay::new(root);
+        let mut files = files
+            .iter()
+            .map(|path| display.show(&root.join(path)))
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn grep_include_ignored_searches_ignored_files_with_both_engines() {
+        let Some(root) = ignoring_repository() else {
+            return;
+        };
+        let mut request = request(&root, "needle", GrepMode::FilesWithMatches);
+        let everything = ["debug.log", "ignored/deep/skip.rs", "src/main.rs"];
+
+        assert_eq!(
+            sorted_files(grep_builtin(&request).unwrap().0, &root),
+            ["src/main.rs"]
+        );
+        request.include_ignored = true;
+        assert_eq!(
+            sorted_files(grep_builtin(&request).unwrap().0, &root),
+            everything,
+            ".git stays skipped"
+        );
+
+        if let Some(rg) = ripgrep() {
+            request.include_ignored = false;
+            let (found, _) = grep_ripgrep(rg, &request).unwrap().unwrap();
+            assert_eq!(sorted_files(found, &root), ["src/main.rs"]);
+            request.include_ignored = true;
+            let (found, _) = grep_ripgrep(rg, &request).unwrap().unwrap();
+            assert_eq!(sorted_files(found, &root), everything);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_empty_grep_of_an_ignored_directory_says_so() {
+        let Some(root) = ignoring_repository() else {
+            return;
+        };
+        assert!(git_ignores(&root.join("ignored")));
+        assert!(
+            git_ignores(&root.join("ignored/deep")),
+            "under an ignored directory"
+        );
+        assert!(!git_ignores(&root.join("src")));
+        assert!(!git_ignores(&root));
+        // A repository of its own inside an ignored folder is not ignored.
+        let nested = root.join("ignored/nested");
+        write(&nested, "lib.rs", "");
+        let init = helper_command("git")
+            .arg("-C")
+            .arg(&nested)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        assert!(!git_ignores(&nested));
+        std::fs::remove_dir_all(&nested).unwrap();
+
+        let tool = GrepTool {
+            ctx: HostCtx::new(super::super::ToolWorkspace::Fixed(Arc::new(root.clone()))),
+        };
+        let run = |args: Value| {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(tool.invoke(args))
+                .unwrap();
+            let text = tool.model_text(&result).unwrap();
+            (result, text)
+        };
+        let hint = "is ignored by .gitignore, so files in it may have been skipped. Set include_ignored: true to search ignored files.)";
+
+        for mode in ["files_with_matches", "content", "count"] {
+            let (result, text) =
+                run(json!({"pattern": "absent", "path": "ignored/deep", "output_mode": mode}));
+            assert_eq!(result["ignored_path"], "ignored/deep", "{mode}");
+            assert_eq!(text, format!("No matches.\n(ignored/deep {hint}"), "{mode}");
+        }
+        // A directory that is not ignored, and a search that already
+        // includes ignored files, get the plain answer.
+        let (result, text) = run(json!({"pattern": "absent", "path": "src"}));
+        assert!(result.get("ignored_path").is_none());
+        assert_eq!(text, "No matches.");
+        let (result, text) =
+            run(json!({"pattern": "absent", "path": "ignored", "include_ignored": true}));
+        assert!(result.get("ignored_path").is_none());
+        assert_eq!(text, "No matches.");
+
+        let (_, text) =
+            run(json!({"pattern": "needle", "path": "ignored", "include_ignored": true}));
+        assert_eq!(text, "ignored/deep/skip.rs");
+        let (_, text) = run(json!({"pattern": "needle", "include_ignored": true}));
+        let mut found = text.lines().collect::<Vec<_>>();
+        found.sort_unstable();
+        assert_eq!(found, ["debug.log", "ignored/deep/skip.rs", "src/main.rs"]);
+        let (_, text) = run(json!({"pattern": "needle"}));
+        assert_eq!(text, "src/main.rs");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_searches_a_linked_directory_that_stays_in_the_workspace() {
+        let root = temp_dir();
+        let outside = temp_dir();
+        write(&root, "packages/lib/src/index.ts", "");
+        write(&outside, "secret.ts", "");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("../packages/lib", root.join("node_modules/lib")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("node_modules/escape")).unwrap();
+        let tool = GlobTool {
+            ctx: HostCtx::new(super::super::ToolWorkspace::Fixed(Arc::new(root.clone()))),
+        };
+        let run = |path: &str| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(tool.invoke(json!({"pattern": "**/*.ts", "path": path})))
+        };
+        assert_eq!(
+            run("node_modules/lib").unwrap()["files"],
+            json!(["packages/lib/src/index.ts"])
+        );
+        let error = run("node_modules/escape").unwrap_err().to_string();
+        assert!(error.contains("outside the workspace"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]

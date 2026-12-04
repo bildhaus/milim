@@ -6,8 +6,9 @@ import {
   type McpAppDescriptor,
   type ToolApprovalMode,
 } from "../api";
-import { mcpAppFallbackText, parseMcpAppArguments } from "../lib/mcpApps";
+import { mcpAppFallbackText, mcpAppHostInfo, parseMcpAppArguments } from "../lib/mcpApps";
 import { useTheme } from "../theme/store";
+import { useUpdateStore } from "../update/store";
 
 type AppBridgeInstance = import("@modelcontextprotocol/ext-apps/app-bridge").AppBridge;
 type AppToolHandler = NonNullable<AppBridgeInstance["oncalltool"]>;
@@ -133,7 +134,7 @@ export function McpAppView({
       if (connection !== activeRef.current) return;
       const bridge = new AppBridge(
         null,
-        { name: "milim", version: "0.1.29" },
+        mcpAppHostInfo(useUpdateStore.getState().currentVersion),
         { serverTools: {}, serverResources: {} },
         {
           hostContext: {

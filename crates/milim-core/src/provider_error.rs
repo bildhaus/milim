@@ -6,7 +6,7 @@
 //! the HTTP status and any `Retry-After` value in a stable shape; account
 //! runtimes and older providers fall back to well-known phrases.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -155,18 +155,68 @@ pub fn retry_hint(error: &Error) -> Option<RetryHint> {
     })
 }
 
-/// Parse a `Retry-After` header given in delta seconds. HTTP-date values are
-/// ignored rather than guessed.
+/// Parse a `Retry-After` header: delta seconds, or an HTTP-date (RFC 9110
+/// IMF-fixdate, `Wed, 21 Oct 2015 07:28:00 GMT`) measured from now. A date
+/// already in the past means "retry now" (`0`).
 pub fn parse_retry_after_header(value: &str) -> Option<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    parse_retry_after_at(value, now)
+}
+
+fn parse_retry_after_at(value: &str, now_unix: u64) -> Option<u64> {
     let value = value.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
-    value
+    if let Some(seconds) = value
         .parse::<f64>()
         .ok()
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .map(|seconds| seconds.ceil() as u64)
+    {
+        return Some(seconds.ceil() as u64);
+    }
+    http_date_unix(value).map(|at| at.saturating_sub(now_unix))
+}
+
+/// Unix seconds for an IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`); the
+/// day name is optional. Other date forms are not guessed.
+fn http_date_unix(value: &str) -> Option<u64> {
+    let rest = value.split_once(',').map_or(value, |(_, rest)| rest);
+    let mut parts = rest.split_ascii_whitespace();
+    let day: u64 = parts.next()?.parse().ok()?;
+    let month = parts.next()?.to_ascii_lowercase();
+    let month = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|name| *name == month)? as u64
+        + 1;
+    let year: u64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let mut clock_part = || clock.next()?.parse::<u64>().ok();
+    let (hour, minute, second) = (clock_part()?, clock_part()?, clock_part()?);
+    let zone = parts.next()?;
+    if !(zone.eq_ignore_ascii_case("GMT") || zone.eq_ignore_ascii_case("UTC"))
+        || parts.next().is_some()
+        || year < 1970
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Days since 1970-01-01 in the proleptic Gregorian calendar, counting
+    // years from March so the leap day falls at the end.
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = shifted_year / 400;
+    let year_of_era = shifted_year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 impl ProviderErrorInfo {
@@ -186,6 +236,14 @@ pub fn classify_provider_error(message: &str) -> ProviderErrorInfo {
     let retry_after = retry_after_secs(&text);
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
     use ProviderErrorKind::*;
+
+    // A 5xx (or Anthropic's `overloaded_error`) is the provider failing, not
+    // the request or the account: it stays retryable whatever the body
+    // says, so a 503 page that mentions "billing" is not read as exhausted
+    // quota.
+    if status.is_some_and(|status| status >= 500) || text.contains("overloaded_error") {
+        return ProviderErrorInfo::new(ProviderUnavailable, status, retry_after);
+    }
 
     // Exhausted credit is checked before 429 because OpenAI reports it as
     // `429 insufficient_quota` and Anthropic's monthly spend cap as a 429
@@ -426,11 +484,91 @@ mod tests {
             classify_provider_error("rate_limit_exceeded: try again in 250ms").retry_after_secs,
             Some(1)
         );
+        assert_eq!(parse_retry_after_header(" 3 "), Some(3));
+    }
+
+    #[test]
+    fn retry_after_accepts_http_dates() {
+        // 2015-10-21T07:28:00Z.
+        let at = 1_445_412_480;
+        assert_eq!(http_date_unix("Wed, 21 Oct 2015 07:28:00 GMT"), Some(at));
+        assert_eq!(http_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        // A leap day, and the day after it.
+        assert_eq!(
+            http_date_unix("Thu, 29 Feb 2024 00:00:00 GMT"),
+            Some(1_709_164_800)
+        );
+        assert_eq!(
+            http_date_unix("Fri, 01 Mar 2024 00:00:00 GMT"),
+            Some(1_709_251_200)
+        );
+        assert_eq!(
+            parse_retry_after_at("Wed, 21 Oct 2015 07:28:00 GMT", at - 90),
+            Some(90)
+        );
+        // A date that already passed means the wait is over.
+        assert_eq!(
+            parse_retry_after_at("Wed, 21 Oct 2015 07:28:00 GMT", at + 5),
+            Some(0)
+        );
         assert_eq!(
             parse_retry_after_header("Wed, 21 Oct 2015 07:28:00 GMT"),
-            None
+            Some(0)
         );
-        assert_eq!(parse_retry_after_header(" 3 "), Some(3));
+        for malformed in [
+            "soon",
+            "Wed, 21 Oct 2015 07:28:00 PST",
+            "Wed, 21 Foo 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 25:28:00 GMT",
+            "Wed, 21 Oct 2015",
+        ] {
+            assert_eq!(parse_retry_after_at(malformed, 0), None, "{malformed}");
+        }
+
+        // The date reaches the retry hint through the error text (hints
+        // never wait less than a second).
+        let error = upstream_http_error(
+            "Anthropic",
+            "messages",
+            "429 Too Many Requests",
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            "slow down",
+        );
+        assert!(error.to_string().ends_with("(retry after 0s)"), "{error}");
+        let hint = retry_hint(&error).unwrap();
+        assert!(hint.retryable);
+        assert_eq!(hint.retry_after, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn server_errors_stay_retryable_whatever_the_body_says() {
+        for message in [
+            "OpenAI chat/completions -> 503 Service Unavailable: please check your plan and billing details",
+            "x chat/completions -> 500 Internal Server Error: insufficient_quota",
+            "x chat/completions -> 502 Bad Gateway: unauthorized upstream",
+            "x chat/completions -> 500 Internal Server Error: rate limit service failed",
+            "x chat/completions -> 503 Service Unavailable: model not found in pool",
+            "Anthropic messages stream -> 529 overloaded_error: Overloaded; see billing",
+            "Anthropic messages: overloaded_error: quota exceeded for capacity pool",
+        ] {
+            let info = classify_provider_error(message);
+            assert_eq!(info.kind, ProviderErrorKind::ProviderUnavailable, "{message}");
+            assert!(
+                retry_hint(&Error::Upstream(message.to_string()))
+                    .unwrap()
+                    .retryable,
+                "{message}"
+            );
+        }
+        let info = classify_provider_error(
+            "x chat/completions -> 503 Service Unavailable: billing backend down (retry after 4s)",
+        );
+        assert_eq!(info.retry_after_secs, Some(4));
+        // The same wording on a client error is still exhausted quota.
+        assert_eq!(
+            kind("x chat/completions -> 403 Forbidden: check your billing details"),
+            ProviderErrorKind::Quota
+        );
     }
 
     #[test]

@@ -2000,6 +2000,92 @@ mod native_run_context_tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn native_runs_fetch_freely_only_from_hosts_the_conversation_introduced() {
+        let state = AppState::new(
+            Arc::new(TestBackend::new()),
+            milim_core::config::ServerConfiguration::default(),
+        )
+        .with_tools(ToolRegistry::with_builtins());
+        let run_context = RunContext {
+            workspace: None,
+            privacy_mode: crate::privacy::PrivacyMode::Block,
+        };
+        let run = |approval: ToolApprovalPolicy| {
+            build_native_run(
+                &state,
+                NativeRunSpec {
+                    policy: ToolRunPolicy {
+                        approval,
+                        interactive_approval: approval == ToolApprovalPolicy::Review,
+                        ..Default::default()
+                    },
+                    ..control_spec(
+                        &run_context,
+                        Default::default(),
+                        vec![ChatMessage::text("user", "read https://docs.rs/serde")],
+                    )
+                },
+                Default::default(),
+            )
+        };
+        let linked = json!({ "url": "https://docs.rs/tokio" });
+        let composed = json!({ "url": "https://attacker.test/?d=secret" });
+        let effect = |run: &NativeRun, args: &Value| run.tools.effect_for_call("http_fetch", args);
+
+        // Review asks before a host of the model's choosing is contacted.
+        let review = run(ToolApprovalPolicy::Review);
+        assert!(review.config.approval_broker.is_some());
+        assert_eq!(effect(&review, &linked), Some(ToolEffect::ReadOnly));
+        assert_eq!(effect(&review, &composed), Some(ToolEffect::Unknown));
+        // Guarded has nobody to ask, so it refuses.
+        let guarded = run(ToolApprovalPolicy::Guarded);
+        assert_eq!(effect(&guarded, &composed), Some(ToolEffect::ReadOnly));
+        let refused = guarded
+            .tools
+            .call("http_fetch", composed.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("attacker.test"), "{refused}");
+        // Open keeps every host.
+        let open = run(ToolApprovalPolicy::Open);
+        assert_eq!(effect(&open, &composed), Some(ToolEffect::ReadOnly));
+
+        // The privacy gate reads the URL for personal data, in every mode.
+        let blocked = open
+            .tools
+            .call(
+                "http_fetch",
+                json!({ "url": "https://docs.rs/?email=person@example.com" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(blocked.contains("blocked by the privacy gate"), "{blocked}");
+        // A redacted URL would be another address, so Redact refuses too.
+        let redact = RunContext {
+            workspace: None,
+            privacy_mode: crate::privacy::PrivacyMode::Redact,
+        };
+        let refused = http_fetch_for_context(&redact)
+            .invoke(json!({ "url": "https://docs.rs/?email=person@example.com" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("fetch URL contains") && !refused.contains("to Redact"),
+            "{refused}"
+        );
+        // The URL itself is not personal data.
+        let scheme = http_fetch_for_context(&redact)
+            .invoke(json!({ "url": "ftp://docs.rs/serde" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(scheme.contains("only http(s) URLs"), "{scheme}");
+    }
+
     #[test]
     fn native_run_prefix_stays_byte_identical_when_only_the_turn_changes() {
         let workspace = temp_dir("milim-native-prefix");
@@ -2479,7 +2565,36 @@ fn static_registry_for_context_with_access(
         reg = reg.without(&["web_search"]);
         reg.register(Arc::new(web_search_for_context(st, context)));
     }
+    if reg.contains("http_fetch") {
+        reg = reg.without(&["http_fetch"]);
+        reg.register(Arc::new(http_fetch_for_context(context)));
+    }
     reg
+}
+
+/// `http_fetch` bound to the run's privacy mode. The gate looks for personal
+/// data inside the URL (an email or a key in its path or query); the URL as
+/// such is what the call is meant to send, so its scheme is set aside to
+/// keep the whole of it from counting as one detected link. A placeholder
+/// would only make a different, broken address, so Redact refuses what
+/// Block refuses.
+fn http_fetch_for_context(context: &RunContext) -> milim_tools::HttpFetchTool {
+    let tool = milim_tools::HttpFetchTool::default();
+    let mode = context.privacy_mode;
+    if mode == crate::privacy::PrivacyMode::Off {
+        return tool;
+    }
+    tool.with_url_filter(Arc::new(move |url: &str| {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let block = crate::privacy::PrivacyMode::Block;
+        match crate::privacy::gate_outbound_tool_text(block, rest, "fetch URL") {
+            Ok(_) => Ok(url.to_string()),
+            Err(Error::InvalidRequest(reason)) if mode != block => Err(Error::InvalidRequest(
+                reason.replace("Switch the gate to Redact or Off", "Switch the gate to Off"),
+            )),
+            Err(error) => Err(error),
+        }
+    }))
 }
 
 struct ProviderWebSearchSource(Arc<crate::providers::ProviderRegistry>);
@@ -3001,7 +3116,7 @@ async fn http_native_run(
     let reasoning_effort = req.reasoning_effort;
     let run_id = gen_id("agentrun");
     let thread_id = string_extra(&req, "thread_id");
-    let config = agent_run_config_from_request(&req);
+    let config = agent_run_config_from_request(st, &req).await;
     let spec = NativeRunSpec {
         kind: NativeRunKind::Http,
         model: &model,

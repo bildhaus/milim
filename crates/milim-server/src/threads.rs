@@ -15,9 +15,9 @@ use milim_agents::{
     WorkerAccess, WorkerRun, WorkerRunStatus, WorkerRuntime, THREAD_STATUS_DONE,
     THREAD_STATUS_ERROR, THREAD_STATUS_RUNNING, THREAD_STATUS_STOPPED,
 };
-use milim_core::api::openai::ChatMessage;
+use milim_core::api::openai::{ChatMessage, ReasoningEffort};
 use milim_core::{Error, Result};
-use milim_inference::SharedService;
+use milim_inference::{SamplingParams, SharedService};
 use milim_tools::ToolRegistry;
 
 const TOKEN_EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
@@ -73,6 +73,33 @@ impl WorkerBudget {
             ..Default::default()
         }
     }
+
+    /// Loop configuration for one native Worker on a model with `settings`.
+    pub fn worker_config(
+        &self,
+        interceptor: Option<Arc<dyn ToolInterceptor>>,
+        settings: &WorkerModelSettings,
+    ) -> milim_agents::AgentRunConfig {
+        milim_agents::AgentRunConfig {
+            context_window_tokens: settings.context_window_tokens,
+            sampling: settings.sampling.clone(),
+            ..self.run_config(interceptor)
+        }
+    }
+}
+
+/// What a native Worker's loop needs to know about the Worker's model, so
+/// it is driven like a chat's own turns on that model rather than with bare
+/// defaults.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerModelSettings {
+    /// The model's context window. With it the Worker elides and
+    /// summarizes older context before a step would overflow.
+    pub context_window_tokens: Option<u32>,
+    /// Generation controls for the model. The prompt-cache key is replaced
+    /// by the Worker's own id when it starts.
+    pub sampling: SamplingParams,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Clone)]
@@ -80,8 +107,8 @@ enum ChildRunSource {
     Agent {
         service: SharedService,
         tools: Arc<ToolRegistry>,
-        interceptor: Option<Arc<dyn ToolInterceptor>>,
-        budget: WorkerBudget,
+        config: Box<milim_agents::AgentRunConfig>,
+        reasoning_effort: Option<ReasoningEffort>,
     },
     Stream(ChildStreamFactory),
 }
@@ -183,25 +210,34 @@ impl ThreadSupervisor {
         tools: ToolRegistry,
         spec: ChildRunSpec,
     ) -> Result<AgentThread> {
-        self.spawn_with_hooks(service, tools, None, WorkerBudget::default(), spec)
+        self.spawn_with_hooks(
+            service,
+            tools,
+            None,
+            WorkerBudget::default(),
+            WorkerModelSettings::default(),
+            spec,
+        )
     }
 
     /// Spawn one native child run whose tool calls and turn pass through the
-    /// user's hooks, bounded by `budget`.
+    /// user's hooks, bounded by `budget` and driven with its model's
+    /// `settings`.
     pub fn spawn_with_hooks(
         &self,
         service: SharedService,
         tools: ToolRegistry,
         interceptor: Option<Arc<dyn ToolInterceptor>>,
         budget: WorkerBudget,
+        settings: WorkerModelSettings,
         spec: ChildRunSpec,
     ) -> Result<AgentThread> {
         self.spawn_batch_from(
             ChildRunSource::Agent {
                 service,
                 tools: Arc::new(tools),
-                interceptor,
-                budget,
+                config: Box::new(budget.worker_config(interceptor, &settings)),
+                reasoning_effort: settings.reasoning_effort,
             },
             vec![spec],
         )?
@@ -219,8 +255,8 @@ impl ThreadSupervisor {
             ChildRunSource::Agent {
                 service,
                 tools: Arc::new(tools),
-                interceptor: None,
-                budget: WorkerBudget::default(),
+                config: Box::new(WorkerBudget::default().run_config(None)),
+                reasoning_effort: None,
             },
             specs,
         )
@@ -317,14 +353,22 @@ impl ThreadSupervisor {
                     ChildRunSource::Agent {
                         service,
                         tools,
-                        interceptor,
-                        budget,
-                    } => agent_child_stream(
-                        service.clone(),
-                        tools.clone(),
-                        budget.run_config(interceptor.clone()),
-                        spec.clone(),
-                    ),
+                        config,
+                        reasoning_effort,
+                    } => {
+                        // Like a chat, each Worker keys the provider's
+                        // prompt cache by its own thread id, so its steps
+                        // reuse one cached prefix.
+                        let mut config = config.as_ref().clone();
+                        config.sampling.prompt_cache_key = Some(task_thread.id.clone());
+                        agent_child_stream(
+                            service.clone(),
+                            tools.clone(),
+                            config,
+                            *reasoning_effort,
+                            spec.clone(),
+                        )
+                    }
                     ChildRunSource::Stream(factory) => match factory(spec.clone()) {
                         Ok(stream) => stream,
                         Err(error) => Box::pin(futures::stream::once(async move {
@@ -574,11 +618,17 @@ fn agent_child_stream(
     service: SharedService,
     tools: Arc<ToolRegistry>,
     config: milim_agents::AgentRunConfig,
+    reasoning_effort: Option<ReasoningEffort>,
     spec: ChildRunSpec,
 ) -> ChildAgentStream {
     let messages = worker_messages(&spec);
     Box::pin(milim_agents::run_agent_stream_with_config(
-        service, tools, spec.model, messages, None, config,
+        service,
+        tools,
+        spec.model,
+        messages,
+        reasoning_effort,
+        config,
     ))
 }
 
@@ -715,6 +765,7 @@ async fn run_child_stream(
                 iterations,
                 stopped_at_limit,
                 usage,
+                ..
             } => {
                 flush_token_event(&store, &events, &thread, &mut token_buffer);
                 let summary = final_text
@@ -869,6 +920,7 @@ mod tests {
                     iterations: 1,
                     stopped_at_limit: false,
                     usage: milim_core::api::openai::Usage::new(1, 2),
+                    finish_reason: None,
                 },
             ])))
         });
@@ -1057,5 +1109,88 @@ mod tests {
             sequences.extend(page.into_iter().map(|(_, event)| event.seq));
         }
         assert_eq!(sequences, (1..=2_505).collect::<Vec<_>>());
+    }
+
+    /// Records each request it receives and answers "done".
+    struct RecordingBackend {
+        requests: Arc<Mutex<Vec<milim_inference::CompletionRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl milim_inference::ModelService for RecordingBackend {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        async fn list_models(&self) -> Result<Vec<milim_core::api::openai::Model>> {
+            Ok(Vec::new())
+        }
+
+        async fn stream(
+            &self,
+            req: milim_inference::CompletionRequest,
+        ) -> Result<milim_inference::EventStream> {
+            self.requests.lock().unwrap().push(req);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(milim_inference::StreamEvent::Delta(
+                    milim_inference::DeltaEvent::text("done"),
+                )),
+                Ok(milim_inference::StreamEvent::Done {
+                    finish_reason: "stop".into(),
+                    usage: milim_core::api::openai::Usage::new(1, 1),
+                }),
+            ])))
+        }
+
+        async fn embed(&self, _model: &str, inputs: Vec<String>) -> Result<Vec<Vec<f32>>> {
+            Ok(inputs.into_iter().map(|_| vec![0.0]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn native_workers_run_with_their_model_settings_and_their_own_cache_key() {
+        let settings = WorkerModelSettings {
+            context_window_tokens: Some(200_000),
+            sampling: SamplingParams {
+                temperature: Some(0.2),
+                prompt_cache_key: Some("parent-thread".into()),
+                ..Default::default()
+            },
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+        let config = WorkerBudget::default().worker_config(None, &settings);
+        assert_eq!(
+            config.context_window_tokens,
+            Some(200_000),
+            "a Worker compacts before its model's window overflows"
+        );
+        assert_eq!(config.max_iterations, DEFAULT_WORKER_MAX_STEPS);
+        assert!(config.wrap_up_on_limit);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = supervisor();
+        let worker = supervisor
+            .spawn_with_hooks(
+                Arc::new(RecordingBackend {
+                    requests: requests.clone(),
+                }),
+                ToolRegistry::new(),
+                None,
+                WorkerBudget::default(),
+                settings,
+                bare_spec_for_access(),
+            )
+            .unwrap();
+        let done = supervisor.wait(&worker.id, 10_000).await.unwrap().unwrap();
+        assert_eq!(done.status, THREAD_STATUS_DONE);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].sampling.temperature, Some(0.2));
+        assert_eq!(
+            requests[0].sampling.prompt_cache_key.as_deref(),
+            Some(worker.id.as_str()),
+            "each Worker keys the prompt cache by its own id"
+        );
+        assert_eq!(requests[0].reasoning_effort, Some(ReasoningEffort::High));
     }
 }

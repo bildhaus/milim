@@ -150,6 +150,33 @@ pub(super) fn build_native_run(
         model,
     );
     register_skill_tools(&mut tools, st, skill_mode, enabled_skills, workspace);
+    let asks_for_approval = streamed
+        && policy.approval == ToolApprovalPolicy::Review
+        && policy.interactive_approval
+        && !policy.approval_granted;
+    // A fetch URL is also a message to its host, so `http_fetch` reads
+    // freely only from hosts the user linked or `web_search` returned. For
+    // any other host Review asks first, and a run with nobody to ask
+    // (Guarded) refuses; Open and a whole-run grant keep every host.
+    let any_host = policy.approval == ToolApprovalPolicy::Open
+        || (policy.approval == ToolApprovalPolicy::Review && policy.approval_granted);
+    if !any_host && tools.contains("http_fetch") {
+        let trust = milim_tools::FetchHostTrust::default();
+        trust.trust_conversation(&messages);
+        let fetch = http_fetch_for_context(run_context);
+        let searches = tools.contains("web_search");
+        tools = tools.without(&["http_fetch", "web_search"]);
+        tools.register(Arc::new(if asks_for_approval {
+            fetch.asking_for_hosts_outside(trust.clone())
+        } else {
+            fetch.refusing_hosts_outside(trust.clone())
+        }));
+        if searches {
+            tools.register(Arc::new(
+                web_search_for_context(st, run_context).trusting_result_hosts(trust),
+            ));
+        }
+    }
     // Added after the Worker registries are derived, so Workers never get
     // them. A run with no tools stays plain chat, except in plan mode, which
     // always ends by handing its plan over with `exit_plan_mode`.
@@ -192,11 +219,7 @@ pub(super) fn build_native_run(
     let turn_context = add_turn_context(&mut messages, turn);
     prompt.extend(messages);
 
-    if streamed
-        && policy.approval == ToolApprovalPolicy::Review
-        && policy.interactive_approval
-        && !policy.approval_granted
-    {
+    if asks_for_approval {
         config.approval_broker = Some(st.tool_approvals.clone());
     }
     config.interceptor = crate::user_hooks::interceptor(workspace, run_id, thread_id);

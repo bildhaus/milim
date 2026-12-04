@@ -1,22 +1,20 @@
 //! Run ledger: the per-run journal that records model requests, responses,
 //! tool results, and composition artifacts, plus the Agent step hook.
 
-use std::borrow::Cow;
-use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use milim_control_contract::ResolvedRunCompositionV1;
 use milim_core::api::openai::{ChatMessage, Content, ContentPart, ToolCall, Usage};
 use milim_core::{Error, Result};
 use milim_inference::CompletionRequest;
+use milim_privacy::REDACTED_CREDENTIAL;
 use milim_storage::{ControlRunArtifactRecord, UserDataStore};
-use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::preview_runtime::managed_preview_runtime_context;
-use super::provider::with_image_attachments;
+use super::provider::{with_image_attachments, HistoryRows};
 use super::replay::completion_request_value;
 use super::{now_ms, parse_value, AcceptedTurnV1};
 
@@ -191,9 +189,50 @@ impl RunJournal {
             &Uuid::new_v4().to_string(),
             None,
             TURN_MESSAGES_EVENT,
-            &json!({ "artifact_digest": digest, "messages": count }).to_string(),
+            &json!({
+                "artifact_digest": digest,
+                "messages": count,
+                "history_messages": turn.history.as_ref().map(|history| history.messages.len()),
+            })
+            .to_string(),
         )?;
         Ok(())
+    }
+
+    /// Record which timeline rows the history before the run's request (at
+    /// `request` in the first step's `messages`) came from, so a compaction
+    /// of that history can be kept for later turns (see
+    /// [`HistoryCheckpoint`]). Nothing is recorded when there is no history,
+    /// or when the message before the request could be either history or the
+    /// request's own per-turn context: a checkpoint replaces the history as
+    /// a whole, so its extent has to be certain. Best effort: a run without
+    /// the record simply keeps no checkpoint.
+    fn resolve_request_history(&self, messages: &[ChatMessage], request: usize) {
+        if request <= milim_agents::conversation_start(messages) {
+            return;
+        }
+        let before = &messages[request - 1];
+        if before.role == "system" && !milim_agents::is_turn_context(before) {
+            return;
+        }
+        let rows = match super::provider::request_history_rows(
+            &self.store,
+            &self.thread_id,
+            &messages[request].text_content(),
+        ) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(run_id = %self.run_id, "request history was not resolved: {error}");
+                return;
+            }
+        };
+        let recorded = serde_json::to_value(&rows)
+            .map_err(|error| Error::Other(format!("serialize request history: {error}")))
+            .and_then(|rows| self.append_event(1, REQUEST_HISTORY_EVENT, rows));
+        if let Err(error) = recorded {
+            tracing::warn!(run_id = %self.run_id, "request history was not recorded: {error}");
+        }
     }
 
     /// The next step's messages from the exact copy of the previous one, if
@@ -380,6 +419,7 @@ fn image_follow_ups(memory_cache: &[ChatMessage], had_tool_calls: bool) -> Vec<C
 }
 
 const TURN_MESSAGES_EVENT: &str = "turn_messages_committed";
+const CONTEXT_COMPACTED_EVENT: &str = "context_compacted";
 
 /// What a later turn sends for a tool call the run never answered.
 pub(super) const UNANSWERED_TOOL_CALL: &str =
@@ -401,7 +441,38 @@ pub(super) struct TurnMessages {
     pub(super) model: String,
     pub(super) privacy: String,
     pub(super) messages: Vec<ChatMessage>,
+    /// What the history before the run's request became, when the run
+    /// compacted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) history: Option<HistoryCheckpoint>,
 }
+
+/// The history before a run's request as the run's model last saw it, kept
+/// when the run compacted that history: elided tool results of earlier turns
+/// or summarized earlier turns. Compaction only changes the messages a run
+/// sends, never the thread's timeline, so without this record the next turn
+/// would rebuild the full history, miss the provider's cached prefix, and
+/// compact it all over again.
+///
+/// `messages` are the messages of the run's last request from the start of
+/// the conversation (after the leading system messages) up to the request,
+/// without the per-turn context the request was sent with, which replays
+/// from the timeline. They may be empty: a summary written after the run's
+/// first steps sits after the request, among the run's own
+/// [`TurnMessages::messages`], and takes the whole history with it. Like
+/// those they are privacy-processed and credential scrubbed.
+///
+/// The checkpoint is replay state only. The timeline keeps every message,
+/// and `rows` ties the checkpoint to the exact rows it stands for.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct HistoryCheckpoint {
+    #[serde(flatten)]
+    pub(super) rows: HistoryRows,
+    pub(super) messages: Vec<ChatMessage>,
+}
+
+/// Records the rows a run's request history was built from, at step 1.
+const REQUEST_HISTORY_EVENT: &str = "request_history_resolved";
 
 /// The run's recorded [`TurnMessages`], if it committed them.
 pub(super) fn turn_messages(store: &UserDataStore, run_id: &str) -> Result<Option<TurnMessages>> {
@@ -443,6 +514,8 @@ fn ledger_turn_messages(
             "model_request_resolved",
             "model_response_committed",
             "tool_result_committed",
+            CONTEXT_COMPACTED_EVENT,
+            REQUEST_HISTORY_EVENT,
         ],
     )?;
     let Some(request_event) = events
@@ -481,6 +554,7 @@ fn ledger_turn_messages(
         return Ok(None);
     }
     let mut turn = messages.split_off(request_index + 1);
+    let history = history_checkpoint(&events, &messages, request_index);
     let same_step = |event: &&milim_storage::ControlRunEventRecord| {
         event.seq > request_event.seq && event.step_id == request_event.step_id
     };
@@ -534,7 +608,42 @@ fn ledger_turn_messages(
             .to_string(),
         privacy,
         messages: turn,
+        history,
     }))
+}
+
+/// The [`HistoryCheckpoint`] of a run whose last request is `messages` up to
+/// and including its request at `request_index`. `None` unless the run
+/// changed the history before its request and resolved, at step 1, the rows
+/// that history came from.
+fn history_checkpoint(
+    events: &[milim_storage::ControlRunEventRecord],
+    messages: &[ChatMessage],
+    request_index: usize,
+) -> Option<HistoryCheckpoint> {
+    let data = |event: &milim_storage::ControlRunEventRecord| parse_value(&event.data_json).ok();
+    events
+        .iter()
+        .filter(|event| event.event_type == CONTEXT_COMPACTED_EVENT)
+        .filter_map(data)
+        .any(|compaction| {
+            compaction.get("history_compacted").and_then(Value::as_bool) == Some(true)
+        })
+        .then_some(())?;
+    let rows = events
+        .iter()
+        .find(|event| event.event_type == REQUEST_HISTORY_EVENT)
+        .and_then(data)
+        .and_then(|rows| serde_json::from_value::<HistoryRows>(rows).ok())?;
+    let start = milim_agents::conversation_start(messages);
+    let mut end = request_index;
+    if end > start && milim_agents::is_turn_context(&messages[end - 1]) {
+        end -= 1;
+    }
+    Some(HistoryCheckpoint {
+        rows,
+        messages: messages.get(start..end)?.to_vec(),
+    })
 }
 
 /// Answer the calls of the last tool-call turn that have no result, so a
@@ -777,161 +886,20 @@ pub(super) fn resolved_run_composition(
     })
 }
 
-const REDACTED_CREDENTIAL: &str = "[REDACTED_CREDENTIAL]";
-
 /// A JSON field that holds a credential: a non-empty string under a
 /// credential name. Objects under such names (a tool schema's `password`
 /// property, for example) are walked like any other value.
 fn credential_field(key: &str, value: &Value) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    matches!(
-        normalized.as_str(),
-        "authorization"
-            | "apikey"
-            | "accesstoken"
-            | "refreshtoken"
-            | "bearertoken"
-            | "devicekey"
-            | "clientsecret"
-            | "password"
-            | "secret"
-    ) && value.as_str().is_some_and(|text| !text.is_empty())
-}
-
-/// The credential shapes the ledger scrubs. Each rule marks only the secret
-/// span, so the surrounding text survives and a JSON document embedded in a
-/// string (tool-call arguments) stays valid JSON.
-#[derive(Clone, Copy)]
-enum CredentialRule {
-    /// A PEM private key block, replaced whole.
-    PrivateKey,
-    /// A provider token with a recognizable prefix, replaced whole.
-    PrefixedToken,
-    /// The value of an `Authorization` header.
-    AuthorizationHeader,
-    /// A bearer token outside an `Authorization` header.
-    Bearer,
-    /// The value of a credential-named `key=value` or `"key": "value"` pair.
-    KeyValue,
-}
-
-fn credential_rules() -> &'static [(CredentialRule, Regex)] {
-    static RULES: OnceLock<Vec<(CredentialRule, Regex)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        vec![
-            (
-                CredentialRule::PrivateKey,
-                Regex::new(
-                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                )
-                .unwrap(),
-            ),
-            (
-                CredentialRule::PrefixedToken,
-                Regex::new(
-                    r"(?:sk-(?:proj-|ant-|or-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})",
-                )
-                .unwrap(),
-            ),
-            (
-                CredentialRule::AuthorizationHeader,
-                Regex::new(
-                    r#"(?i)authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(bearer|basic|token|bot|digest)\s+)?([A-Za-z0-9._~+/-]{8,}=*)"#,
-                )
-                .unwrap(),
-            ),
-            (
-                CredentialRule::Bearer,
-                Regex::new(r"(?i)bearer\s+([A-Za-z0-9._~+/-]{16,}=*)").unwrap(),
-            ),
-            (
-                CredentialRule::KeyValue,
-                Regex::new(
-                    r#"(?i)(?:api[_-]?key|device[_-]?key|secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?([^\s"'\\&;,]{8,})"#,
-                )
-                .unwrap(),
-            ),
-        ]
-    })
-}
-
-/// Whether a value in credential position looks like a secret rather than a
-/// reference (`$TOKEN`, `${KEY}`, `<your key>`), a marker (`[EMAIL_1]`), or
-/// an ordinary word.
-fn secret_like(value: &str) -> bool {
-    !value.starts_with(['$', '{', '<', '%', '*', '['])
-        && value.len() >= 8
-        && (value.len() >= 20 || value.bytes().any(|byte| byte.is_ascii_digit()))
-}
-
-/// Whether a match at `start` begins a token rather than continuing a word,
-/// counting an escape like `\n` inside JSON-encoded text as a separator.
-fn starts_token(text: &str, start: usize) -> bool {
-    let before = &text.as_bytes()[..start];
-    match before {
-        [] => true,
-        [.., b'\\', b'n' | b'r' | b't'] => true,
-        [.., last] => !(last.is_ascii_alphanumeric() || matches!(last, b'_' | b'-')),
-    }
-}
-
-fn credential_span(
-    rule: CredentialRule,
-    text: &str,
-    captures: &Captures<'_>,
-) -> Option<Range<usize>> {
-    let whole = captures.get(0)?;
-    match rule {
-        CredentialRule::PrivateKey => Some(whole.range()),
-        CredentialRule::PrefixedToken => {
-            let token = whole.as_str();
-            (starts_token(text, whole.start())
-                && (!token.starts_with("sk-") || token.bytes().any(|byte| byte.is_ascii_digit())))
-            .then(|| whole.range())
-        }
-        CredentialRule::AuthorizationHeader => {
-            let value = captures.get(2)?;
-            (captures.get(1).is_some() || secret_like(value.as_str())).then(|| value.range())
-        }
-        CredentialRule::Bearer => {
-            let value = captures.get(1)?;
-            (starts_token(text, whole.start()) && secret_like(value.as_str()))
-                .then(|| value.range())
-        }
-        CredentialRule::KeyValue => {
-            let value = captures.get(1)?;
-            secret_like(value.as_str()).then(|| value.range())
-        }
-    }
+    milim_privacy::is_credential_field_name(key)
+        && value.as_str().is_some_and(|text| !text.is_empty())
 }
 
 /// Replace each credential span in `text` with a marker, leaving the rest of
-/// the text untouched.
+/// the text untouched. The detectors are the ones the outbound privacy gate
+/// uses, so the ledger never masks a credential that Block or Redact would
+/// let through.
 fn scrub_credential_text(text: &str) -> String {
-    let mut scrubbed = Cow::Borrowed(text);
-    for (rule, regex) in credential_rules() {
-        let spans = regex
-            .captures_iter(&scrubbed)
-            .filter_map(|captures| credential_span(*rule, &scrubbed, &captures))
-            .collect::<Vec<_>>();
-        if spans.is_empty() {
-            continue;
-        }
-        let mut next = String::with_capacity(scrubbed.len());
-        let mut cursor = 0;
-        for span in spans {
-            next.push_str(&scrubbed[cursor..span.start]);
-            next.push_str(REDACTED_CREDENTIAL);
-            cursor = span.end;
-        }
-        next.push_str(&scrubbed[cursor..]);
-        scrubbed = Cow::Owned(next);
-    }
-    scrubbed.into_owned()
+    milim_privacy::scrub_credentials(text)
 }
 
 fn scrub_credential_value(value: &Value) -> Value {
@@ -996,7 +964,11 @@ impl milim_agents::AgentStepHook for RunJournal {
         if step == 1 {
             // The run's request as the loop anchors it: before any steering
             // claimed below.
-            *self.request_index() = messages.iter().rposition(|message| message.role == "user");
+            let request = messages.iter().rposition(|message| message.role == "user");
+            *self.request_index() = request;
+            if let Some(request) = request {
+                self.resolve_request_history(messages, request);
+            }
         }
         let claimed = self
             .store
@@ -1182,7 +1154,7 @@ impl milim_agents::AgentStepHook for RunJournal {
         }
         self.append_event(
             step,
-            "context_compacted",
+            CONTEXT_COMPACTED_EVENT,
             serde_json::to_value(compaction)
                 .map_err(|error| Error::Other(format!("serialize context compaction: {error}")))?,
         )

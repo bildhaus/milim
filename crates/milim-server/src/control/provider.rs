@@ -11,13 +11,14 @@ use milim_core::{Error, Result};
 use milim_inference::{CompletionRequest, StreamEvent};
 use milim_storage::UserDataStore;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use super::delta::{
     failed_run_marker, render_work_log, DeltaBuffer, WorkLog, STOPPED_BY_USER_MARKER,
     WORK_LOG_EARLIER_CHARS, WORK_LOG_LATEST_CHARS,
 };
-use super::journal::RunJournal;
+use super::journal::{RunJournal, TurnMessages};
 use super::linked_threads::linked_run_context;
 use super::metrics::response_metrics_value;
 use super::preview_runtime::managed_preview_runtime_context;
@@ -240,30 +241,22 @@ pub(super) struct ReplayTarget<'a> {
 ///   starts, so the cached prefix before it stays stable.
 /// - A user turn whose run was stopped or failed before producing anything
 ///   is answered by a marker instead of running into the next user turn.
+/// - A tool-agent run that compacted the history before its request (elided
+///   earlier turns' tool results, or summarized earlier turns) recorded what
+///   that history became (see
+///   [`HistoryCheckpoint`](super::journal::HistoryCheckpoint)). While the
+///   timeline before that request is unchanged and the run still replays its
+///   own messages, the recorded history replays in place of those earlier
+///   messages, so the next turn starts from what the run's model last saw
+///   instead of the full history again.
 pub(super) fn control_chat_messages(
     store: &UserDataStore,
     thread_id: &str,
     target: &ReplayTarget<'_>,
 ) -> Result<Vec<ChatMessage>> {
-    let mut stored = store
-        .control_projected_messages(thread_id)?
-        .into_iter()
-        .map(|raw| {
-            serde_json::from_str::<Value>(&raw)
-                .map_err(|error| Error::Other(format!("invalid stored message: {error}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // A checkpoint message is transcript UI; its summary replays as a note.
-    stored.retain(|value| !is_compaction_checkpoint(value));
+    let (stored, checkpoint) = replayed_rows(store, thread_id)?;
     let mut messages = Vec::with_capacity(stored.len() + 1);
-    if let Some((summary, replaced_ids)) = store.control_compaction_checkpoint(thread_id)? {
-        let replaced_ids = replaced_ids.into_iter().collect::<HashSet<_>>();
-        stored.retain(|value| {
-            !value
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| replaced_ids.contains(id))
-        });
+    if let Some(summary) = checkpoint {
         messages.push(ChatMessage::text(
             "system",
             format!("{CHECKPOINT_NOTE}\n\n{}", checkpoint_summary(&summary)),
@@ -272,17 +265,7 @@ pub(super) fn control_chat_messages(
     let latest_assistant = stored
         .iter()
         .rposition(|value| value.get("role").and_then(Value::as_str) == Some("assistant"));
-    let is_turn = |value: &Value| {
-        value.get("role").and_then(Value::as_str) == Some("user")
-            && value.get("steering").and_then(Value::as_bool) != Some(true)
-    };
-    let latest_user = stored.iter().rposition(is_turn);
-    let run_of = |value: &Value| {
-        value
-            .get("runId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
+    let latest_user = stored.iter().rposition(is_user_turn);
     let assistants = stored
         .iter()
         .filter(|value| value.get("role").and_then(Value::as_str) == Some("assistant"))
@@ -297,13 +280,21 @@ pub(super) fn control_chat_messages(
             ))
         })
         .collect::<HashMap<_, _>>();
-    let mut recorded_turns = assistants
+    let recorded = assistants
         .iter()
         .filter(|_| target.tools)
+        .filter_map(|(run_id, _)| Some((run_id.clone(), recorded_messages(store, run_id)?)))
+        .collect::<HashMap<_, _>>();
+    let mut recorded_turns = assistants
+        .iter()
         .filter_map(|(run_id, value)| {
-            Some((run_id.clone(), recorded_turn(store, run_id, value, target)?))
+            let turn = recorded_turn(recorded.get(run_id)?, value, target)?;
+            Some((run_id.clone(), turn))
         })
         .collect::<HashMap<_, _>>();
+    let history = history_checkpoint(&stored, &assistants, &recorded, &recorded_turns, target);
+    // Where the history checkpoint's request starts in `messages`.
+    let mut history_end = None;
     // Steering that a recorded run never consumed (it ended first) replays
     // after the run's messages rather than before them.
     let mut unconsumed_steering = Vec::new();
@@ -327,6 +318,9 @@ pub(super) fn control_chat_messages(
             Some("user") if value.get("steering").and_then(Value::as_bool) != Some(true) => {
                 if let Some(run_id) = unanswered_run.take() {
                     messages.extend(unanswered_run_marker(store, &run_id)?);
+                }
+                if history.as_ref().is_some_and(|(at, _)| *at == index) {
+                    history_end = Some(messages.len());
                 }
                 unanswered_run = run_of(&value);
                 if Some(index) != latest_user {
@@ -361,7 +355,144 @@ pub(super) fn control_chat_messages(
         with_image_attachments(&mut value);
         messages.push(chat_message(value)?);
     }
+    if let (Some((_, checkpoint)), Some(end)) = (history, history_end) {
+        // Like the run's own compaction, the checkpoint leaves what comes
+        // before the conversation (a `/compact` note) in place.
+        let start = milim_agents::conversation_start(&messages[..end]);
+        messages.splice(start..end, checkpoint);
+    }
     Ok(messages)
+}
+
+/// The timeline rows a thread replays to a model, in order, and the summary
+/// of the `/compact` checkpoint that replaced the rows before them. A
+/// checkpoint's own row is transcript UI and is left out.
+fn replayed_rows(store: &UserDataStore, thread_id: &str) -> Result<(Vec<Value>, Option<String>)> {
+    let mut stored = store
+        .control_projected_messages(thread_id)?
+        .into_iter()
+        .map(|raw| {
+            serde_json::from_str::<Value>(&raw)
+                .map_err(|error| Error::Other(format!("invalid stored message: {error}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    stored.retain(|value| !is_compaction_checkpoint(value));
+    let Some((summary, replaced_ids)) = store.control_compaction_checkpoint(thread_id)? else {
+        return Ok((stored, None));
+    };
+    let replaced_ids = replaced_ids.into_iter().collect::<HashSet<_>>();
+    stored.retain(|value| {
+        !value
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| replaced_ids.contains(id))
+    });
+    Ok((stored, Some(summary)))
+}
+
+/// Whether a row is a user turn (a request), not steering sent into a run.
+fn is_user_turn(row: &Value) -> bool {
+    row.get("role").and_then(Value::as_str) == Some("user")
+        && row.get("steering").and_then(Value::as_bool) != Some(true)
+}
+
+fn run_of(row: &Value) -> Option<String> {
+    row.get("runId").and_then(Value::as_str).map(str::to_string)
+}
+
+/// The text a row replays to the model.
+fn row_prompt_text(row: &Value) -> &str {
+    row.get("promptContent")
+        .or_else(|| row.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// The timeline rows a run's request history was built from: the row of the
+/// request and everything that replays before it. A run that compacts that
+/// history records it with the result (see
+/// [`HistoryCheckpoint`](super::journal::HistoryCheckpoint)); a later turn
+/// replays the result only while these rows are still what the thread holds,
+/// so deleting or changing an earlier message, or compacting the thread with
+/// `/compact`, brings the remaining messages back as they are.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct HistoryRows {
+    /// The id of the user row that started the run.
+    pub(super) request_id: String,
+    /// How many rows replay before it.
+    pub(super) rows: usize,
+    /// A digest of those rows' ids, roles, and model-visible text, in order.
+    pub(super) fingerprint: String,
+}
+
+impl HistoryRows {
+    /// `None` when a row has no id to recognize it by.
+    pub(super) fn of(before: &[Value], request: &Value) -> Option<Self> {
+        let id = |row: &Value| row.get("id").and_then(Value::as_str).map(str::to_string);
+        let mut digest = Sha256::new();
+        for row in before {
+            let role = row.get("role").and_then(Value::as_str).unwrap_or_default();
+            for field in [id(row)?.as_str(), role, row_prompt_text(row)] {
+                digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+                digest.update(field.as_bytes());
+            }
+        }
+        Some(Self {
+            request_id: id(request)?,
+            rows: before.len(),
+            fingerprint: format!("sha256:{:x}", digest.finalize()),
+        })
+    }
+}
+
+/// The rows behind the history of a run that is about to send its first
+/// request, which ends with the user message `request`. `None` unless the
+/// thread ends with that user turn, so the run's history is exactly the rows
+/// before it.
+pub(super) fn request_history_rows(
+    store: &UserDataStore,
+    thread_id: &str,
+    request: &str,
+) -> Result<Option<HistoryRows>> {
+    let (stored, _) = replayed_rows(store, thread_id)?;
+    Ok(stored
+        .split_last()
+        .filter(|(row, _)| is_user_turn(row) && row_prompt_text(row) == request)
+        .and_then(|(row, before)| HistoryRows::of(before, row)))
+}
+
+/// The latest history checkpoint a run recorded that still holds, as the
+/// index of its request's row and the messages that replay in place of
+/// everything before it.
+///
+/// A checkpoint holds while the rows before its request are the ones it was
+/// recorded over, and while its run replays its own recorded messages: a
+/// summary of the history can sit among those, so without them (the reply
+/// was deleted or regenerated, or cannot replay to `target`) the checkpoint
+/// alone would lose history. Its messages are adapted to `target` like a
+/// run's own.
+fn history_checkpoint(
+    stored: &[Value],
+    assistants: &[(String, &Value)],
+    recorded: &HashMap<String, TurnMessages>,
+    recorded_turns: &HashMap<String, Vec<ChatMessage>>,
+    target: &ReplayTarget<'_>,
+) -> Option<(usize, Vec<ChatMessage>)> {
+    assistants.iter().rev().find_map(|(run_id, _)| {
+        recorded_turns.get(run_id)?;
+        let turn = recorded.get(run_id)?;
+        let checkpoint = turn.history.as_ref()?;
+        let at = stored.iter().position(|row| {
+            row.get("id").and_then(Value::as_str) == Some(checkpoint.rows.request_id.as_str())
+        })?;
+        (is_user_turn(&stored[at])
+            && HistoryRows::of(&stored[..at], &stored[at]).as_ref() == Some(&checkpoint.rows))
+        .then_some(())?;
+        Some((
+            at,
+            replayable(checkpoint.messages.clone(), &turn.model, target)?,
+        ))
+    })
 }
 
 fn chat_message(value: Value) -> Result<ChatMessage> {
@@ -369,39 +500,31 @@ fn chat_message(value: Value) -> Result<ChatMessage> {
         .map_err(|error| Error::Other(format!("invalid control chat message: {error}")))
 }
 
-/// A run's recorded messages ready for `target`, or `None` when the run
-/// replays as its text and work log instead: it recorded none, recorded them
-/// under Redact privacy (their placeholders would collide with the next
-/// request's own), or they hold something a Block request would refuse.
-///
-/// A turn another model produced drops the continuation data and reasoning
-/// only that model can use, and its tool call ids are made acceptable to
-/// every adapter. Without Off privacy, images become a short note, since the
-/// outbound gate refuses image data.
-fn recorded_turn(
-    store: &UserDataStore,
-    run_id: &str,
-    message: &Value,
-    target: &ReplayTarget<'_>,
-) -> Option<Vec<ChatMessage>> {
-    let recorded = match super::journal::turn_messages(store, run_id) {
-        Ok(recorded) => recorded?,
+/// What a run recorded for later turns, if it recorded anything.
+fn recorded_messages(store: &UserDataStore, run_id: &str) -> Option<TurnMessages> {
+    match super::journal::turn_messages(store, run_id) {
+        Ok(recorded) => recorded,
         Err(error) => {
             tracing::warn!(%run_id, "replaying the run's work log instead of its messages: {error}");
-            return None;
+            None
         }
-    };
-    if PrivacyMode::parse(&recorded.privacy) == PrivacyMode::Redact
-        || !recorded
-            .messages
-            .iter()
-            .any(|message| message.role == "assistant")
-    {
-        return None;
     }
-    let mut turn = recorded.messages;
-    if recorded.model != target.model {
-        for message in &mut turn {
+}
+
+/// Recorded messages adapted to `target`, or `None` when they hold something
+/// a Block request would refuse.
+///
+/// Messages another model produced drop the continuation data and reasoning
+/// only that model can use, and their tool call ids are made acceptable to
+/// every adapter. Without Off privacy, images become a short note, since the
+/// outbound gate refuses image data.
+fn replayable(
+    mut messages: Vec<ChatMessage>,
+    model: &str,
+    target: &ReplayTarget<'_>,
+) -> Option<Vec<ChatMessage>> {
+    if model != target.model {
+        for message in &mut messages {
             message.provider_state = None;
             message.reasoning_content = None;
             for call in message.tool_calls.iter_mut().flatten() {
@@ -411,7 +534,7 @@ fn recorded_turn(
         }
     }
     if target.privacy != PrivacyMode::Off {
-        for part in turn
+        for part in messages
             .iter_mut()
             .flat_map(|message| match &mut message.content {
                 Some(Content::Parts(parts)) => parts.as_mut_slice(),
@@ -428,7 +551,7 @@ fn recorded_turn(
     if target.privacy == PrivacyMode::Block
         && !crate::privacy::scan_request(&CompletionRequest {
             model: String::new(),
-            messages: turn.clone(),
+            messages: messages.clone(),
             tools: Vec::new(),
             tool_choice: None,
             response_format: None,
@@ -441,6 +564,28 @@ fn recorded_turn(
     {
         return None;
     }
+    Some(messages)
+}
+
+/// A run's recorded messages ready for `target`, or `None` when the run
+/// replays as its text and work log instead: it recorded them under Redact
+/// privacy (their placeholders would collide with the next request's own),
+/// it recorded no reply, or they cannot replay to `target` (see
+/// [`replayable`]).
+fn recorded_turn(
+    recorded: &TurnMessages,
+    message: &Value,
+    target: &ReplayTarget<'_>,
+) -> Option<Vec<ChatMessage>> {
+    if PrivacyMode::parse(&recorded.privacy) == PrivacyMode::Redact
+        || !recorded
+            .messages
+            .iter()
+            .any(|message| message.role == "assistant")
+    {
+        return None;
+    }
+    let mut turn = replayable(recorded.messages.clone(), &recorded.model, target)?;
     if let Some(marker) = message.get("interruption").and_then(Value::as_str) {
         match turn.last_mut() {
             Some(last)

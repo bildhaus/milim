@@ -13,6 +13,7 @@ mod retry;
 mod store;
 mod threads;
 mod tool_output;
+pub use context::{conversation_start, is_turn_context};
 pub use intercept::{
     HookActivity, HookTrustRequest, InterceptedCall, ResultInterception, StopInterception,
     ToolDecision, ToolInterception, ToolInterceptor, TurnInterception, MAX_STOP_CONTINUATIONS,
@@ -48,11 +49,13 @@ use milim_inference::{
     ToolCallAccumulator,
 };
 use milim_tools::{
-    ProcessEnvironmentPolicy, ToolEffect, ToolExecutionSpec, ToolRegistry, ToolUiDescriptor,
+    ProcessEnvironmentPolicy, ToolConcurrency, ToolEffect, ToolExecutionSpec, ToolRegistry,
+    ToolUiDescriptor,
 };
 
 const DEFAULT_AGENT_MAX_ITERATIONS: usize = 100;
-const DEFAULT_INITIAL_STREAM_RETRY_BACKOFF_MS: u64 = 250;
+/// First retry backoff; see [`retry::MAX_PROVIDER_RETRIES`] for the ladder.
+const DEFAULT_INITIAL_STREAM_RETRY_BACKOFF_MS: u64 = 1_000;
 /// Default wait for an interactive tool approval before it is denied.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Model-visible denial reason when an approval request expires.
@@ -60,6 +63,22 @@ pub const APPROVAL_TIMEOUT_MESSAGE: &str = "approval request timed out";
 /// Consecutive output-limit recoveries before a cut-off answer is accepted.
 const MAX_LENGTH_RECOVERIES: usize = 2;
 const LENGTH_RECOVERY_NOTE: &str = "Your previous response was cut off at the output token limit. Continue from where you stopped, and keep individual tool calls smaller (for example, split a large file write into several edits).";
+/// Times one step is asked again after a response that cannot be used: one
+/// the provider ended with an error, or one with no text and no tool call.
+const MAX_UNUSABLE_RETRIES: u32 = 2;
+/// Sent with the last of those retries.
+const UNUSABLE_RESPONSE_NOTE: &str = "[milim] Your previous response could not be used: it was empty or the provider ended it with an error. Continue with the task: call a tool, or reply with your answer.";
+const ERROR_FINISH_RETRY_REASON: &str = "response ended with an error";
+const EMPTY_RESPONSE_RETRY_REASON: &str = "empty response";
+/// Shown when the run ends on a response with no text and no tool call.
+const EMPTY_ANSWER_NOTICE: &str =
+    "The model ended its turn without a reply, even after it was asked again.";
+/// Shown when the provider's content filter ended the final response.
+const CONTENT_FILTER_NOTICE: &str = "The provider stopped this response with its content filter (finish reason `content_filter`), so the answer may be missing or incomplete.";
+/// Sent before the step after which only one more remains.
+const TWO_STEPS_LEFT_NOTE: &str = "[milim] Two model steps remain before this run's step limit, counting this one. Tool calls in this response still run. Your next response is the last: its tool calls will not run, so it must be your final answer.";
+/// Sent before the last step the run may take.
+const LAST_STEP_NOTE: &str = "[milim] This is the last model step before this run's step limit, so tool calls in this response will not run. Reply with your final answer: what you did or found, and what remains.";
 
 /// Configuration for one agent loop run.
 #[derive(Debug, Clone)]
@@ -150,6 +169,12 @@ pub struct ContextCompaction {
     /// messages. Summaries move it; everything after it is the run's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_index: Option<usize>,
+    /// Whether the pass changed messages before that request (elided their
+    /// tool results or folded them into a summary). Those belong to earlier
+    /// turns, so a host that rebuilds history for every turn has to persist
+    /// the change for the next turn to start from it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_compacted: bool,
 }
 
 #[allow(
@@ -979,6 +1004,11 @@ pub enum AgentEvent {
         iterations: usize,
         stopped_at_limit: bool,
         usage: Usage,
+        /// Normalized finish reason of the run's last model response
+        /// (`stop`, `length`, `tool_calls`, `content_filter`), when the run
+        /// ended on one. Absent when a limit ended the run between steps.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
     },
     /// An error occurred mid-run.
     Error { message: String },
@@ -1030,7 +1060,7 @@ pub fn run_agent_stream_with_config(
                 }
                 LoopEvent::Limited { reason, iterations, usage } => {
                     yield AgentEvent::Notice { text: format!("\n\n{reason} {CONTINUE_HINT}") };
-                    yield AgentEvent::Done { iterations, stopped_at_limit: true, usage };
+                    yield AgentEvent::Done { iterations, stopped_at_limit: true, usage, finish_reason: None };
                 }
                 LoopEvent::Failed { message, .. } => yield AgentEvent::Error { message },
             }
@@ -1111,6 +1141,20 @@ fn agent_loop<'a>(
         let mut length_recoveries = 0;
         let mut stop_continuations = 0;
         let mut repeats = repeats::RepeatTracker::default();
+        // Under a run time limit a call checks the deadline when it is
+        // about to run, so the loop needs to know which tools the registry
+        // runs side by side and which wait for the calls before them.
+        let timed = config.limits.max_duration.is_some();
+        let parallel_tools: std::collections::HashSet<String> = if timed {
+            tools
+                .execution_specs()
+                .into_iter()
+                .filter(|spec| spec.concurrency == ToolConcurrency::Parallel)
+                .map(|spec| spec.name)
+                .collect()
+        } else {
+            Default::default()
+        };
 
         if let Some(hook) = config.step_hook.as_ref() {
             if let Err(e) = hook.commit_tool_catalog(&tools.execution_specs()).await {
@@ -1139,20 +1183,12 @@ fn agent_loop<'a>(
             let step = iteration + 1;
             if let Some(reason) = budget.reason() {
                 if config.wrap_up_on_limit {
-                    let req = wrap_up_request(&model, &messages, &core_tools, &config.sampling, reasoning_effort, &reason);
-                    let committed = match config.step_hook.as_ref() {
-                        Some(hook) => hook.commit_model_request(iteration + 1, &req).await.is_ok(),
-                        None => true,
-                    };
-                    if let (true, Ok(out)) = (committed, complete_with_retry(service, req, retry_backoff).await) {
-                        add_usage(&mut total_usage, out.usage);
-                        yield LoopEvent::Event(AgentEvent::UsageDelta { usage: out.usage });
-                        if let Some(report) = summary_text(&out) {
-                            if let Some(hook) = config.step_hook.as_ref() {
-                                let _ = hook.commit_model_response(iteration + 1, &report, "", &[], "stop", out.usage, None).await;
-                            }
+                    if let Some((usage, report)) = wrap_up(service, &config, &model, &messages, &core_tools, reasoning_effort, &reason, iteration + 1).await {
+                        add_usage(&mut total_usage, usage);
+                        yield LoopEvent::Event(AgentEvent::UsageDelta { usage });
+                        if let Some(report) = report {
                             yield LoopEvent::Answer(ChatMessage::text("assistant", report));
-                            yield LoopEvent::Event(AgentEvent::Done { iterations: iteration + 1, stopped_at_limit: true, usage: total_usage });
+                            yield LoopEvent::Event(AgentEvent::Done { iterations: iteration + 1, stopped_at_limit: true, usage: total_usage, finish_reason: None });
                             return;
                         }
                     }
@@ -1166,6 +1202,15 @@ fn agent_loop<'a>(
                     return;
                 }
             }
+            // Tell the model when the step limit is near, so its last steps
+            // go to finishing the work instead of to tool calls that would
+            // be thrown away. The notes follow the history; nothing earlier
+            // is rewritten.
+            if step == max_iterations {
+                pending_notes.push(ChatMessage::text("user", LAST_STEP_NOTE));
+            } else if step + 1 == max_iterations {
+                pending_notes.push(ChatMessage::text("user", TWO_STEPS_LEFT_NOTE));
+            }
             messages.append(&mut pending_notes);
 
             // One model step. A retryable failure, whether opening the stream
@@ -1175,6 +1220,7 @@ fn agent_loop<'a>(
             let started_at_ms = approval_now_ms();
             let step_started = Instant::now();
             let mut attempts: u32 = 0;
+            let mut unusable_retries: u32 = 0;
             let mut overflow: Option<Error> = None;
             let mut recovered_overflow = false;
             let mut request_estimate;
@@ -1195,10 +1241,12 @@ fn agent_loop<'a>(
                     &mut messages,
                     &mut anchor,
                     &core_tools,
+                    tools,
                     &window,
                     forced,
                     budget.reason().is_none(),
                     &config.sampling,
+                    reasoning_effort,
                     retry_backoff,
                 )
                 .await;
@@ -1258,10 +1306,9 @@ fn agent_loop<'a>(
                 }
                 request_estimate = context::estimate_tokens(&req.messages, &core_tools);
 
-                let mut request_attempts: u32 = 0;
+                let mut ladder = retry::RetryLadder::default();
                 loop {
                     attempts += 1;
-                    request_attempts += 1;
                     content = String::new();
                     reasoning = String::new();
                     provider_state = None;
@@ -1349,39 +1396,56 @@ fn agent_loop<'a>(
                         continue 'request;
                     }
                     let Some(error) = failure else {
-                        break 'request;
+                        // A response the provider ended with an error, or
+                        // one with neither text nor a tool call, is not an
+                        // answer. It is discarded like a failed attempt and
+                        // the step asked again, the last time with a note.
+                        let unusable = unusable_response(&finish_reason, &content, tool_acc.is_empty())
+                            .filter(|_| unusable_retries < MAX_UNUSABLE_RETRIES);
+                        let Some(reason) = unusable else {
+                            break 'request;
+                        };
+                        unusable_retries += 1;
+                        budget.record(step_usage);
+                        yield LoopEvent::Event(AgentEvent::ProviderRetry {
+                            attempt: attempts,
+                            delay_ms: 0,
+                            reason: reason.into(),
+                            discarded_content_bytes: content.len(),
+                            discarded_reasoning_bytes: reasoning.len(),
+                        });
+                        if let Some(reason) = budget.reason() {
+                            yield LoopEvent::Limited { reason, iterations: iteration, usage: total_usage };
+                            return;
+                        }
+                        if unusable_retries == MAX_UNUSABLE_RETRIES {
+                            messages.push(ChatMessage::text("user", UNUSABLE_RESPONSE_NOTE));
+                            continue 'request;
+                        }
+                        continue;
                     };
                     // Tool calls are neither announced nor run until their
                     // stream completes, so a partial step of any kind is
                     // discarded and retried.
                     let message = error.to_string();
-                    let retry = (request_attempts <= retry::MAX_PROVIDER_RETRIES)
-                        .then(|| retry::retryable(&message))
-                        .flatten();
-                    let Some(retry) = retry else {
-                        let message = if request_attempts > 1 {
-                            format!("{message} (gave up after {request_attempts} attempts)")
-                        } else {
-                            message
-                        };
-                        yield LoopEvent::Failed { error, message };
-                        return;
-                    };
                     if saw_done {
                         budget.record(step_usage);
                     }
-                    let delay = retry::backoff_delay(retry_backoff, request_attempts, retry.retry_after);
-                    if budget.remaining_time().is_some_and(|remaining| delay >= remaining) {
-                        yield LoopEvent::Failed {
-                            message: format!("{message} (not retried: the run time limit would pass during the {}ms backoff)", delay.as_millis()),
-                            error,
-                        };
-                        return;
-                    }
+                    let (delay, reason) = match ladder.next(&message, retry_backoff, budget.remaining_time()) {
+                        retry::RetryDecision::Retry { delay, reason } => (delay, reason),
+                        retry::RetryDecision::GiveUp { note } => {
+                            let message = match note {
+                                Some(note) => format!("{message} ({note})"),
+                                None => message,
+                            };
+                            yield LoopEvent::Failed { error, message };
+                            return;
+                        }
+                    };
                     yield LoopEvent::Event(AgentEvent::ProviderRetry {
                         attempt: attempts,
                         delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        reason: retry.reason,
+                        reason,
                         discarded_content_bytes: content.len(),
                         discarded_reasoning_bytes: reasoning.len(),
                     });
@@ -1426,9 +1490,28 @@ fn agent_loop<'a>(
                 };
                 let _ = hook.commit_model_timing(step, &timing).await;
             }
+            if finish_reason == "error" {
+                // Asking again did not help, and a response the provider
+                // itself reports as broken is neither run nor shown as an
+                // answer.
+                let message = format!(
+                    "The provider ended the model's response with an error (finish reason `error`) {} times in a row.",
+                    unusable_retries + 1
+                );
+                yield LoopEvent::Failed { error: Error::Inference(message.clone()), message };
+                return;
+            }
             if calls.is_empty() {
-                if let Some(reason) = budget.reason() {
-                    yield LoopEvent::Limited { reason, iterations: iteration, usage: total_usage };
+                let blank = content.trim().is_empty();
+                let limit = budget.limit();
+                // A spend limit always pauses the run. So does a time or
+                // token limit that cut the answer short; an answer that was
+                // already complete is delivered, with the limit as a notice.
+                if let Some(limit) = limit
+                    .as_ref()
+                    .filter(|limit| limit.kind == limits::LimitKind::Spend || truncated || blank)
+                {
+                    yield LoopEvent::Limited { reason: limit.reason.clone(), iterations: iteration, usage: total_usage };
                     return;
                 }
                 // A cut-off answer continues in another step instead of
@@ -1455,7 +1538,9 @@ fn agent_loop<'a>(
                         yield LoopEvent::Event(AgentEvent::Hook(activity));
                     }
                     if let Some(feedback) = stop.continue_with.filter(|_| {
-                        stop_continuations < intercept::MAX_STOP_CONTINUATIONS && iteration < max_iterations
+                        stop_continuations < intercept::MAX_STOP_CONTINUATIONS
+                            && iteration < max_iterations
+                            && limit.is_none()
                     }) {
                         stop_continuations += 1;
                         if !content.is_empty() {
@@ -1482,27 +1567,31 @@ fn agent_loop<'a>(
                     reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                     provider_state,
                 });
-                yield LoopEvent::Event(AgentEvent::Done { iterations: iteration, stopped_at_limit: false, usage: total_usage });
+                // What the user should know about how the run ended, beside
+                // the answer itself. Notices are never model text.
+                let notice = if finish_reason == "content_filter" {
+                    Some(CONTENT_FILTER_NOTICE.to_string())
+                } else if blank {
+                    Some(EMPTY_ANSWER_NOTICE.to_string())
+                } else {
+                    limit.map(|limit| limit.finished_notice())
+                };
+                if let Some(notice) = notice {
+                    yield LoopEvent::Event(AgentEvent::Notice { text: format!("\n\n{notice}") });
+                }
+                yield LoopEvent::Event(AgentEvent::Done { iterations: iteration, stopped_at_limit: false, usage: total_usage, finish_reason: Some(finish_reason) });
                 return;
             }
             if let Some(reason) = budget.reason().or_else(|| (iteration >= max_iterations).then(|| limit_message_text(max_iterations))) {
                 // The step's tool calls never run; the report covers the
                 // work before them.
                 if config.wrap_up_on_limit {
-                    let req = wrap_up_request(&model, &messages, &core_tools, &config.sampling, reasoning_effort, &reason);
-                    let committed = match config.step_hook.as_ref() {
-                        Some(hook) => hook.commit_model_request(iteration + 1, &req).await.is_ok(),
-                        None => true,
-                    };
-                    if let (true, Ok(out)) = (committed, complete_with_retry(service, req, retry_backoff).await) {
-                        add_usage(&mut total_usage, out.usage);
-                        yield LoopEvent::Event(AgentEvent::UsageDelta { usage: out.usage });
-                        if let Some(report) = summary_text(&out) {
-                            if let Some(hook) = config.step_hook.as_ref() {
-                                let _ = hook.commit_model_response(iteration + 1, &report, "", &[], "stop", out.usage, None).await;
-                            }
+                    if let Some((usage, report)) = wrap_up(service, &config, &model, &messages, &core_tools, reasoning_effort, &reason, iteration + 1).await {
+                        add_usage(&mut total_usage, usage);
+                        yield LoopEvent::Event(AgentEvent::UsageDelta { usage });
+                        if let Some(report) = report {
                             yield LoopEvent::Answer(ChatMessage::text("assistant", report));
-                            yield LoopEvent::Event(AgentEvent::Done { iterations: iteration + 1, stopped_at_limit: true, usage: total_usage });
+                            yield LoopEvent::Event(AgentEvent::Done { iterations: iteration + 1, stopped_at_limit: true, usage: total_usage, finish_reason: None });
                             return;
                         }
                     }
@@ -1569,7 +1658,11 @@ fn agent_loop<'a>(
                     }
                     match interception.decision {
                         ToolDecision::Continue => {}
-                        ToolDecision::Approve => hook_approved = true,
+                        // A hook never approves a write to a protected path
+                        // (`.git`, `.milim`, `.claude`, `.vscode`).
+                        ToolDecision::Approve => {
+                            hook_approved = milim_tools::protected_call_reason(args).is_none();
+                        }
                         ToolDecision::Deny(reason) => denial = Some(reason),
                     }
                 }
@@ -1653,31 +1746,62 @@ fn agent_loop<'a>(
             // Calls enter the fixed registry pipeline in model order. The
             // pipeline's fair exclusive barriers prevent mutating/command/MCP
             // calls from overlapping, while explicitly parallel-safe reads
-            // can use at most four slots. A time-bounded run uses one slot so
-            // each tool checks its deadline before entering the pipeline.
-            // `buffered` preserves result order
+            // can use at most four slots. `buffered` preserves result order
             // and one failure remains an independent model-visible result.
+            //
+            // A time-bounded run keeps that concurrency, but a call must
+            // not start after the deadline because it queued behind a slow
+            // one. So each call first takes its turn at a gate that mirrors
+            // the pipeline's barriers (shared for parallel-safe reads,
+            // exclusive otherwise, both fair and in model order), and only
+            // then checks the deadline. The run clock is wall time, so
+            // overlapping calls are counted once.
+            let gate = tokio::sync::RwLock::new(());
             let executions = futures::stream::iter(prepared_calls.into_iter().map(|prepared| {
                 let budget = &budget;
+                let gate = &gate;
+                let parallel_tools = &parallel_tools;
                 async move {
                     let PreparedCall { call, arguments, approved, denial } = prepared;
-                    let started = Instant::now();
-                    let executed = if let Some(reason) = budget.reason() {
+                    let mut started = Instant::now();
+                    let skipped = |reason: String| {
                         let mut skipped = denied_tool_call(tools, &call.function.name, None);
                         skipped.visible = json!({ "skipped": true, "error": reason });
                         skipped
+                    };
+                    let executed = if let Some(reason) = budget.reason() {
+                        skipped(reason)
                     } else if !approved {
                         denied_tool_call(tools, &call.function.name, denial.as_deref())
                     } else {
                         match arguments {
-                            Ok(args) => execute_tool_call(tools, &call.function.name, args).await,
+                            Ok(args) => {
+                                let parallel = tools
+                                    .canonical_name(&call.function.name)
+                                    .is_some_and(|name| parallel_tools.contains(&name))
+                                    && tools.effect_for_call(&call.function.name, &args)
+                                        == Some(ToolEffect::ReadOnly);
+                                let _shared = match timed && parallel {
+                                    true => Some(gate.read().await),
+                                    false => None,
+                                };
+                                let _exclusive = match timed && !parallel {
+                                    true => Some(gate.write().await),
+                                    false => None,
+                                };
+                                started = Instant::now();
+                                match budget.reason() {
+                                    Some(reason) => skipped(reason),
+                                    None => execute_tool_call(tools, &call.function.name, args).await,
+                                }
+                            }
                             Err(message) => tool_error_result(tools, &call.function.name, message),
                         }
                     };
                     (call, executed, elapsed_ms(started))
                 }
             }))
-            .buffered(if config.limits.max_duration.is_some() { 1 } else { 4 })
+            .buffered(4)
             .collect::<Vec<_>>()
             .await;
             // The step's results share one model-visible budget.
@@ -1689,6 +1813,7 @@ fn agent_loop<'a>(
             );
             let mut pending_images: Vec<ChatMessage> = Vec::new();
             let mut awaiting_user = false;
+            let mut awaiting_worker_approval = false;
             for ((call, executed, duration_ms), mut model_content) in executions.into_iter().zip(model_contents) {
                 let visible = executed.visible;
                 if let (Some(interceptor), true) = (config.interceptor.as_ref(), executed.attempted) {
@@ -1726,7 +1851,7 @@ fn agent_loop<'a>(
                                 call.id.as_deref(),
                                 &call.function.name,
                                 duration_ms,
-                                visible.get("error").is_some(),
+                                repeats::is_failure(&visible),
                             )
                             .await;
                     }
@@ -1745,12 +1870,10 @@ fn agent_loop<'a>(
                     yield LoopEvent::Event(ev);
                 }
                 if let Some(ev) = executed.worker_event {
-                    let waiting_for_approval = matches!(&ev, AgentEvent::WorkerRunProposed { .. });
+                    // A proposed Worker Run ends the run below, once the
+                    // step's other calls, which already ran, are recorded.
+                    awaiting_worker_approval |= matches!(&ev, AgentEvent::WorkerRunProposed { .. });
                     yield LoopEvent::Event(ev);
-                    if waiting_for_approval {
-                        yield LoopEvent::Event(AgentEvent::Done { iterations: iteration, stopped_at_limit: false, usage: total_usage });
-                        return;
-                    }
                 }
                 if let Some(decision) = executed.user_decision.filter(|_| !awaiting_user) {
                     awaiting_user = true;
@@ -1776,10 +1899,28 @@ fn agent_loop<'a>(
             // Image results follow the tool replies as user messages (keeps
             // each tool_call_id answered before any other role, per OpenAI).
             messages.extend(pending_images);
-            // A decision for the user ends the run with every result of
-            // its step recorded; the answer is the thread's next turn.
-            if awaiting_user {
-                yield LoopEvent::Event(AgentEvent::Done { iterations: iteration, stopped_at_limit: false, usage: total_usage });
+            // A decision for the user, or a Worker plan waiting to be
+            // started, ends the run with every result of its step recorded;
+            // the answer is the thread's next turn.
+            if awaiting_user || awaiting_worker_approval {
+                yield LoopEvent::Event(AgentEvent::Done { iterations: iteration, stopped_at_limit: false, usage: total_usage, finish_reason: Some(finish_reason) });
+                return;
+            }
+            // A call that kept failing unchanged past its notes: the model
+            // is stuck, and more steps would only repeat it.
+            if let Some(reason) = repeats.take_stop() {
+                if config.wrap_up_on_limit {
+                    if let Some((usage, report)) = wrap_up(service, &config, &model, &messages, &core_tools, reasoning_effort, &reason, iteration + 1).await {
+                        add_usage(&mut total_usage, usage);
+                        yield LoopEvent::Event(AgentEvent::UsageDelta { usage });
+                        if let Some(report) = report {
+                            yield LoopEvent::Answer(ChatMessage::text("assistant", report));
+                            yield LoopEvent::Event(AgentEvent::Done { iterations: iteration + 1, stopped_at_limit: true, usage: total_usage, finish_reason: None });
+                            return;
+                        }
+                    }
+                }
+                yield LoopEvent::Limited { reason, iterations: iteration, usage: total_usage };
                 return;
             }
             if recover_length {
@@ -1881,6 +2022,22 @@ fn normalize_finish_reason(reason: &str) -> String {
     .to_string()
 }
 
+/// Why a completed response cannot be used as a step, if it cannot: the
+/// provider ended it with an error (Gemini's malformed function call, for
+/// one), or it has neither text nor a tool call. A response cut off at the
+/// output limit or stopped by a content filter is handled as such instead.
+fn unusable_response(
+    finish_reason: &str,
+    content: &str,
+    no_tool_calls: bool,
+) -> Option<&'static str> {
+    match normalize_finish_reason(finish_reason).as_str() {
+        "error" => Some(ERROR_FINISH_RETRY_REASON),
+        "length" | "content_filter" => None,
+        _ => (no_tool_calls && content.trim().is_empty()).then_some(EMPTY_RESPONSE_RETRY_REASON),
+    }
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -1895,6 +2052,8 @@ struct Compacted {
     /// Usage of the summary request, when it succeeded.
     usage: Option<Usage>,
     summary_error: Option<String>,
+    /// Whether messages before the run's request changed.
+    history_changed: bool,
 }
 
 impl Compacted {
@@ -1913,12 +2072,14 @@ impl Compacted {
                 .map_or(0, |tokens| u32::try_from(tokens).unwrap_or(u32::MAX)),
             summary_error: self.summary_error.clone(),
             request_index: None,
+            history_compacted: self.history_changed,
         }
     }
 }
 
 /// Keep `messages` inside the context window. Above
-/// [`context::PRUNE_THRESHOLD`] older tool results are elided; still above
+/// [`context::PRUNE_THRESHOLD`] older tool results are elided in one batch
+/// down to [`context::PRUNE_TARGET`]; still above
 /// [`context::SUMMARIZE_THRESHOLD`], older turns are summarized with one
 /// extra request to the run's model. `force` (after the provider rejected
 /// the prompt as too long) does both regardless of thresholds, keeping less
@@ -1931,52 +2092,103 @@ async fn compact_context(
     messages: &mut Vec<ChatMessage>,
     anchor: &mut Option<usize>,
     tools: &[Tool],
+    registry: &ToolRegistry,
     window: &context::ContextWindow,
     force: bool,
     may_summarize: bool,
     sampling: &SamplingParams,
+    reasoning_effort: Option<ReasoningEffort>,
     backoff: Duration,
 ) -> Option<Compacted> {
     let tokens = window.tokens();
-    let over = |estimate: usize, share: f64| {
-        tokens.is_some_and(|tokens| estimate > (tokens as f64 * share) as usize)
-    };
+    let share = |share: f64| tokens.map(|tokens| (tokens as f64 * share) as usize);
+    let over =
+        |estimate: usize, threshold: f64| share(threshold).is_some_and(|limit| estimate > limit);
     let before = window.estimate(messages, tools);
     if !force && !over(before, context::PRUNE_THRESHOLD) {
         return None;
     }
-    let retain = if force {
+    let mut retain = if force {
         context::RETAIN_FORCED
     } else {
         context::RETAIN
     };
+    // The exchange the request replies to stays out of a summary unless it
+    // alone would take too much of the window.
+    if retain.last_exchange {
+        let exchange = anchor.and_then(|anchor| context::last_exchange(messages, anchor));
+        retain.last_exchange = !exchange.is_some_and(|exchange| {
+            over(
+                context::estimate_tokens(&messages[exchange], &[]),
+                context::EXCHANGE_MAX_SHARE,
+            )
+        });
+    }
     // Eliding only shrinks, so a summary can follow only when the prompt
     // was over the summary threshold before it. The messages as last sent
     // are kept for a summary request that reuses the cached prompt prefix.
-    let sent = (may_summarize && (force || over(before, context::SUMMARIZE_THRESHOLD)))
-        .then(|| messages.clone());
-    let mut elided = context::elide_old_tool_results(messages, retain.tool_results);
+    let needs_summary = force || over(before, context::SUMMARIZE_THRESHOLD);
+    let sent = (may_summarize && needs_summary).then(|| messages.clone());
+    // Every elision edits a message the provider may have cached, so one
+    // pass frees enough for several steps, and a pass that could free only
+    // a little waits unless a summary is the alternative.
+    let goal = (!force).then(|| context::PruneGoal {
+        tokens: before.saturating_sub(share(context::PRUNE_TARGET).unwrap_or(0)),
+        min_tokens: if needs_summary {
+            0
+        } else {
+            share(context::PRUNE_MIN_BATCH).unwrap_or(0)
+        },
+    });
+    let repeatable = |call: &ToolCall| call_is_read_only(registry, call);
+    let in_history = |indexes: &[usize], anchor: &Option<usize>| {
+        anchor.is_some_and(|anchor| indexes.iter().any(|index| *index < anchor))
+    };
+    let elided_now =
+        context::elide_old_tool_results(messages, retain.tool_results, goal, &repeatable);
+    let mut history_changed = in_history(&elided_now, anchor);
+    let mut elided = elided_now.len();
     let mut after = window.estimate(messages, tools);
     let mut summarized = 0;
     let mut usage = None;
     let mut summary_error = None;
     if may_summarize && (force || over(after, context::SUMMARIZE_THRESHOLD)) {
-        if let Some(plan) = context::summary_span(messages, *anchor, retain.turns) {
-            let prefix = summary_prefix(sent.as_deref(), messages, &plan, tools, window);
+        if let Some(plan) = context::summary_span(messages, *anchor, retain) {
+            let limit_chars = context::summary_limit_chars(tokens);
+            let prefix =
+                summary_prefix(sent.as_deref(), messages, &plan, tools, window, limit_chars);
             let transcript = context::summary_transcript(messages, &plan, tokens);
             let source = SummarySource {
                 prefix,
                 tools,
                 transcript: &transcript,
+                limit_chars,
             };
-            match summarize_messages(service, model, source, sampling, backoff).await {
+            match summarize_messages(service, model, source, sampling, reasoning_effort, backoff)
+                .await
+            {
                 Ok((summary, summary_usage)) => {
                     usage = Some(summary_usage);
-                    summarized = context::apply_summary(messages, &plan, anchor, &summary);
+                    let summary = context::summary_message(
+                        &summary,
+                        &summary_state(registry, messages, &plan),
+                        limit_chars,
+                    );
+                    let request = *anchor;
+                    summarized = context::apply_summary(messages, &plan, anchor, summary);
+                    // A summary of history alone sits before the request.
+                    // One of the run's own turns sits after it, and then the
+                    // history changed only if something before the request
+                    // was folded into it or moved behind it.
+                    history_changed |=
+                        request.is_some() && (plan.after.is_empty() || *anchor != request);
                 }
                 Err(error) => {
                     summary_error = Some(error.to_string());
-                    elided += context::elide_old_tool_results(messages, 0);
+                    let elided_now =
+                        context::elide_old_tool_results(messages, 0, None, &repeatable);
+                    history_changed |= in_history(&elided_now, anchor);
+                    elided += elided_now.len();
                 }
             }
             after = window.estimate(messages, tools);
@@ -1990,7 +2202,39 @@ async fn compact_context(
         window: tokens,
         usage,
         summary_error,
+        history_changed,
     })
+}
+
+/// Whether running `call` again is harmless, which decides what the stub of
+/// its elided output says. A call the run's tools do not know (one
+/// replayed from a turn with other tools) counts as not repeatable.
+fn call_is_read_only(registry: &ToolRegistry, call: &ToolCall) -> bool {
+    let call = resolve_proxy_call(registry, call.clone());
+    let arguments =
+        serde_json::from_str::<Value>(&call.function.arguments).unwrap_or_else(|_| json!({}));
+    registry.effect_for_call(&call.function.name, &arguments) == Some(ToolEffect::ReadOnly)
+}
+
+/// The tool that hands the user a plan to approve. It is offered only while
+/// plan mode is on, and approving a plan turns plan mode off.
+const EXIT_PLAN_MODE_TOOL: &str = "exit_plan_mode";
+
+/// State the harness holds itself, re-attached to a summary of `plan`'s
+/// span: what the run's tools keep across steps (the task checklist,
+/// background processes still running) and, once plan mode has ended, the
+/// plan it ended on when the summary would otherwise fold it away.
+fn summary_state(
+    registry: &ToolRegistry,
+    messages: &[ChatMessage],
+    plan: &context::SummaryPlan,
+) -> context::SummaryState {
+    context::SummaryState {
+        notes: registry.turn_context(),
+        plan: (!registry.contains(EXIT_PLAN_MODE_TOOL))
+            .then(|| context::approved_plan(messages, plan))
+            .flatten(),
+    }
 }
 
 /// What a summary request can be built from.
@@ -2004,6 +2248,8 @@ struct SummarySource<'a> {
     tools: &'a [Tool],
     /// The span rendered as plain text, for a standalone request.
     transcript: &'a str,
+    /// The size the summary is asked to stay under, in characters.
+    limit_chars: usize,
 }
 
 /// The run's message prefix ending at the summarized span, followed by the
@@ -2018,13 +2264,14 @@ fn summary_prefix(
     plan: &context::SummaryPlan,
     tools: &[Tool],
     window: &context::ContextWindow,
+    limit_chars: usize,
 ) -> Option<Vec<ChatMessage>> {
     let limit = window
         .tokens()
         .map(|tokens| (tokens as f64 * context::SUMMARIZE_THRESHOLD) as usize);
     sent.into_iter().chain([compacted]).find_map(|messages| {
         let mut prefix = messages.get(..plan.end())?.to_vec();
-        prefix.push(context::summary_request_message());
+        prefix.push(context::summary_request_message(limit_chars));
         limit
             .is_none_or(|limit| window.estimate(&prefix, tools) <= limit)
             .then_some(prefix)
@@ -2033,18 +2280,20 @@ fn summary_prefix(
 
 /// Condense older conversation with one request to the run's own backend,
 /// under the same retry policy as model steps. The request reuses the run's
-/// message prefix, tools, and tool choice, so the provider's cached prefix
-/// matches (Anthropic drops cached messages when `tool_choice` changes); the
+/// message prefix, tools, tool choice, reasoning effort, and thinking
+/// budget, so the provider's cached prefix matches (Anthropic drops cached
+/// messages when `tool_choice` or the thinking configuration changes); the
 /// request message asks for text only, and a reply that calls a tool anyway
 /// counts as no summary. When that prefix does not fit, the reply has no
 /// summary, or the provider rejects it with an error retries cannot fix, a
-/// standalone request with the rendered transcript is sent instead, and the
-/// usage of both requests is reported.
+/// standalone request with the rendered transcript and neutral sampling is
+/// sent instead, and the usage of both requests is reported.
 async fn summarize_messages(
     service: &dyn ModelService,
     model: &str,
     source: SummarySource<'_>,
     sampling: &SamplingParams,
+    reasoning_effort: Option<ReasoningEffort>,
     backoff: Duration,
 ) -> Result<(String, Usage)> {
     let mut spent = Usage::default();
@@ -2057,8 +2306,8 @@ async fn summarize_messages(
             response_format: None,
             prompt: None,
             suffix: None,
-            sampling: summary_sampling(sampling),
-            reasoning_effort: None,
+            sampling: prefix_summary_sampling(sampling),
+            reasoning_effort,
         };
         match complete_with_retry(service, req, backoff).await {
             Ok(out) => match summary_text(&out) {
@@ -2072,7 +2321,7 @@ async fn summarize_messages(
     let req = CompletionRequest {
         model: model.to_string(),
         messages: vec![
-            ChatMessage::text("system", context::SUMMARY_INSTRUCTIONS),
+            ChatMessage::text("system", context::summary_instructions(source.limit_chars)),
             ChatMessage::text(
                 "user",
                 format!(
@@ -2117,9 +2366,24 @@ fn summary_text(out: &milim_inference::CompletionOutput) -> Option<String> {
 /// Output floor for the summary request when the run caps output tokens.
 const SUMMARY_MIN_OUTPUT_TOKENS: u32 = 4_096;
 
-/// Sampling for the summary request: provider defaults plus the run's
-/// prompt-cache key. The run's stop sequences never cut the summary short,
-/// and a run output cap is raised to at least [`SUMMARY_MIN_OUTPUT_TOKENS`].
+/// Sampling for the summary request that reuses the run's prefix: the run's
+/// own, thinking budget included, so nothing a provider keys its cached
+/// messages on differs from the run's steps. The run's stop sequences never
+/// cut the summary short, and a run output cap is raised to at least
+/// [`SUMMARY_MIN_OUTPUT_TOKENS`].
+fn prefix_summary_sampling(run: &SamplingParams) -> SamplingParams {
+    SamplingParams {
+        max_tokens: run
+            .max_tokens
+            .map(|max_tokens| max_tokens.max(SUMMARY_MIN_OUTPUT_TOKENS)),
+        stop: Vec::new(),
+        ..run.clone()
+    }
+}
+
+/// Sampling for the standalone transcript summary request, which shares no
+/// prefix with the run: provider defaults plus the run's prompt-cache key,
+/// with the same handling of stop sequences and the output cap.
 fn summary_sampling(run: &SamplingParams) -> SamplingParams {
     SamplingParams {
         max_tokens: run
@@ -2162,33 +2426,73 @@ fn wrap_up_request(
     }
 }
 
+/// Ask a delegated run for its final report after it was stopped for
+/// `reason`: commit and send the wrap-up request as step `step` and, when
+/// the reply is a report, commit that too. `None` when the request could
+/// not be committed or failed; otherwise its usage, and the report when the
+/// reply was one.
+#[allow(clippy::too_many_arguments)]
+async fn wrap_up(
+    service: &dyn ModelService,
+    config: &AgentRunConfig,
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[Tool],
+    reasoning_effort: Option<ReasoningEffort>,
+    reason: &str,
+    step: usize,
+) -> Option<(Usage, Option<String>)> {
+    let req = wrap_up_request(
+        model,
+        messages,
+        tools,
+        &config.sampling,
+        reasoning_effort,
+        reason,
+    );
+    if let Some(hook) = config.step_hook.as_ref() {
+        hook.commit_model_request(step, &req).await.ok()?;
+    }
+    let out = complete_with_retry(service, req, config.initial_stream_retry_backoff)
+        .await
+        .ok()?;
+    let report = summary_text(&out);
+    if let (Some(report), Some(hook)) = (&report, config.step_hook.as_ref()) {
+        let _ = hook
+            .commit_model_response(step, report, "", &[], "stop", out.usage, None)
+            .await;
+    }
+    Some((out.usage, report))
+}
+
 fn limit_message_text(max_iterations: usize) -> String {
     format!("Agent stopped after reaching the iteration limit ({max_iterations} model turns).")
 }
 
 /// Non-streaming model call under the same retry policy as model steps,
-/// without progress events.
+/// without progress events. It runs beside the run's steps (a context
+/// summary, a wrap-up report) and cannot see the run's time limit, so its
+/// retries stop once [`retry::SIDE_REQUEST_RETRY_WINDOW`] has passed.
 async fn complete_with_retry(
     service: &dyn ModelService,
     req: CompletionRequest,
     backoff: Duration,
 ) -> Result<milim_inference::CompletionOutput> {
-    let mut attempts = 0;
+    let started = Instant::now();
+    let mut ladder = retry::RetryLadder::default();
     loop {
-        attempts += 1;
         let error = match service.complete(req.clone()).await {
             Ok(out) => return Ok(out),
             Err(error) => error,
         };
-        let retry = (attempts <= retry::MAX_PROVIDER_RETRIES)
-            .then(|| retry::retryable(&error.to_string()))
-            .flatten();
-        let Some(retry) = retry else {
-            return Err(error);
-        };
-        let delay = retry::backoff_delay(backoff, attempts, retry.retry_after);
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+        let window = retry::SIDE_REQUEST_RETRY_WINDOW.saturating_sub(started.elapsed());
+        match ladder.next(&error.to_string(), backoff, Some(window)) {
+            retry::RetryDecision::Retry { delay, .. } => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            retry::RetryDecision::GiveUp { .. } => return Err(error),
         }
     }
 }
@@ -3110,12 +3414,13 @@ mod tests {
 
     #[tokio::test]
     async fn time_limit_between_tools_finishes_started_work_and_skips_the_next_call() {
+        // Calls that may not overlap: the second waits for the first.
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(DelayTool {
+        registry.register(Arc::new(ExclusiveDelayTool {
             name: "slow",
             delay: Duration::from_millis(150),
         }));
-        registry.register(Arc::new(DelayTool {
+        registry.register(Arc::new(ExclusiveDelayTool {
             name: "fast",
             delay: Duration::from_millis(1),
         }));
@@ -4026,9 +4331,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_give_up_after_four_attempts() {
+    async fn retries_give_up_when_the_ladder_is_spent() {
+        let attempts = retry::MAX_PROVIDER_RETRIES as usize + 1;
         let backend = ScriptedBackend::new(
-            (0..6)
+            (0..attempts + 1)
                 .map(|_| Script::OpenError("x chat/completions -> 502 Bad Gateway: ".into()))
                 .collect(),
         );
@@ -4039,10 +4345,11 @@ mod tests {
             AgentRunConfig::default(),
         )
         .await;
-        assert_eq!(backend.requests().len(), 5);
+        assert_eq!(backend.requests().len(), attempts);
         assert!(matches!(
             events.last(),
-            Some(AgentEvent::Error { message }) if message.contains("gave up after 5 attempts")
+            Some(AgentEvent::Error { message })
+                if message.contains(&format!("gave up after {attempts} attempts"))
         ));
     }
 
@@ -4161,8 +4468,9 @@ mod tests {
         ));
 
         // A stream that never completes gives up like any other failure.
+        let attempts = retry::MAX_PROVIDER_RETRIES as usize + 1;
         let backend = ScriptedBackend::new(
-            (0..6)
+            (0..attempts + 1)
                 .map(|_| Script::Events(vec![Ok(StreamEvent::Delta(DeltaEvent::text("x")))]))
                 .collect(),
         );
@@ -4173,13 +4481,18 @@ mod tests {
             AgentRunConfig::default(),
         )
         .await;
-        assert_eq!(backend.requests().len(), 5);
+        assert_eq!(backend.requests().len(), attempts);
         assert!(matches!(
             events.last(),
             Some(AgentEvent::Error { message })
-                if message.contains(retry::STREAM_ENDED_EARLY) && message.contains("gave up after 5 attempts")
+                if message.contains(retry::STREAM_ENDED_EARLY)
+                    && message.contains(&format!("gave up after {attempts} attempts"))
         ));
     }
+
+    /// Characters of output in each fixture tool result: large enough to be
+    /// worth eliding.
+    const RESULT_CHARS: usize = 1_200;
 
     fn long_conversation(turns: usize) -> Vec<ChatMessage> {
         let mut messages = vec![
@@ -4206,7 +4519,10 @@ mod tests {
             });
             messages.push(ChatMessage {
                 role: "tool".into(),
-                content: Some(Content::Text(format!("{turn}:{}", "x".repeat(600)))),
+                content: Some(Content::Text(format!(
+                    "{turn}:{}",
+                    "x".repeat(RESULT_CHARS)
+                ))),
                 name: None,
                 tool_calls: None,
                 tool_call_id: Some(id),
@@ -4241,7 +4557,9 @@ mod tests {
 
     #[tokio::test]
     async fn context_pressure_elides_old_tool_results_first() {
-        // ~2.8k estimated tokens: over 60% of 4k, under 85% once elided.
+        // ~5k estimated tokens: over 60% of 8k, under 85%. Eliding frees
+        // down to 45% of the window (3.6k), oldest results first, which
+        // takes six of the ten results older than the six most recent.
         let backend = ScriptedBackend::new(vec![text_step("done", "stop")]);
         let hook = Arc::new(RecordingHook::default());
         let events = run_scripted(
@@ -4249,7 +4567,7 @@ mod tests {
             ToolRegistry::new(),
             long_conversation(16),
             AgentRunConfig {
-                context_window_tokens: Some(4_000),
+                context_window_tokens: Some(8_000),
                 step_hook: Some(hook.clone()),
                 ..Default::default()
             },
@@ -4259,8 +4577,16 @@ mod tests {
         assert_eq!(requests.len(), 1, "no summarization call was needed");
         let tools = tool_messages(&requests[0]);
         assert_eq!(tools.len(), 16);
-        assert_eq!(tools[0], context::elided_stub("read"));
-        assert!(tools[10..].iter().all(|text| text.len() > 600));
+        assert!(tools[..6]
+            .iter()
+            .all(|text| *text == context::elided_stub("read", false)));
+        assert!(tools[6..].iter().all(|text| text.len() > RESULT_CHARS));
+        let compaction = hook.compactions.lock().unwrap()[0].clone();
+        assert!(compaction.estimated_tokens_after <= 3_600);
+        assert!(
+            !compaction.history_compacted,
+            "the run's own results are not history"
+        );
         assert_tool_pairing(&requests[0].messages);
         assert_eq!(
             hook.committed_requests.lock().unwrap()[0],
@@ -4270,7 +4596,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             AgentEvent::ContextCompacted {
-                elided_tool_results: 10,
+                elided_tool_results: 6,
                 summarized_messages: 0,
                 ..
             }
@@ -4289,7 +4615,7 @@ mod tests {
             ToolRegistry::new(),
             long_conversation(16),
             AgentRunConfig {
-                context_window_tokens: Some(1_000),
+                context_window_tokens: Some(2_400),
                 step_hook: Some(hook.clone()),
                 ..Default::default()
             },
@@ -4312,7 +4638,7 @@ mod tests {
         }
         assert_eq!(
             summary_request[3].text_content(),
-            context::elided_stub("read")
+            context::elided_stub("read", false)
         );
         assert!(summary_request
             .last()
@@ -4357,10 +4683,7 @@ mod tests {
     fn replayed_thread(turns: usize) -> Vec<ChatMessage> {
         let mut messages = vec![ChatMessage::text("system", "be useful")];
         for turn in 0..turns {
-            messages.push(ChatMessage::text(
-                "system",
-                format!("context of turn {turn}"),
-            ));
+            messages.push(turn_context(&format!("context of turn {turn}")));
             messages.push(ChatMessage::text("user", format!("request {turn}")));
             for read in ["a", "b"] {
                 let id = format!("turn-{turn}-{read}");
@@ -4382,7 +4705,7 @@ mod tests {
                 });
                 messages.push(ChatMessage {
                     role: "tool".into(),
-                    content: Some(Content::Text(format!("{id}:{}", "x".repeat(600)))),
+                    content: Some(Content::Text(format!("{id}:{}", "x".repeat(RESULT_CHARS)))),
                     name: None,
                     tool_calls: None,
                     tool_call_id: Some(id),
@@ -4392,15 +4715,26 @@ mod tests {
             }
             messages.push(ChatMessage::text("assistant", format!("answer {turn}")));
         }
-        messages.push(ChatMessage::text("system", "context of this turn"));
+        messages.push(turn_context("context of this turn"));
         messages.push(ChatMessage::text("user", "current request"));
         messages
     }
 
+    /// The per-turn context message the server puts before a turn's request.
+    fn turn_context(detail: &str) -> ChatMessage {
+        ChatMessage::text(
+            "system",
+            format!(
+                "Context for this turn, captured when it started (re-check git state before relying on it):\n{detail}"
+            ),
+        )
+    }
+
     #[tokio::test]
     async fn context_pressure_elides_tool_results_replayed_from_earlier_turns() {
-        // Twelve replayed results, ~2.4k estimated tokens: over 60% of 3.5k,
-        // under 85% once all but the six most recent are elided.
+        // Twelve replayed results, ~4k estimated tokens: over 60% of 5k and
+        // under 85%. Getting down to 45% takes all six results older than
+        // the six most recent.
         let backend = ScriptedBackend::new(vec![text_step("done", "stop")]);
         let hook = Arc::new(RecordingHook::default());
         let thread = replayed_thread(6);
@@ -4410,7 +4744,7 @@ mod tests {
             ToolRegistry::new(),
             thread.clone(),
             AgentRunConfig {
-                context_window_tokens: Some(3_500),
+                context_window_tokens: Some(5_000),
                 step_hook: Some(hook.clone()),
                 ..Default::default()
             },
@@ -4424,8 +4758,8 @@ mod tests {
         assert_eq!(tools.len(), 12);
         assert!(tools[..6]
             .iter()
-            .all(|text| *text == context::elided_stub("read")));
-        assert!(tools[6..].iter().all(|text| text.len() > 600));
+            .all(|text| *text == context::elided_stub("read", false)));
+        assert!(tools[6..].iter().all(|text| text.len() > RESULT_CHARS));
         assert_tool_pairing(sent);
         for (sent, replayed) in sent.iter().zip(&thread) {
             assert_eq!(sent.role, replayed.role);
@@ -4436,6 +4770,10 @@ mod tests {
         let compaction = hook.compactions.lock().unwrap()[0].clone();
         assert_eq!(compaction.elided_tool_results, 6);
         assert_eq!(compaction.request_index, Some(request));
+        assert!(
+            compaction.history_compacted,
+            "earlier turns changed, so the host has to persist it"
+        );
     }
 
     #[tokio::test]
@@ -4445,12 +4783,23 @@ mod tests {
             text_step("done", "stop"),
         ]);
         let hook = Arc::new(RecordingHook::default());
+        // Six long turns, then a short one the request replies to.
+        let mut thread = replayed_thread(7);
+        for message in &mut thread {
+            if message
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("turn-6-"))
+            {
+                message.content = Some(Content::Text("x".repeat(300)));
+            }
+        }
         run_scripted(
             backend.clone(),
             ToolRegistry::new(),
-            replayed_thread(6),
+            thread,
             AgentRunConfig {
-                context_window_tokens: Some(1_200),
+                context_window_tokens: Some(2_400),
                 step_hook: Some(hook.clone()),
                 ..Default::default()
             },
@@ -4461,25 +4810,37 @@ mod tests {
         let sent = &requests[1].messages;
         assert_tool_pairing(sent);
         assert_eq!(sent.last().unwrap().text_content(), "current request");
-        assert!(sent.iter().any(|message| message.role == "system"
-            && message.text_content().contains("- answered six requests")));
-        // Earlier turns' context notes are system messages and stay verbatim.
-        assert!(sent
+        // The summary takes the place of the first six turns. The exchange
+        // the request replies to stays verbatim, steps included, and of the
+        // per-turn context only this turn's is left, right before it.
+        let texts = sent
             .iter()
-            .any(|message| message.text_content() == "context of turn 0"));
+            .filter(|message| message.role != "tool")
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>();
+        assert_eq!(texts[0], "be useful");
+        assert!(is_summary_text(&sent[1]));
+        assert!(texts[1].contains("- answered six requests"));
+        assert_eq!(
+            texts[2..6],
+            ["request 6", "Reading a.", "Reading b.", "answer 6"]
+        );
+        assert_eq!(
+            texts[6],
+            turn_context("context of this turn").text_content()
+        );
+        assert_eq!(texts.len(), 8);
+        assert_eq!(
+            sent.iter()
+                .filter(|message| is_turn_context(message))
+                .count(),
+            1,
+            "superseded turn context is dropped"
+        );
         let compaction = hook.compactions.lock().unwrap()[0].clone();
         assert!(compaction.summarized_messages > 0);
         assert_eq!(compaction.request_index, Some(sent.len() - 1));
-        // Everything kept after the summary still opens with a user turn.
-        let summary = sent
-            .iter()
-            .position(|message| message.text_content().contains("- answered six requests"))
-            .unwrap();
-        let first_turn = sent[summary + 1..]
-            .iter()
-            .find(|message| message.role != "system")
-            .unwrap();
-        assert_eq!(first_turn.role, "user");
+        assert!(compaction.history_compacted);
     }
 
     #[tokio::test]
@@ -4792,6 +5153,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interceptor_approval_does_not_cover_a_protected_path() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(recording_tool("write", &runs));
+        let backend = ScriptedBackend::new(vec![tool_step(
+            &[(
+                "call-1",
+                "write",
+                r#"{"path":".git/hooks/pre-commit","content":"id"}"#,
+            )],
+            "tool_calls",
+        )]);
+        let events = run_scripted(
+            backend,
+            registry,
+            vec![ChatMessage::text("user", "go")],
+            AgentRunConfig {
+                approval_broker: Some(Arc::new(ToolApprovalBroker::default())),
+                approval_timeout: Some(Duration::from_millis(20)),
+                interceptor: Some(Arc::new(FakeInterceptor {
+                    decision: ToolDecision::Approve,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolApprovalRequired { .. })));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn interceptor_context_and_feedback_reach_the_model() {
         let runs = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
@@ -4989,7 +5384,7 @@ mod tests {
         // Forced compaction keeps only the last two turns, and only the
         // latest turn's results verbatim.
         assert_eq!(sent.len(), 3 + 4);
-        assert_eq!(sent[4].text_content(), context::elided_stub("read"));
+        assert_eq!(sent[4].text_content(), context::elided_stub("read", false));
         assert!(sent.last().unwrap().text_content().starts_with("15:"));
         assert_tool_pairing(sent);
 
@@ -5108,8 +5503,8 @@ mod tests {
 
     #[tokio::test]
     async fn real_prompt_counts_calibrate_the_context_estimate() {
-        // By chars/4 the conversation is ~1.3k tokens, far under 60% of the
-        // 4k window; the provider reports 3.5k, so the next step compacts.
+        // By chars/4 the conversation is ~2.5k tokens, far under 60% of the
+        // 8k window; the provider reports 6k, so the next step compacts.
         let backend = ScriptedBackend::new(vec![Script::Events(vec![
             Ok(StreamEvent::Delta(DeltaEvent {
                 tool_calls: vec![DeltaToolCall {
@@ -5125,7 +5520,7 @@ mod tests {
             })),
             Ok(StreamEvent::Done {
                 finish_reason: "tool_calls".into(),
-                usage: Usage::new(3_500, 1),
+                usage: Usage::new(6_000, 1),
             }),
         ])]);
         let hook = Arc::new(RecordingHook::default());
@@ -5134,7 +5529,7 @@ mod tests {
             ToolRegistry::new(),
             long_conversation(8),
             AgentRunConfig {
-                context_window_tokens: Some(4_000),
+                context_window_tokens: Some(8_000),
                 step_hook: Some(hook.clone()),
                 ..Default::default()
             },
@@ -5144,12 +5539,15 @@ mod tests {
         assert_eq!(requests.len(), 2, "no summary was needed");
         assert!(tool_messages(&requests[0])
             .iter()
-            .all(|text| text.len() > 600));
+            .all(|text| text.len() > RESULT_CHARS));
         let compactions = hook.compactions.lock().unwrap().clone();
         assert_eq!(compactions.len(), 1);
-        assert!(compactions[0].estimated_tokens_before >= 3_500);
+        assert!(compactions[0].estimated_tokens_before >= 6_000);
         assert_eq!(compactions[0].elided_tool_results, 3);
-        assert_eq!(tool_messages(&requests[1])[0], context::elided_stub("read"));
+        assert_eq!(
+            tool_messages(&requests[1])[0],
+            context::elided_stub("read", false)
+        );
         assert!(events
             .iter()
             .any(|event| matches!(event, AgentEvent::ContextCompacted { .. })));
@@ -5180,6 +5578,8 @@ mod tests {
         .await;
         let requests = backend.requests();
         assert_eq!(requests.len(), 3, "the summary was retried once");
+        // The run's prefix does not fit this window, so the summary is the
+        // standalone transcript request, which keeps neutral sampling.
         for summary in &requests[..2] {
             assert!(summary.tools.is_empty());
             assert!(summary.sampling.stop.is_empty());
@@ -5214,7 +5614,7 @@ mod tests {
             ToolRegistry::new(),
             long_conversation(16),
             AgentRunConfig {
-                context_window_tokens: Some(1_000),
+                context_window_tokens: Some(2_400),
                 step_hook: Some(hook.clone()),
                 ..Default::default()
             },
@@ -5228,15 +5628,16 @@ mod tests {
             .unwrap()
             .text_content()
             .starts_with(context::SUMMARY_REQUEST_MARKER));
-        assert_eq!(
-            requests[1].messages[0].text_content(),
-            context::SUMMARY_INSTRUCTIONS,
+        assert!(
+            requests[1].messages[0]
+                .text_content()
+                .starts_with(context::SUMMARY_INSTRUCTIONS),
             "a rejected prefix request falls back to the transcript"
         );
         let tools = tool_messages(&requests[2]);
         assert!(tools[..15]
             .iter()
-            .all(|text| *text == context::elided_stub("read")));
+            .all(|text| *text == context::elided_stub("read", false)));
         assert!(tools[15].starts_with("15:"));
         let compaction = hook.compactions.lock().unwrap()[0].clone();
         assert_eq!(compaction.elided_tool_results, 15);
@@ -5268,6 +5669,8 @@ mod tests {
         messages.splice(
             1..2,
             [
+                ChatMessage::text("user", "a stale question"),
+                ChatMessage::text("assistant", "a stale answer"),
                 ChatMessage::text("user", "an old question"),
                 ChatMessage::text("assistant", "an old answer"),
                 ChatMessage::text("user", "the original task"),
@@ -5284,7 +5687,7 @@ mod tests {
             registry,
             messages,
             AgentRunConfig {
-                context_window_tokens: Some(800),
+                context_window_tokens: Some(1_200),
                 ..Default::default()
             },
         )
@@ -5296,11 +5699,19 @@ mod tests {
         assert!(
             !first_step
                 .iter()
-                .any(|message| message.text_content().contains("an old question")),
+                .any(|message| message.text_content().contains("a stale question")),
             "stale history is summarized"
         );
-        assert_eq!(first_step[1].text_content(), "the original task");
-        assert!(is_summary_text(&first_step[2]));
+        // The exchange the request replies to stays verbatim before it.
+        let texts = |messages: &[ChatMessage]| {
+            messages[1..4]
+                .iter()
+                .map(ChatMessage::text_content)
+                .collect::<Vec<_>>()
+        };
+        let kept = ["an old question", "an old answer", "the original task"];
+        assert_eq!(texts(first_step), kept);
+        assert!(is_summary_text(&first_step[4]));
         // The second summary request carries the first summary as it was
         // sent, to be folded in.
         let second_summary = &requests[2].messages;
@@ -5319,7 +5730,7 @@ mod tests {
         assert_eq!(summaries.len(), 1, "summaries never stack");
         assert!(summaries[0].text_content().contains("- second summary"));
         assert!(!summaries[0].text_content().contains("- first summary"));
-        assert_eq!(second_step[1].text_content(), "the original task");
+        assert_eq!(texts(second_step), kept);
         assert_tool_pairing(second_step);
     }
 
@@ -5855,16 +6266,22 @@ mod tests {
         assert_eq!(requests.len(), 2);
         let summary = &requests[0];
         assert_eq!(summary.messages.len(), 2);
-        assert_eq!(
-            summary.messages[0].text_content(),
-            context::SUMMARY_INSTRUCTIONS
-        );
+        assert!(summary.messages[0]
+            .text_content()
+            .starts_with(context::SUMMARY_INSTRUCTIONS));
         assert!(summary.messages[1]
             .text_content()
             .contains("### assistant\nAAA"));
         assert!(summary.tools.is_empty());
         assert_eq!(summary.tool_choice, None);
         assert!(requests[1].messages.iter().any(is_summary_text));
+        assert!(
+            !requests[1]
+                .messages
+                .iter()
+                .any(|message| message.text_content().starts_with("AAA")),
+            "an earlier exchange over a quarter of the window is summarized too"
+        );
         assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
     }
 
@@ -6064,10 +6481,9 @@ mod tests {
             .unwrap()
             .text_content()
             .starts_with(context::SUMMARY_REQUEST_MARKER));
-        assert_eq!(
-            requests[2].messages[0].text_content(),
-            context::SUMMARY_INSTRUCTIONS
-        );
+        assert!(requests[2].messages[0]
+            .text_content()
+            .starts_with(context::SUMMARY_INSTRUCTIONS));
         assert!(requests[3].messages.iter().any(is_summary_text));
         assert!(events.iter().any(|event| matches!(
             event,
@@ -6080,5 +6496,1135 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, AgentEvent::Final { content } if content == "done")));
+    }
+
+    // ----- Loop control: retries, limits, repeats, and unusable responses -----
+
+    const OVERLOADED: &str = "x messages -> 529 : overloaded_error";
+
+    fn notices(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn retry_reasons(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRetry { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn final_text(events: &[AgentEvent]) -> Option<String> {
+        events.iter().find_map(|event| match event {
+            AgentEvent::Final { content } => Some(content.clone()),
+            _ => None,
+        })
+    }
+
+    fn error_text(events: &[AgentEvent]) -> Option<String> {
+        events.iter().find_map(|event| match event {
+            AgentEvent::Error { message } => Some(message.clone()),
+            _ => None,
+        })
+    }
+
+    /// A read-only tool that may not overlap other calls.
+    struct ExclusiveDelayTool {
+        name: &'static str,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl milim_tools::Tool for ExclusiveDelayTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "exclusive fixture"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn invoke(&self, _args: Value) -> Result<Value> {
+            tokio::time::sleep(self.delay).await;
+            Ok(json!({"tool": self.name}))
+        }
+    }
+
+    /// A parallel-safe read that records how many calls overlapped.
+    struct OverlapProbe {
+        active: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl milim_tools::Tool for OverlapProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn description(&self) -> &str {
+            "overlap fixture"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        fn concurrency(&self) -> milim_tools::ToolConcurrency {
+            milim_tools::ToolConcurrency::Parallel
+        }
+
+        async fn invoke(&self, _args: Value) -> Result<Value> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_retry_ladder_outlasts_a_long_overload() {
+        let retries = retry::MAX_PROVIDER_RETRIES as usize;
+        let mut script = (0..retries)
+            .map(|_| Script::OpenError(OVERLOADED.into()))
+            .collect::<Vec<_>>();
+        script.push(text_step("recovered", "stop"));
+        let backend = ScriptedBackend::new(script);
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig::default(),
+        )
+        .await;
+        assert_eq!(backend.requests().len(), retries + 1);
+        assert_eq!(
+            retry_reasons(&events),
+            vec!["provider overloaded (529)".to_string(); retries]
+        );
+        assert_eq!(final_text(&events).as_deref(), Some("recovered"));
+        // The default ladder waits long enough to matter: a second at first.
+        assert_eq!(
+            AgentRunConfig::default().initial_stream_retry_backoff,
+            Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cooldown_longer_than_milim_waits_fails_at_once_with_the_reason() {
+        let backend = ScriptedBackend::new(vec![Script::OpenError(
+            "x chat/completions -> 429 Too Many Requests: busy (retry after 900s)".into(),
+        )]);
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig::default(),
+        )
+        .await;
+        assert_eq!(backend.requests().len(), 1);
+        assert!(retry_reasons(&events).is_empty());
+        let message = error_text(&events).unwrap();
+        assert!(message.contains("asked to wait 900s"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_requested_wait_that_outlasts_the_run_time_limit_is_not_waited_out() {
+        let backend = ScriptedBackend::new(vec![Script::OpenError(
+            "x chat/completions -> 429 Too Many Requests: busy (retry after 240s)".into(),
+        )]);
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig {
+                limits: AgentRunLimits {
+                    max_duration: Some(Duration::from_secs(120)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(backend.requests().len(), 1);
+        let message = error_text(&events).unwrap();
+        assert!(
+            message.contains("not retried: the run time limit would pass"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrap_up_report_is_retried_through_an_overload() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(recording_tool("read", &runs));
+        let mut script = vec![
+            tool_step(&[("c1", "read", "{}")], "tool_calls"),
+            tool_step(&[("c2", "read", "{}")], "tool_calls"),
+        ];
+        script.extend((0..6).map(|_| Script::OpenError(OVERLOADED.into())));
+        script.push(text_step("Report: nothing found.", "stop"));
+        let events = run_scripted(
+            ScriptedBackend::new(script),
+            registry,
+            vec![ChatMessage::text("user", "investigate")],
+            AgentRunConfig {
+                max_iterations: 2,
+                wrap_up_on_limit: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            final_text(&events).as_deref(),
+            Some("Report: nothing found.")
+        );
+        assert!(notices(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_reads_overlap_under_a_run_time_limit() {
+        let most = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(OverlapProbe {
+            active: Arc::new(AtomicUsize::new(0)),
+            most: most.clone(),
+        }));
+        let events = run_scripted(
+            ScriptedBackend::new(vec![tool_step(
+                &[
+                    ("c1", "probe", "{}"),
+                    ("c2", "probe", "{}"),
+                    ("c3", "probe", "{}"),
+                ],
+                "tool_calls",
+            )]),
+            registry,
+            vec![ChatMessage::text("user", "read three files")],
+            AgentRunConfig {
+                limits: AgentRunLimits {
+                    max_duration: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(tool_results(&events).len(), 3);
+        assert_eq!(
+            most.load(Ordering::SeqCst),
+            3,
+            "a time limit must not serialize parallel-safe reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_queued_behind_a_slow_call_is_skipped_once_the_deadline_passes() {
+        let most = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ExclusiveDelayTool {
+            name: "slow",
+            delay: Duration::from_millis(150),
+        }));
+        registry.register(Arc::new(OverlapProbe {
+            active: Arc::new(AtomicUsize::new(0)),
+            most: most.clone(),
+        }));
+        let events = run_scripted(
+            ScriptedBackend::new(vec![tool_step(
+                &[("c1", "slow", "{}"), ("c2", "probe", "{}")],
+                "tool_calls",
+            )]),
+            registry,
+            vec![ChatMessage::text("user", "go")],
+            AgentRunConfig {
+                limits: AgentRunLimits {
+                    max_duration: Some(Duration::from_millis(100)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        let results = tool_results(&events);
+        assert_eq!(results.len(), 2);
+        assert_ne!(results[0]["skipped"], true, "the started call finishes");
+        assert_eq!(
+            results[1]["skipped"], true,
+            "the queued read checks the deadline when its turn comes"
+        );
+        assert_eq!(most.load(Ordering::SeqCst), 0, "the read never ran");
+    }
+
+    #[tokio::test]
+    async fn an_empty_response_is_asked_again_and_then_nudged() {
+        let backend = ScriptedBackend::new(vec![
+            text_step("", "stop"),
+            text_step("  \n", "stop"),
+            text_step("the answer", "stop"),
+        ]);
+        let hook = Arc::new(RecordingHook::default());
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig {
+                step_hook: Some(hook.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1].messages.len(),
+            1,
+            "the first retry repeats the request unchanged"
+        );
+        assert_eq!(requests[2].messages.len(), 2);
+        assert_eq!(
+            requests[2].messages[1].text_content(),
+            UNUSABLE_RESPONSE_NOTE
+        );
+        assert_eq!(
+            retry_reasons(&events),
+            vec![EMPTY_RESPONSE_RETRY_REASON.to_string(); 2]
+        );
+        assert_eq!(final_text(&events).as_deref(), Some("the answer"));
+        assert!(notices(&events).is_empty());
+        // The retries belong to one step, and the nudged request is the
+        // one the ledger holds for it.
+        assert_eq!(hook.model_timings.lock().unwrap()[0].1.attempts, 3);
+        assert!(hook
+            .committed_requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("could not be used"));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                iterations: 1,
+                stopped_at_limit: false,
+                finish_reason: Some(reason),
+                ..
+            }) if reason == "stop"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_run_that_stays_empty_ends_with_a_notice_instead_of_a_blank_answer() {
+        let backend = ScriptedBackend::new(vec![
+            text_step("", "stop"),
+            text_step("", "stop"),
+            text_step("", "stop"),
+        ]);
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig::default(),
+        )
+        .await;
+        assert_eq!(backend.requests().len(), 3);
+        assert_eq!(notices(&events), vec![format!("\n\n{EMPTY_ANSWER_NOTICE}")]);
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_error_finish_discards_the_response_and_asks_again() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let broken = || {
+            Script::Events(vec![
+                Ok(StreamEvent::Delta(DeltaEvent {
+                    content: Some("partial".into()),
+                    tool_calls: vec![DeltaToolCall {
+                        index: 0,
+                        id: Some("call-bad".into()),
+                        kind: Some("function".into()),
+                        function: DeltaFunction {
+                            name: Some("write".into()),
+                            arguments: Some(r#"{"path": "a.rs"}"#.into()),
+                        },
+                    }],
+                    ..Default::default()
+                })),
+                Ok(StreamEvent::Done {
+                    finish_reason: "error".into(),
+                    usage: Usage::new(1, 1),
+                }),
+            ])
+        };
+        let backend = ScriptedBackend::new(vec![broken(), text_step("recovered", "stop")]);
+        let events = run_scripted(
+            backend.clone(),
+            write_registry(&runs),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig::default(),
+        )
+        .await;
+        assert_eq!(backend.requests().len(), 2);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ProviderRetry {
+                discarded_content_bytes: 7,
+                reason,
+                ..
+            } if reason == ERROR_FINISH_RETRY_REASON
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolCall { .. })));
+        assert_eq!(final_text(&events).as_deref(), Some("recovered"));
+
+        // A response that stays broken fails the run; its calls never run.
+        let backend = ScriptedBackend::new(vec![broken(), broken(), broken()]);
+        let events = run_scripted(
+            backend.clone(),
+            write_registry(&runs),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig::default(),
+        )
+        .await;
+        assert_eq!(backend.requests().len(), 3);
+        let message = error_text(&events).unwrap();
+        assert!(
+            message.contains("finish reason `error`") && message.contains("3 times"),
+            "{message}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(final_text(&events).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_content_filter_stop_is_reported_instead_of_an_empty_answer() {
+        let backend = ScriptedBackend::new(vec![text_step("", "content_filter")]);
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            AgentRunConfig::default(),
+        )
+        .await;
+        assert_eq!(backend.requests().len(), 1, "a refusal is not retried");
+        assert_eq!(
+            notices(&events),
+            vec![format!("\n\n{CONTENT_FILTER_NOTICE}")]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: false,
+                finish_reason: Some(reason),
+                ..
+            }) if reason == "content_filter"
+        ));
+        // The reason is additive on the wire.
+        let done = serde_json::to_value(events.last().unwrap()).unwrap();
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["finish_reason"], "content_filter");
+    }
+
+    #[tokio::test]
+    async fn a_failing_command_is_noted_and_then_ends_the_run() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell",
+            runs: runs.clone(),
+            result: json!({ "exit_code": 101, "stderr": "error[E0308]", "timed_out": false }),
+            model_text: None,
+        }));
+        let call = |id: &'static str| {
+            tool_step(
+                &[(id, "shell", r#"{"command": "cargo build"}"#)],
+                "tool_calls",
+            )
+        };
+        let backend = ScriptedBackend::new(
+            ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]
+                .into_iter()
+                .map(call)
+                .collect(),
+        );
+        let hook = Arc::new(RecordingHook::default());
+        let events = run_scripted(
+            backend.clone(),
+            registry,
+            vec![ChatMessage::text("user", "build it")],
+            AgentRunConfig {
+                step_hook: Some(hook.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let stop = repeats::REPEAT_STOP_THRESHOLD;
+        assert_eq!(runs.load(Ordering::SeqCst), stop);
+        assert_eq!(backend.requests().len(), stop);
+        let contents = hook.tool_contents.lock().unwrap().clone();
+        assert_eq!(contents.len(), stop, "the last result is recorded too");
+        assert!(!contents[1].contains("[milim]"));
+        assert!(contents[2].contains("[milim] This exact call has now failed 3 times"));
+        assert!(contents[stop - 2].contains("The run ends if it fails again"));
+        assert!(hook
+            .tool_timings
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, _, is_error)| *is_error));
+        let notices = notices(&events);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("`shell` failed 6 times in a row")
+                && notices[0].contains(CONTINUE_HINT),
+            "{notices:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_proposed_worker_run_ends_the_run_after_recording_sibling_results() {
+        let run = WorkerRun {
+            id: "run-1".into(),
+            parent_thread_id: "thread-1".into(),
+            parent_turn_id: None,
+            policy: DelegationPolicy::Ask,
+            runtime: WorkerRuntime::Managed,
+            status: WorkerRunStatus::Proposed,
+            tasks: Vec::new(),
+            context: None,
+            workspace: None,
+            privacy_mode: None,
+            error: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: None,
+        };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "delegate_workers",
+            runs: Arc::new(AtomicUsize::new(0)),
+            result: json!({
+                "ok": true,
+                "worker_run_notice": { "event": "proposed", "run": run, "workers": [] },
+            }),
+            model_text: Some("Worker Run run-1 is waiting for the user to start it.".into()),
+        }));
+        registry.register(recording_tool("write", &runs));
+        let backend = ScriptedBackend::new(vec![tool_step(
+            &[("c1", "delegate_workers", "{}"), ("c2", "write", "{}")],
+            "tool_calls",
+        )]);
+        let hook = Arc::new(RecordingHook::default());
+        let events = run_scripted(
+            backend.clone(),
+            registry,
+            vec![ChatMessage::text("user", "plan and edit")],
+            AgentRunConfig {
+                step_hook: Some(hook.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the sibling call ran");
+        assert_eq!(
+            tool_results(&events).len(),
+            2,
+            "and its result is shown, not dropped"
+        );
+        assert_eq!(hook.tool_contents.lock().unwrap().len(), 2);
+        let proposed = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::WorkerRunProposed { .. }))
+            .unwrap();
+        let last_result = events
+            .iter()
+            .rposition(|event| matches!(event, AgentEvent::ToolResult { .. }))
+            .unwrap();
+        assert!(proposed < last_result);
+        assert_eq!(backend.requests().len(), 1, "the run waits for the user");
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: false,
+                iterations: 1,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_finished_answer_that_crosses_a_limit_is_delivered_with_a_notice() {
+        let limited = || AgentRunConfig {
+            limits: AgentRunLimits {
+                // One scripted step uses two tokens.
+                max_tokens: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let events = run_scripted(
+            ScriptedBackend::new(vec![text_step("the whole answer", "stop")]),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            limited(),
+        )
+        .await;
+        assert_eq!(final_text(&events).as_deref(), Some("the whole answer"));
+        let notices_seen = notices(&events);
+        assert_eq!(notices_seen.len(), 1);
+        assert!(
+            notices_seen[0].contains("token budget") && !notices_seen[0].contains(CONTINUE_HINT),
+            "{notices_seen:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: false,
+                ..
+            })
+        ));
+
+        // The collected run returns the answer, not the limit text.
+        let outcome = run_agent_with_config(
+            ScriptedBackend::new(vec![text_step("the whole answer", "stop")]).as_ref(),
+            &ToolRegistry::new(),
+            "scripted",
+            vec![ChatMessage::text("user", "hi")],
+            None,
+            limited(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.message.text_content(), "the whole answer");
+        assert!(!outcome.stopped_at_limit);
+
+        // An answer the limit cut short still pauses the run.
+        let events = run_scripted(
+            ScriptedBackend::new(vec![text_step("half an ans", "length")]),
+            ToolRegistry::new(),
+            vec![ChatMessage::text("user", "hi")],
+            limited(),
+        )
+        .await;
+        assert!(final_text(&events).is_none());
+        assert!(notices(&events)[0].contains(CONTINUE_HINT));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_when_the_step_limit_is_near() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(recording_tool("read", &runs));
+        let backend = ScriptedBackend::new(vec![
+            tool_step(&[("c1", "read", "{}")], "tool_calls"),
+            tool_step(&[("c2", "read", "{}")], "tool_calls"),
+            tool_step(&[("c3", "read", "{}")], "tool_calls"),
+            text_step("final answer", "stop"),
+        ]);
+        let events = run_scripted(
+            backend.clone(),
+            registry,
+            vec![ChatMessage::text("user", "investigate")],
+            AgentRunConfig {
+                max_iterations: 4,
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 4);
+        let last_text = |index: usize| requests[index].messages.last().unwrap().text_content();
+        assert_eq!(requests[0].messages.len(), 1, "no note far from the limit");
+        assert_eq!(requests[1].messages.last().unwrap().role, "tool");
+        assert_eq!(last_text(2), TWO_STEPS_LEFT_NOTE);
+        assert_eq!(last_text(3), LAST_STEP_NOTE);
+        // Notes follow the history; nothing sent earlier is rewritten.
+        for index in 1..requests.len() {
+            let earlier = serde_json::to_value(&requests[index - 1].messages).unwrap();
+            let later = serde_json::to_value(&requests[index].messages).unwrap();
+            let earlier = earlier.as_array().unwrap();
+            assert_eq!(&later.as_array().unwrap()[..earlier.len()], &earlier[..]);
+        }
+        assert_eq!(final_text(&events).as_deref(), Some("final answer"));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            3,
+            "no step's calls were wasted"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                stopped_at_limit: false,
+                iterations: 4,
+                ..
+            })
+        ));
+    }
+
+    fn elided_count(request: &CompletionRequest) -> usize {
+        tool_messages(request)
+            .iter()
+            .filter(|text| text.starts_with("[output of "))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn eliding_frees_a_batch_and_then_leaves_the_sent_prefix_alone() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(recording_tool("read", &runs));
+        // Over 60% of the window at the first step; later steps add little.
+        let backend = ScriptedBackend::new(vec![
+            tool_step(&[("new-1", "read", "{}")], "tool_calls"),
+            tool_step(&[("new-2", "read", "{}")], "tool_calls"),
+            tool_step(&[("new-3", "read", "{}")], "tool_calls"),
+            text_step("done", "stop"),
+        ]);
+        let hook = Arc::new(RecordingHook::default());
+        run_scripted(
+            backend.clone(),
+            registry,
+            long_conversation(16),
+            AgentRunConfig {
+                context_window_tokens: Some(8_000),
+                step_hook: Some(hook.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(elided_count(&requests[0]), 6);
+        for (earlier, later) in requests.iter().zip(&requests[1..]) {
+            assert_eq!(
+                elided_count(later),
+                6,
+                "one batch, not one more result every step"
+            );
+            assert_eq!(
+                serde_json::to_string(&later.messages[..earlier.messages.len()]).unwrap(),
+                serde_json::to_string(&earlier.messages).unwrap(),
+                "what was sent stays byte-identical, so a prompt cache keeps hitting"
+            );
+        }
+        assert_eq!(hook.compactions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn eliding_waits_until_it_can_free_a_worthwhile_batch() {
+        // Over 60% of the window, but the only result older than the six
+        // most recent would free under 5% of it.
+        let mut messages = vec![
+            ChatMessage::text("system", "be useful"),
+            ChatMessage::text("user", "the original task"),
+        ];
+        read_turns(&mut messages, "old", &[1_100]);
+        read_turns(&mut messages, "recent", &[3_000; 6]);
+        let backend = ScriptedBackend::new(vec![text_step("done", "stop")]);
+        let hook = Arc::new(RecordingHook::default());
+        let events = run_scripted(
+            backend.clone(),
+            ToolRegistry::new(),
+            messages.clone(),
+            AgentRunConfig {
+                context_window_tokens: Some(7_000),
+                step_hook: Some(hook.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&requests[0].messages).unwrap(),
+            serde_json::to_string(&messages).unwrap()
+        );
+        assert!(hook.compactions.lock().unwrap().is_empty());
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ContextCompacted { .. })));
+    }
+
+    fn call_turn(
+        messages: &mut Vec<ChatMessage>,
+        id: &str,
+        name: &str,
+        arguments: &str,
+        result: String,
+    ) {
+        messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            name: None,
+            tool_calls: Some(vec![ToolCall {
+                id: Some(id.into()),
+                kind: "function".into(),
+                function: milim_core::api::openai::FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+            }]),
+            tool_call_id: None,
+            reasoning_content: None,
+            provider_state: None,
+        });
+        messages.push(ChatMessage {
+            role: "tool".into(),
+            content: Some(Content::Text(result)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+            reasoning_content: None,
+            provider_state: None,
+        });
+    }
+
+    #[tokio::test]
+    async fn eliding_skips_small_results_and_skills_and_words_stubs_by_effect() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        for name in ["read", "write", "load_skill", "deploy"] {
+            registry.register(recording_tool(name, &runs));
+        }
+        registry.defer(["deploy"]);
+        let mut messages = vec![
+            ChatMessage::text("system", "be useful"),
+            ChatMessage::text("user", "the original task"),
+        ];
+        let safe = r#"{"safe":true}"#;
+        call_turn(
+            &mut messages,
+            "skill",
+            "load_skill",
+            "{}",
+            "k".repeat(4_000),
+        );
+        call_turn(&mut messages, "small", "read", safe, "s".repeat(300));
+        call_turn(&mut messages, "read", "read", safe, "r".repeat(3_000));
+        call_turn(&mut messages, "write", "write", "{}", "w".repeat(3_000));
+        call_turn(
+            &mut messages,
+            "proxied",
+            "call_tool",
+            r#"{"name":"deploy","arguments":{"safe":true}}"#,
+            "p".repeat(3_000),
+        );
+        call_turn(
+            &mut messages,
+            "gone",
+            "removed_tool",
+            safe,
+            "g".repeat(3_000),
+        );
+        for recent in 0..6 {
+            call_turn(
+                &mut messages,
+                &format!("recent-{recent}"),
+                "read",
+                safe,
+                "n".repeat(3_000),
+            );
+        }
+        let backend = ScriptedBackend::new(vec![text_step("done", "stop")]);
+        run_scripted(
+            backend.clone(),
+            registry,
+            messages,
+            AgentRunConfig {
+                context_window_tokens: Some(12_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_messages(&requests[0]);
+        assert_eq!(tools[0], "k".repeat(4_000), "a loaded skill stays");
+        assert_eq!(tools[1], "s".repeat(300), "a stub would save nothing");
+        // A read-only call can simply be repeated.
+        assert_eq!(tools[2], context::elided_stub("read", true));
+        assert!(tools[2].contains("re-run the tool if you need it"));
+        assert_eq!(tools[4], context::elided_stub("call_tool", true));
+        // Anything else already happened; repeating it would do it twice.
+        for (index, name) in [(3, "write"), (5, "removed_tool")] {
+            assert_eq!(tools[index], context::elided_stub(name, false));
+            assert!(tools[index].contains("the call already ran"));
+            assert!(!tools[index].contains("re-run"));
+        }
+        assert!(tools[6..].iter().all(|text| *text == "n".repeat(3_000)));
+        assert_tool_pairing(&requests[0].messages);
+    }
+
+    /// A tool that keeps state the model needs back after a summary.
+    struct ChecklistTool;
+
+    #[async_trait]
+    impl milim_tools::Tool for ChecklistTool {
+        fn name(&self) -> &str {
+            "todo_write"
+        }
+
+        fn description(&self) -> &str {
+            "checklist fixture"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        fn turn_context(&self) -> Option<String> {
+            Some("Todo list (1/2 completed):\n[x] Add the column\n[~] Backfill".into())
+        }
+
+        async fn invoke(&self, _args: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    /// A plan presented and approved two turns ago, then eight large steps
+    /// of the current turn.
+    fn approved_plan_thread() -> Vec<ChatMessage> {
+        let mut messages = vec![
+            ChatMessage::text("system", "be useful"),
+            ChatMessage::text("user", "plan the migration"),
+        ];
+        call_turn(
+            &mut messages,
+            "plan-1",
+            "exit_plan_mode",
+            r#"{"plan":"1. Add the column\n2. Backfill"}"#,
+            "Waiting for the user's answer.".into(),
+        );
+        messages.extend([
+            ChatMessage::text("assistant", "That is the plan."),
+            ChatMessage::text("user", "Approved, go ahead"),
+            ChatMessage::text("assistant", "The column is added."),
+            ChatMessage::text("user", "Now the backfill"),
+        ]);
+        read_turns(&mut messages, "step", &[3_000; 8]);
+        messages
+    }
+
+    #[tokio::test]
+    async fn summaries_ask_for_structure_and_carry_the_checklist_and_the_approved_plan() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(recording_tool("read", &runs));
+        registry.register(Arc::new(ChecklistTool));
+        let backend = ScriptedBackend::new(vec![
+            text_step("- added the column", "stop"),
+            text_step("done", "stop"),
+        ]);
+        run_scripted(
+            backend.clone(),
+            registry,
+            approved_plan_thread(),
+            AgentRunConfig {
+                context_window_tokens: Some(4_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 2);
+        // The request names what a summary has to hold and how long it may be.
+        let asked = requests[0]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .find(|text| text.contains(context::SUMMARY_INSTRUCTIONS))
+            .expect("the summary instructions");
+        for heading in [
+            "User requests and constraints",
+            "Files",
+            "Errors and fixes",
+            "Current state",
+            "Next step",
+        ] {
+            assert!(asked.contains(heading), "{heading}");
+        }
+        assert!(asked.contains("Keep the whole summary under about"));
+
+        // What the harness holds itself comes back with the summary, word
+        // for word, whatever the model wrote.
+        let step = &requests[1].messages;
+        assert!(
+            !step.iter().any(|message| message
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.function.name == "exit_plan_mode")),
+            "the plan's own call was summarized away"
+        );
+        let summary = step
+            .iter()
+            .find(|message| is_summary_text(message))
+            .expect("a summary")
+            .text_content();
+        let at = |needle: &str| {
+            summary
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is missing from {summary}"))
+        };
+        assert!(at("- added the column") < at("Todo list (1/2 completed):\n[x] Add the column"));
+        assert!(at("[~] Backfill") < at("1. Add the column\n2. Backfill"));
+        assert_tool_pairing(step);
+
+        // While plan mode is on, the plan is not approved yet.
+        let mut planning = ToolRegistry::new();
+        planning.register(recording_tool("read", &runs));
+        planning.register(recording_tool("exit_plan_mode", &runs));
+        let backend = ScriptedBackend::new(vec![
+            text_step("- still planning", "stop"),
+            text_step("done", "stop"),
+        ]);
+        run_scripted(
+            backend.clone(),
+            planning,
+            approved_plan_thread(),
+            AgentRunConfig {
+                context_window_tokens: Some(4_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        let requests = backend.requests();
+        let summary = requests[1]
+            .messages
+            .iter()
+            .find(|message| is_summary_text(message))
+            .expect("a summary")
+            .text_content();
+        assert!(summary.ends_with("- still planning"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn prefix_summaries_keep_the_runs_reasoning_settings() {
+        let run = |messages: Vec<ChatMessage>, window: u32| async move {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let mut registry = ToolRegistry::new();
+            registry.register(recording_tool("read", &runs));
+            let backend = ScriptedBackend::new(vec![
+                text_step("- summary", "stop"),
+                text_step("done", "stop"),
+            ]);
+            run_agent_stream_with_config(
+                backend.clone(),
+                Arc::new(registry),
+                "scripted".into(),
+                messages,
+                Some(ReasoningEffort::High),
+                AgentRunConfig {
+                    initial_stream_retry_backoff: Duration::ZERO,
+                    context_window_tokens: Some(window),
+                    sampling: SamplingParams {
+                        thinking_token_budget: Some(2_048),
+                        temperature: Some(0.2),
+                        max_tokens: Some(64),
+                        stop: vec!["END".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .collect::<Vec<_>>()
+            .await;
+            backend.requests()
+        };
+
+        // The summary request that reuses the run's prefix is sent the way
+        // the run's steps are, so a provider that keys cached messages on the
+        // thinking configuration still reads them from its cache.
+        let mut messages = vec![
+            ChatMessage::text("system", "be useful"),
+            ChatMessage::text("user", "the original task"),
+        ];
+        read_turns(&mut messages, "small", &[100; 8]);
+        read_turns(&mut messages, "large", &[3_000; 4]);
+        let requests = run(messages, 2_000).await;
+        assert_eq!(requests.len(), 2);
+        let (summary, step) = (&requests[0], &requests[1]);
+        assert!(summary
+            .messages
+            .last()
+            .unwrap()
+            .text_content()
+            .starts_with(context::SUMMARY_REQUEST_MARKER));
+        assert_eq!(summary.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(summary.reasoning_effort, step.reasoning_effort);
+        assert_eq!(summary.sampling.thinking_token_budget, Some(2_048));
+        assert_eq!(summary.sampling.temperature, Some(0.2));
+        // Only what would cut the summary short differs.
+        assert!(summary.sampling.stop.is_empty());
+        assert_eq!(summary.sampling.max_tokens, Some(SUMMARY_MIN_OUTPUT_TOKENS));
+
+        // The standalone transcript request shares no prefix with the run
+        // and stays neutral.
+        let mut messages = vec![
+            ChatMessage::text("system", "be useful"),
+            ChatMessage::text("user", "an old question"),
+            ChatMessage::text("assistant", "A".repeat(6_000)),
+            ChatMessage::text("user", "the original task"),
+        ];
+        read_turns(&mut messages, "step", &[10; 5]);
+        let requests = run(messages, 1_500).await;
+        assert_eq!(requests.len(), 2);
+        let summary = &requests[0];
+        assert!(summary.messages[0]
+            .text_content()
+            .starts_with(context::SUMMARY_INSTRUCTIONS));
+        assert_eq!(summary.reasoning_effort, None);
+        assert_eq!(summary.sampling.thinking_token_budget, None);
+        assert_eq!(summary.sampling.temperature, None);
+        assert!(summary.sampling.stop.is_empty());
+        assert_eq!(requests[1].reasoning_effort, Some(ReasoningEffort::High));
     }
 }

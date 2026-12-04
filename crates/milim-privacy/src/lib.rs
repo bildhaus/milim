@@ -1,16 +1,26 @@
 //! `milim-privacy` - milim's local privacy filter.
 //!
-//! Detects common PII with deterministic regexes and redacts it to stable
-//! `[KIND_N]` placeholders, with a reversible map so cloud replies can be
-//! un-redacted on the way back.
+//! Detects credentials and common PII with deterministic rules and redacts
+//! them to stable `[KIND_N]` placeholders, with a reversible map so cloud
+//! replies can be un-redacted on the way back.
+//!
+//! The same credential detectors back the outbound privacy gate ([`scan`],
+//! [`redact`]) and the run ledger's one-way scrubber ([`scrub_credentials`]),
+//! so whatever the ledger masks locally is also caught before a remote send.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde::Serialize;
 
-/// A category of detected PII.
+mod credentials;
+mod pii;
+
+pub use credentials::{
+    credential_spans, is_credential_field, is_credential_field_name, scrub_credentials,
+    REDACTED_CREDENTIAL,
+};
+
+/// A category of detected credential or PII.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetectionKind {
@@ -19,9 +29,17 @@ pub enum DetectionKind {
     Ssn,
     CreditCard,
     IpAddress,
-    Url,
     AwsAccessKey,
     GithubToken,
+    /// A provider API key with a recognizable prefix (`sk-`, `xoxb-`, `AIza`).
+    ApiKey,
+    /// A PEM private key block.
+    PrivateKey,
+    /// An `Authorization` header value, bearer token, or JWT.
+    AuthToken,
+    /// The value of a credential-named field (`password=`, `"api_key":`) or
+    /// the password in a URL.
+    Secret,
 }
 
 impl DetectionKind {
@@ -33,14 +51,30 @@ impl DetectionKind {
             DetectionKind::Ssn => "SSN",
             DetectionKind::CreditCard => "CREDIT_CARD",
             DetectionKind::IpAddress => "IP",
-            DetectionKind::Url => "URL",
             DetectionKind::AwsAccessKey => "AWS_KEY",
             DetectionKind::GithubToken => "GITHUB_TOKEN",
+            DetectionKind::ApiKey => "API_KEY",
+            DetectionKind::PrivateKey => "PRIVATE_KEY",
+            DetectionKind::AuthToken => "AUTH_TOKEN",
+            DetectionKind::Secret => "SECRET",
         }
+    }
+
+    /// Whether this kind is a credential rather than personal data.
+    pub fn is_credential(self) -> bool {
+        matches!(
+            self,
+            DetectionKind::AwsAccessKey
+                | DetectionKind::GithubToken
+                | DetectionKind::ApiKey
+                | DetectionKind::PrivateKey
+                | DetectionKind::AuthToken
+                | DetectionKind::Secret
+        )
     }
 }
 
-/// One detected PII span.
+/// One detected span.
 #[derive(Debug, Clone, Serialize)]
 pub struct Detection {
     pub kind: DetectionKind,
@@ -52,95 +86,70 @@ pub struct Detection {
 /// The reversible result of [`redact`].
 #[derive(Debug, Clone, Serialize)]
 pub struct Redaction {
-    /// Text with PII replaced by `[KIND_N]` placeholders.
+    /// Text with detections replaced by `[KIND_N]` placeholders.
     pub text: String,
     /// placeholder → original value (for [`unredact`]).
     pub map: BTreeMap<String, String>,
 }
 
-// Detectors in priority order: earlier ones win when spans overlap. Specific,
-// high-entropy patterns (keys/tokens, SSN, credit card) come before generic
-// ones (phone/IP) so digit runs aren't mislabeled.
-fn detectors() -> &'static [(DetectionKind, Regex)] {
-    static DETECTORS: OnceLock<Vec<(DetectionKind, Regex)>> = OnceLock::new();
-    DETECTORS.get_or_init(|| {
-        vec![
-            (
-                DetectionKind::AwsAccessKey,
-                Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-            ),
-            (
-                DetectionKind::GithubToken,
-                Regex::new(r"\bghp_[A-Za-z0-9]{36}\b").unwrap(),
-            ),
-            (
-                DetectionKind::Email,
-                Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
-            ),
-            (
-                DetectionKind::Url,
-                Regex::new(r"https?://[^\s<>()]+").unwrap(),
-            ),
-            (
-                DetectionKind::Ssn,
-                Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
-            ),
-            (
-                DetectionKind::CreditCard,
-                Regex::new(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b").unwrap(),
-            ),
-            (
-                DetectionKind::Phone,
-                Regex::new(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b").unwrap(),
-            ),
-            (
-                DetectionKind::IpAddress,
-                Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap(),
-            ),
-        ]
-    })
-}
-
-/// All non-overlapping PII detections in `text`, ordered by position.
+/// All non-overlapping credential and PII detections in `text`, ordered by
+/// position.
 pub fn scan(text: &str) -> Vec<Detection> {
-    merge_detections(regex_scan(text))
+    let mut all = credentials::detect(text);
+    all.extend(pii::detect(text));
+    merge_detections(text, all)
 }
 
-fn regex_scan(text: &str) -> Vec<Detection> {
-    let mut all: Vec<Detection> = Vec::new();
-    for (kind, re) in detectors() {
-        for m in re.find_iter(text) {
-            all.push(Detection {
-                kind: *kind,
-                value: m.as_str().to_string(),
-                start: m.start(),
-                end: m.end(),
-            });
-        }
+/// Detections for a string stored under `key` in a JSON object. A literal
+/// value under a credential-named key is one credential, whatever it looks
+/// like; any other value is scanned as text.
+pub fn scan_field(key: &str, value: &str) -> Vec<Detection> {
+    if is_credential_field(key, value) {
+        vec![Detection {
+            kind: DetectionKind::Secret,
+            value: value.to_string(),
+            start: 0,
+            end: value.len(),
+        }]
+    } else {
+        scan(value)
     }
-    all
 }
 
-fn merge_detections(mut all: Vec<Detection>) -> Vec<Detection> {
-    // Resolve overlaps: prefer earlier start, then longer span.
-    all.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+/// Resolve overlaps by merging them into one span, so no part of a detected
+/// value is left behind. A credential names the merged span; otherwise the
+/// earliest, longest detection does.
+fn merge_detections(text: &str, mut all: Vec<Detection>) -> Vec<Detection> {
+    all.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then(b.kind.is_credential().cmp(&a.kind.is_credential()))
+            .then(b.end.cmp(&a.end))
+    });
     let mut chosen: Vec<Detection> = Vec::new();
-    let mut cursor = 0usize;
-    for d in all {
-        if d.start >= cursor {
-            cursor = d.end;
-            chosen.push(d);
+    for detection in all {
+        match chosen.last_mut() {
+            Some(last) if detection.start < last.end => {
+                if detection.kind.is_credential() && !last.kind.is_credential() {
+                    last.kind = detection.kind;
+                }
+                if detection.end > last.end {
+                    last.end = detection.end;
+                    last.value = text[last.start..last.end].to_string();
+                }
+            }
+            _ => chosen.push(detection),
         }
     }
     chosen
 }
 
-/// True if `text` contains no detectable PII.
+/// True if `text` contains no detectable credential or PII.
 pub fn is_clean(text: &str) -> bool {
     scan(text).is_empty()
 }
 
-/// Replace PII with stable `[KIND_N]` placeholders (same value → same
+/// Replace detections with stable `[KIND_N]` placeholders (same value → same
 /// placeholder), returning the reversible map.
 pub fn redact(text: &str) -> Redaction {
     let mut r = Redactor::new();
@@ -170,24 +179,41 @@ impl Redactor {
     /// Redact `text`, reusing/extending the shared placeholder map.
     pub fn redact(&mut self, text: &str) -> String {
         let dets = scan(text);
-        for d in &dets {
-            let key = (d.kind, d.value.clone());
-            self.value_to_ph.entry(key).or_insert_with(|| {
-                let n = self.counters.entry(d.kind).or_insert(0);
-                *n += 1;
-                let ph = format!("[{}_{}]", d.kind.label(), n);
-                self.map.insert(ph.clone(), d.value.clone());
-                ph
-            });
-        }
-        // Replace from the end so earlier byte offsets stay valid.
+        // Number placeholders in reading order, then replace from the end so
+        // earlier byte offsets stay valid.
+        let placeholders = dets
+            .iter()
+            .map(|d| self.placeholder(d.kind, &d.value))
+            .collect::<Vec<_>>();
         let mut out = text.to_string();
-        for d in dets.iter().rev() {
-            if let Some(ph) = self.value_to_ph.get(&(d.kind, d.value.clone())) {
-                out.replace_range(d.start..d.end, ph);
-            }
+        for (d, placeholder) in dets.iter().zip(&placeholders).rev() {
+            out.replace_range(d.start..d.end, placeholder);
         }
         out
+    }
+
+    /// Redact a string stored under `key` in a JSON object: a literal value
+    /// under a credential-named key becomes one placeholder, and any other
+    /// value is redacted as text.
+    pub fn redact_field(&mut self, key: &str, value: &str) -> String {
+        if is_credential_field(key, value) {
+            self.placeholder(DetectionKind::Secret, value)
+        } else {
+            self.redact(value)
+        }
+    }
+
+    fn placeholder(&mut self, kind: DetectionKind, value: &str) -> String {
+        let key = (kind, value.to_string());
+        if let Some(placeholder) = self.value_to_ph.get(&key) {
+            return placeholder.clone();
+        }
+        let n = self.counters.entry(kind).or_insert(0);
+        *n += 1;
+        let placeholder = format!("[{}_{}]", kind.label(), n);
+        self.map.insert(placeholder.clone(), value.to_string());
+        self.value_to_ph.insert(key, placeholder.clone());
+        placeholder
     }
 
     /// The accumulated placeholder → original map (for [`unredact`]).
@@ -262,5 +288,70 @@ mod tests {
         // Fail-closed: a redacted document must itself be clean.
         let r = redact("reach me at a@b.com");
         assert!(is_clean(&r.text), "redacted text still leaked PII");
+    }
+
+    #[test]
+    fn credentials_redact_to_reversible_placeholders_that_scan_clean() {
+        let key = ["sk-", "proj-Q7pX2mV9kL4sT8wR1yN6bC3dF5gH0jZaW2eR"].concat();
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nIBAAKC\n-----END RSA PRIVATE KEY-----";
+        let text = format!(
+            "OPENAI_API_KEY={key}\nDB_PASSWORD=s3cr3t-value-2024\n{pem}\ncurl -H 'Authorization: Bearer abcd1234efgh5678ijkl'"
+        );
+        let r = redact(&text);
+        assert_eq!(
+            r.text,
+            "OPENAI_API_KEY=[API_KEY_1]\nDB_PASSWORD=[SECRET_1]\n[PRIVATE_KEY_1]\ncurl -H 'Authorization: Bearer [AUTH_TOKEN_1]'"
+        );
+        assert_eq!(r.map["[API_KEY_1]"], key);
+        assert_eq!(r.map["[PRIVATE_KEY_1]"], pem);
+        assert!(is_clean(&r.text), "placeholders must not be re-detected");
+        assert_eq!(unredact(&r.text, &r.map), text);
+    }
+
+    #[test]
+    fn overlapping_detections_merge_under_the_credential_kind() {
+        // The password is also an email address; the whole value is one secret.
+        let detections = scan("password=hunter2222@example.com next");
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].kind, DetectionKind::Secret);
+        assert_eq!(detections[0].value, "hunter2222@example.com");
+    }
+
+    #[test]
+    fn credential_fields_are_one_secret_whatever_their_shape() {
+        let detections = scan_field("password", "hunter2");
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].kind, DetectionKind::Secret);
+        assert!(scan_field("password", "$DB_PASSWORD").is_empty());
+        assert_eq!(
+            scan_field("note", "mail a@b.com")[0].kind,
+            DetectionKind::Email
+        );
+
+        let mut redactor = Redactor::new();
+        assert_eq!(redactor.redact_field("apiKey", "hunter2"), "[SECRET_1]");
+        assert_eq!(redactor.redact_field("apiKey", "[SECRET_1]"), "[SECRET_1]");
+        assert_eq!(
+            redactor.redact_field("note", "mail a@b.com"),
+            "mail [EMAIL_1]"
+        );
+        assert_eq!(redactor.map()["[SECRET_1]"], "hunter2");
+    }
+
+    #[test]
+    fn scrubbing_masks_exactly_what_the_gate_detects_as_credentials() {
+        let key = ["sk-", "proj-Q7pX2mV9kL4sT8wR1yN6bC3dF5gH0jZaW2eR"].concat();
+        let text = format!("mail a@b.com with OPENAI_API_KEY={key}");
+        assert_eq!(
+            scrub_credentials(&text),
+            "mail a@b.com with OPENAI_API_KEY=[REDACTED_CREDENTIAL]"
+        );
+        let scrubbed_spans = credential_spans(&text);
+        let gate_spans = scan(&text)
+            .into_iter()
+            .filter(|detection| detection.kind.is_credential())
+            .map(|detection| detection.start..detection.end)
+            .collect::<Vec<_>>();
+        assert_eq!(scrubbed_spans, gate_spans);
     }
 }

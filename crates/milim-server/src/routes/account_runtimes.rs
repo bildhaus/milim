@@ -700,8 +700,83 @@ pub(crate) async fn claude_run(
 pub(crate) fn claude_harness_stream(
     st: &AppState,
     headers: &HeaderMap,
-    mut req: crate::claude_bridge::ClaudeRunRequest,
+    req: crate::claude_bridge::ClaudeRunRequest,
 ) -> Result<AccountHarnessStream, ApiError> {
+    let prepared = prepare_claude_run(st, headers, req)?;
+    let stream = account_runtime_harness_stream(
+        crate::account_profiles::observe_limits(
+            crate::claude_bridge::run_stream(prepared.req, prepared.redactions, prepared.approvals),
+            profile_store(st),
+            "claude",
+            &prepared.profile.id,
+        ),
+        st,
+        prepared.endpoint.as_ref(),
+        false,
+    );
+    // The approval token lives exactly as long as the stream, including a
+    // stream that is dropped before it is ever polled.
+    let approval_lease = prepared.approval_lease;
+    Ok(Box::pin(async_stream::stream! {
+        let _approval_lease = approval_lease;
+        futures::pin_mut!(stream);
+        while let Some(event) = stream.next().await {
+            yield event;
+        }
+    }))
+}
+
+/// A Claude turn with its privacy gate applied and its per-run MCP endpoints
+/// registered, ready to hand to the bridge.
+struct PreparedClaudeRun {
+    req: crate::claude_bridge::ClaudeRunRequest,
+    redactions: BTreeMap<String, String>,
+    endpoint: Option<AccountRuntimeToolEndpoint>,
+    profile: crate::account_profiles::ResolvedAccountProfile,
+    approvals: Option<Arc<milim_agents::ToolApprovalBroker>>,
+    approval_lease: Option<ClaudeApprovalLease>,
+}
+
+/// Holds one run's Review approval token; dropping it revokes the token.
+struct ClaudeApprovalLease {
+    tokens: Arc<Mutex<HashMap<String, String>>>,
+    run_id: String,
+}
+
+impl ClaudeApprovalLease {
+    /// Mint the bearer token the Claude CLI presents to
+    /// `/internal/claude-approvals/{run_id}/mcp`. It is scoped to this run,
+    /// so the CLI's configuration file never needs a caller's credential.
+    fn mint(st: &AppState, run_id: &str) -> (Self, String) {
+        let token = uuid::Uuid::new_v4().to_string();
+        st.claude_approval_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.to_string(), token.clone());
+        (
+            Self {
+                tokens: st.claude_approval_tokens.clone(),
+                run_id: run_id.to_string(),
+            },
+            token,
+        )
+    }
+}
+
+impl Drop for ClaudeApprovalLease {
+    fn drop(&mut self) {
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.run_id);
+    }
+}
+
+fn prepare_claude_run(
+    st: &AppState,
+    headers: &HeaderMap,
+    mut req: crate::claude_bridge::ClaudeRunRequest,
+) -> Result<PreparedClaudeRun, ApiError> {
     let run_context =
         RunContext::from_account_runtime(st, req.milim_context.as_ref(), req.cwd.as_deref())
             .map_err(ApiError)?;
@@ -731,6 +806,7 @@ pub(crate) fn claude_harness_stream(
     )?;
     add_account_runtime_preview_instructions(&mut req.prompt, endpoint.as_ref());
     req.milim_mcp = endpoint.clone();
+    let mut approval_lease = None;
     let approvals = if req.interactive_tool_approval {
         let run_id = endpoint
             .as_ref()
@@ -749,25 +825,23 @@ pub(crate) fn claude_harness_stream(
         req.approval_mcp_url = Some(format!(
             "http://{host}/internal/claude-approvals/{run_id}/mcp"
         ));
-        req.approval_mcp_authorization = headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+        // A canonical run has no caller credential to forward, and a legacy
+        // caller's bearer must not be written into the CLI's configuration.
+        let (lease, token) = ClaudeApprovalLease::mint(st, &run_id);
+        req.approval_mcp_authorization = Some(format!("Bearer {token}"));
+        approval_lease = Some(lease);
         Some(st.tool_approvals.clone())
     } else {
         None
     };
-    Ok(Box::pin(account_runtime_harness_stream(
-        crate::account_profiles::observe_limits(
-            crate::claude_bridge::run_stream(req, redactions, approvals),
-            profile_store(st),
-            "claude",
-            &profile.id,
-        ),
-        st,
-        endpoint.as_ref(),
-        false,
-    )))
+    Ok(PreparedClaudeRun {
+        req,
+        redactions,
+        endpoint,
+        profile,
+        approvals,
+        approval_lease,
+    })
 }
 
 pub(crate) fn loopback_host(value: &str) -> Option<String> {
@@ -788,7 +862,28 @@ pub(crate) async fn claude_approval_mcp(
     peer: Peer,
     Json(request): Json<Value>,
 ) -> Result<Response, ApiError> {
-    authorize(&st, &headers, peer_addr(peer))?;
+    // Only the Claude CLI that milim started for this run may ask for an
+    // approval: it runs on this machine and holds the run's own token. A
+    // desktop or API credential is neither required nor sufficient.
+    if !peer_addr(peer).is_some_and(|addr| addr.ip().is_loopback()) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let token = st
+        .claude_approval_tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&run_id)
+        .cloned();
+    let Some(token) = token else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !crate::auth::constant_time_eq(authorization, &format!("Bearer {token}")) {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    }
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request
         .get("method")
@@ -1214,5 +1309,146 @@ mod tests {
         assert_eq!(prompt, "reply to [EMAIL_2]");
         assert_eq!(map["[EMAIL_1]"], "first@example.com");
         assert_eq!(map["[EMAIL_2]"], "second@example.com");
+    }
+
+    /// Serve `state` on a fresh loopback port, the way the desktop embeds
+    /// the server: one API key and no loopback trust.
+    async fn serve_keyed_state() -> (AppState, u16) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = AppState::new(
+            Arc::new(TestBackend::new()),
+            milim_core::config::ServerConfiguration {
+                port,
+                ..Default::default()
+            },
+        )
+        .with_api_keys(["desktop-bearer-secret".to_string()])
+        .with_loopback_trust(false);
+        let served = state.clone();
+        tokio::spawn(async move {
+            crate::serve_listener_with_graceful_shutdown(served, listener, std::future::pending())
+                .await
+                .unwrap();
+        });
+        (state, port)
+    }
+
+    fn review_request() -> crate::claude_bridge::ClaudeRunRequest {
+        serde_json::from_value(json!({
+            "prompt": "edit the file",
+            "tool_approval_policy": "review",
+            "interactive_tool_approval": true,
+        }))
+        .unwrap()
+    }
+
+    /// The `milim_approval` server entry Claude would load for this run.
+    fn approval_server(config: &crate::claude_bridge::ClaudeApprovalConfig) -> Value {
+        let config: Value = serde_json::from_slice(&std::fs::read(config.path()).unwrap()).unwrap();
+        config["mcpServers"]["milim_approval"].clone()
+    }
+
+    async fn post_as_claude(server: &Value, method: &str) -> reqwest::Response {
+        let mut request = reqwest::Client::new()
+            .post(server["url"].as_str().unwrap())
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method }));
+        if let Some(headers) = server["headers"].as_object() {
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str().unwrap());
+            }
+        }
+        request.send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn canonical_claude_review_reaches_its_approval_endpoint() {
+        let (state, port) = serve_keyed_state().await;
+        // A canonical run has no client request behind it.
+        let headers = crate::control::canonical_harness_headers(port).unwrap();
+        let prepared = prepare_claude_run(&state, &headers, review_request())
+            .map_err(|error| error.0)
+            .unwrap();
+        let config = crate::claude_bridge::ClaudeApprovalConfig::materialize(&prepared.req)
+            .unwrap()
+            .expect("Review writes an approval configuration");
+        let server = approval_server(&config);
+
+        let response = post_as_claude(&server, "tools/list").await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["result"]["tools"][0]["name"], "request_tool_approval");
+
+        // The run's own token is the only credential the endpoint accepts.
+        let mut desktop = server.clone();
+        desktop["headers"] = json!({ "Authorization": "Bearer desktop-bearer-secret" });
+        assert_eq!(
+            post_as_claude(&desktop, "tools/list").await.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let mut anonymous = server.clone();
+        anonymous["headers"] = Value::Null;
+        assert_eq!(
+            post_as_claude(&anonymous, "tools/list").await.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // The token dies with the run.
+        drop(prepared);
+        assert_eq!(
+            post_as_claude(&server, "tools/list").await.status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_approval_configuration_is_private_and_holds_no_caller_bearer() {
+        let (state, port) = serve_keyed_state().await;
+        // The legacy `/claude/run` route passes its caller's headers along.
+        let mut headers = crate::control::canonical_harness_headers(port).unwrap();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer desktop-bearer-secret"),
+        );
+        let prepared = prepare_claude_run(&state, &headers, review_request())
+            .map_err(|error| error.0)
+            .unwrap();
+        let config = crate::claude_bridge::ClaudeApprovalConfig::materialize(&prepared.req)
+            .unwrap()
+            .expect("Review writes an approval configuration");
+
+        let text = std::fs::read_to_string(config.path()).unwrap();
+        assert!(!text.contains("desktop-bearer-secret"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(config.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            post_as_claude(&approval_server(&config), "initialize")
+                .await
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let path = config.path().to_path_buf();
+        drop(config);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unpolled_claude_stream_revokes_its_approval_token() {
+        let (state, port) = serve_keyed_state().await;
+        let headers = crate::control::canonical_harness_headers(port).unwrap();
+        let stream = claude_harness_stream(&state, &headers, review_request())
+            .map_err(|error| error.0)
+            .unwrap();
+        assert_eq!(state.claude_approval_tokens.lock().unwrap().len(), 1);
+        drop(stream);
+        assert!(state.claude_approval_tokens.lock().unwrap().is_empty());
     }
 }

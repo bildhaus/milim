@@ -1,10 +1,10 @@
 //! At-rest encryption primitive (AES-256-GCM, pure Rust).
 //!
-//! milim encrypts whole databases with SQLCipher (CommonCrypto on macOS).
-//! For cross-platform builds without an OpenSSL/SQLCipher native dependency we
-//! encrypt sensitive *values* at the application layer instead; whole-DB
-//! SQLCipher remains a documented future swap. The on-disk blob is
-//! `nonce(12) || ciphertext+tag`.
+//! milim's SQLite databases are plaintext on disk (bundled SQLite, no
+//! SQLCipher); they are protected by owner-only file permissions, not by
+//! encryption. Sensitive *values* such as provider credentials and OAuth
+//! tokens are encrypted at the application layer with this primitive before
+//! they are stored. The on-disk blob is `nonce(12) || ciphertext+tag`.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};

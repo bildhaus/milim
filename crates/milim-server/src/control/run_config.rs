@@ -54,7 +54,13 @@ pub(super) fn resolve_frozen_config(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let privacy = setting_string(settings, "privacy", "off");
+    // The frozen config always carries a canonical mode. A stored value that
+    // is not a known mode fails closed to the most restrictive one.
+    let privacy = crate::privacy::PrivacyMode::from_setting(
+        settings.and_then(|settings| settings.get("privacy")),
+    )
+    .as_str()
+    .to_string();
     let approval_mode = setting_string(settings, "toolApproval", "review");
     let plan_mode = settings
         .and_then(|settings| settings.get("planMode"))
@@ -414,6 +420,44 @@ fn default_control_skill_mode() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn frozen_privacy_is_canonical_and_an_unknown_stored_mode_fails_closed() {
+        use milim_core::config::ServerConfiguration;
+        use milim_inference::test_backend::TestBackend;
+        use milim_storage::Database;
+        use std::sync::Arc;
+
+        let store = UserDataStore::new(Database::open_in_memory().unwrap()).unwrap();
+        let state = AppState::new(Arc::new(TestBackend::new()), ServerConfiguration::default());
+        let frozen_privacy = |id: &str, settings: Value| {
+            let session = json!({"id": id, "title": "Fixture", "settings": settings});
+            let thread = store
+                .control_create_thread(id, &session.to_string(), "epoch-1")
+                .unwrap();
+            resolve_frozen_config(&state, &store, &thread, Vec::new())
+                .unwrap()
+                .privacy
+        };
+        // A thread that never chose a mode keeps the Off default.
+        assert_eq!(frozen_privacy("unset", json!({"model": "m"})), "off");
+        assert_eq!(
+            frozen_privacy("redact", json!({"model": "m", "privacy": "Redact"})),
+            "redact"
+        );
+        // Stored values that are not a known mode must not run as Off.
+        for (id, stored) in [
+            ("typo", json!("strict")),
+            ("empty", json!("")),
+            ("flag", json!(true)),
+        ] {
+            assert_eq!(
+                frozen_privacy(id, json!({"model": "m", "privacy": stored})),
+                "block",
+                "{id}"
+            );
+        }
+    }
 
     #[test]
     fn instruction_layers_keep_global_and_let_an_agent_replace_thread_instructions() {

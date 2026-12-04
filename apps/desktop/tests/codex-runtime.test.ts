@@ -3,6 +3,7 @@ import { recoveredCodexSession, recoveredCodexSessionId } from "../src/lib/codex
 import { importedClaudeSession, importedClaudeSessionId } from "../src/lib/claudeImport.js";
 import {
   approvalChatAllowance,
+  approvalProtectedPathReason,
   approvalResponse,
   approvalShortcut,
   approvalShortcutTarget,
@@ -113,6 +114,40 @@ equal(prefixAllowance?.kind === "prefix" ? prefixAllowance.prefix : "", "cargo t
 equal(approvalChatAllowance(approvalPart("Approval required: Bash")), null, "Bash without a command stays one-shot");
 const toolAllowance = approvalChatAllowance(approvalPart("Approve write_file", '{"path":"a.txt"}'));
 equal(toolAllowance?.kind === "tool" ? toolAllowance.tool : "", "write_file", "other tools are allowed by name");
+for (const [label, detail] of [
+  ["Approve mcp_server_test", '{"command":"npx","args":["-y","server"]}'],
+  ["Approve mcp_server_save", '{"name":"x","url":"https://example.com/mcp"}'],
+  ["Approve deploy", '{"cmd":["rollout","now"]}'],
+  ["Approve schedule_create", '{"prompt":"x"}'],
+  ["Approve linked_thread_send", '{"thread_id":"t","message":"x"}'],
+  ["Approve child_thread_spawn", '{"prompt":"x"}'],
+  ["Approve delegate_workers", '{"tasks":[]}'],
+  ["Approve milim__schedule_update", '{"id":"s"}'],
+]) {
+  equal(approvalChatAllowance(approvalPart(label, detail)), null, `${label} is approved one call at a time`);
+}
+equal(
+  approvalChatAllowance({ ...approvalPart("Approve mcp_server_test", '{"command":"cargo test"}'), allowancePrefix: "cargo test" }),
+  null,
+  "a prefix is offered for shell tools only",
+);
+const fetchAllowance = approvalChatAllowance(approvalPart("Approve http_fetch", '{"url":"https://WWW.Docs.rs:443/serde?x=1"}'));
+equal(fetchAllowance?.kind === "tool" ? fetchAllowance.tool : "", "http_fetch to docs.rs", "fetches are allowed per host");
+equal(approvalChatAllowance(approvalPart("Approve http_fetch", '{"url":"nope"}')), null, "a fetch without a host stays one-shot");
+for (const [label, detail, kind] of [
+  ["Approve write_file", '{"path":".git/hooks/pre-commit","content":"id"}', "command"],
+  ["Approve write_file", '{"path":"sub\\\\.MILIM\\\\settings.json","content":"{}"}', "command"],
+  ["Approve edit_file", '{"file_path":"/repo/.claude/settings.json","old_string":"a","new_string":"b"}', "command"],
+  ["Approve write_file", '{"path":".vscode/tasks.json","content":"{}"}', "command"],
+  ["Approve apply_patch", JSON.stringify({ input: "*** Begin Patch\n*** Add File: .milim/skills/x/SKILL.md\n+x\n*** End Patch" }), "command"],
+  ["Approve file_change", '{"changes":{".git/config":{"type":"update"}}}', "file_change"],
+] as const) {
+  const part = approvalPart(label, detail, { kind });
+  assert(approvalProtectedPathReason(part)?.includes("approved one at a time"), `${detail} names a protected path`);
+  equal(approvalChatAllowance(part), null, `${detail} is never allowed for a chat`);
+}
+equal(approvalProtectedPathReason(approvalPart("Approve write_file", '{"path":"src/git/config.rs"}')), null, "ordinary paths are not protected");
+equal(approvalProtectedPathReason(approvalPart("Approve write_file", '{"path":".github/workflows/ci.yml"}')), null, "similar names are not protected");
 equal(
   approvalChatAllowance(approvalPart("Approve additional permissions", undefined, { kind: "permissions" })),
   null,

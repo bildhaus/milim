@@ -225,6 +225,10 @@ async fn serve(port: Option<u16>, expose: bool) -> anyhow::Result<()> {
     if expose {
         println!("warning: exposed on the local network (0.0.0.0)");
     }
+    if let Some(warning) = open_access_warning(&config, &paths.server_config_file()) {
+        tracing::warn!("{warning}");
+        println!("warning: {warning}");
+    }
 
     milim_tools::init_tool_output_root(paths.root().join("tool-output"));
 
@@ -371,6 +375,24 @@ fn auth_configured(config: &ServerConfiguration) -> bool {
             .access_key_issuers
             .iter()
             .any(|issuer| !issuer.trim().is_empty())
+}
+
+/// The startup warning for a server that accepts requests without a key, or
+/// `None` when static keys or msk-v1 access keys are required.
+fn open_access_warning(config: &ServerConfiguration, config_file: &Path) -> Option<String> {
+    if auth_configured(config) {
+        return None;
+    }
+    let reach = if config.expose_to_network {
+        "any device on the local network"
+    } else {
+        "any program on this machine"
+    };
+    Some(format!(
+        "no API key is configured, so {reach} can use this server without authenticating. \
+         Set \"apiKeys\" or \"authRequired\": true in {} to require a bearer token.",
+        config_file.display()
+    ))
 }
 
 fn identity_key_path(root: &Path) -> std::path::PathBuf {
@@ -776,6 +798,43 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn serving_without_keys_warns_until_auth_is_configured() {
+        let config_file = Path::new("/tmp/milim/config/server.json");
+        let open = ServerConfiguration::default();
+        let warning = open_access_warning(&open, config_file).expect("open server warns");
+        assert!(warning.contains("no API key is configured"), "{warning}");
+        assert!(warning.contains("any program on this machine"), "{warning}");
+        assert!(warning.contains("server.json"), "{warning}");
+
+        let exposed = ServerConfiguration {
+            expose_to_network: true,
+            ..Default::default()
+        };
+        assert!(open_access_warning(&exposed, config_file)
+            .unwrap()
+            .contains("any device on the local network"));
+
+        for configured in [
+            ServerConfiguration {
+                api_keys: vec!["key".into()],
+                ..Default::default()
+            },
+            ServerConfiguration {
+                auth_required: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(open_access_warning(&configured, config_file).is_none());
+        }
+        // Blank entries do not count as a key.
+        let blank = ServerConfiguration {
+            api_keys: vec!["  ".into()],
+            ..Default::default()
+        };
+        assert!(open_access_warning(&blank, config_file).is_some());
     }
 
     #[test]

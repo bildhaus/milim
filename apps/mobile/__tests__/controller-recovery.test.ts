@@ -37,6 +37,7 @@ jest.mock('../src/control/client', () => ({
   fetchTimeline: jest.fn(),
   sendCommand: jest.fn(),
   connectControlSocket: jest.fn(),
+  verifyHostEndpoint: jest.fn(),
 }));
 
 let controller: ReturnType<typeof useMilimController>;
@@ -100,6 +101,7 @@ beforeEach(async () => {
       drafts.set(`${host}:${thread}`, text);
     });
   jest.mocked(cache.readTimelineTail).mockResolvedValue(null);
+  jest.mocked(client.verifyHostEndpoint).mockResolvedValue(undefined);
   jest
     .mocked(client.fetchBootstrap)
     .mockImplementation(async url => bootstrap(url.slice(-1)) as never);

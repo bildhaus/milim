@@ -2,6 +2,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Component,
+  Fragment,
   lazy,
   Suspense,
   useCallback,
@@ -63,6 +64,8 @@ import {
 } from "./ui/sounds";
 import { shortcutLabel } from "./ui/shortcuts";
 import { createCanonicalChat, createInteractiveChat } from "./lib/newChatCoordinator";
+import { recoveryChatTarget } from "./lib/errorRecovery";
+import { PanelErrorBoundary } from "./components/ErrorBoundary";
 import {
   nativeBadgeThreadCount,
   setMilimUnreadBadge,
@@ -298,12 +301,51 @@ function AppRecoveryScreen({
   title,
   description,
   detail,
+  onRecovered,
 }: {
   title: string;
   description: string;
   detail: string;
+  /** Present when leaving the active chat can bring the interface back without a restart. */
+  onRecovered?: () => void;
 }) {
   const [actionError, setActionError] = useState<string | null>(null);
+  const [openingChat, setOpeningChat] = useState(false);
+  const otherChat = onRecovered
+    ? recoveryChatTarget(
+        useSessions.getState().sessions,
+        useSessions.getState().projects,
+        useSessions.getState().activeId,
+      )
+    : null;
+
+  // The active chat is persisted, so remounting on it would hit the same
+  // render error again. Both actions move the selection first.
+  function openOtherChat() {
+    if (!otherChat || !onRecovered) return;
+    setActionError(null);
+    useSessions.getState().switchTo(otherChat.id);
+    onRecovered();
+  }
+
+  function openNewChat() {
+    if (!onRecovered) return;
+    const failedChatId = useSessions.getState().activeId;
+    setActionError(null);
+    setOpeningChat(true);
+    void createCanonicalChat()
+      .then((id) => {
+        if (id === failedChatId) {
+          setActionError("milim could not open a new chat. Open another chat or restart milim.");
+          return;
+        }
+        onRecovered();
+      })
+      .catch((error) =>
+        setActionError(error instanceof Error ? error.message : String(error)),
+      )
+      .finally(() => setOpeningChat(false));
+  }
 
   function restart() {
     setActionError(null);
@@ -351,7 +393,34 @@ function AppRecoveryScreen({
             </div>
 
             <div className="app-error-actions">
-              <button className="app-error-reload" type="button" onClick={restart}>
+              {onRecovered && (
+                <button
+                  className="app-error-reload"
+                  type="button"
+                  data-testid="app-error-new-chat"
+                  disabled={openingChat}
+                  onClick={openNewChat}
+                >
+                  <Plus size={15} aria-hidden="true" />
+                  New chat
+                </button>
+              )}
+              {otherChat && (
+                <button
+                  className="app-error-reload secondary"
+                  type="button"
+                  data-testid="app-error-other-chat"
+                  title={otherChat.title}
+                  onClick={openOtherChat}
+                >
+                  Open a different chat
+                </button>
+              )}
+              <button
+                className={`app-error-reload${onRecovered ? " secondary" : ""}`}
+                type="button"
+                onClick={restart}
+              >
                 <Refresh size={15} aria-hidden="true" />
                 Restart milim
               </button>
@@ -376,9 +445,9 @@ function AppRecoveryScreen({
 
 class AppErrorBoundary extends Component<
   { children: ReactNode },
-  { error: Error | null }
+  { error: Error | null; generation: number }
 > {
-  state: { error: Error | null } = { error: null };
+  state: { error: Error | null; generation: number } = { error: null, generation: 0 };
 
   static getDerivedStateFromError(error: Error) {
     return { error };
@@ -389,13 +458,21 @@ class AppErrorBoundary extends Component<
     void recordFrontendError(error.message, [error.stack, info.componentStack].filter(Boolean).join("\n")).catch(() => {});
   }
 
+  // A new key remounts the whole tree in this process, so runs in other
+  // threads keep going; a restart would cancel them.
+  recover = () =>
+    this.setState((state) => ({ error: null, generation: state.generation + 1 }));
+
   render() {
-    if (!this.state.error) return this.props.children;
+    if (!this.state.error) {
+      return <Fragment key={this.state.generation}>{this.props.children}</Fragment>;
+    }
     return (
       <AppRecoveryScreen
         title="milim needs a quick restart."
-        description="The interface stopped unexpectedly. Restart to return to your workspace. Your saved chats and settings will stay put."
+        description="The interface stopped unexpectedly. Open a different chat or start a new one to keep working, or restart milim. Restarting stops chats that are still running. Your saved chats and settings will stay put."
         detail={this.state.error.message || "Unknown render error."}
+        onRecovered={this.recover}
       />
     );
   }
@@ -957,31 +1034,49 @@ function AppContent() {
       <Suspense fallback={null}>
         <OnboardingGate />
         {settingsOpen && (
-          <SettingsPage
-            initialSection={settingsSection}
-            onClose={() => closeSettings()}
-            onOpenManager={openManagerFromSettings}
-          />
+          <PanelErrorBoundary title="Settings" overlay onClose={() => closeSettings()}>
+            <SettingsPage
+              initialSection={settingsSection}
+              onClose={() => closeSettings()}
+              onOpenManager={openManagerFromSettings}
+            />
+          </PanelErrorBoundary>
         )}
-        {agentsOpen && <AgentsManager onClose={() => setAgentsOpen(false)} />}
+        {agentsOpen && (
+          <PanelErrorBoundary title="Agents" overlay onClose={() => setAgentsOpen(false)}>
+            <AgentsManager onClose={() => setAgentsOpen(false)} />
+          </PanelErrorBoundary>
+        )}
         {skillsOpen && (
-          <SkillsManager
-            onClose={() => {
-              setSkillsOpen(false);
-              setSkillsRevision((value) => value + 1);
-            }}
-          />
+          <PanelErrorBoundary title="Skills" overlay onClose={() => setSkillsOpen(false)}>
+            <SkillsManager
+              onClose={() => {
+                setSkillsOpen(false);
+                setSkillsRevision((value) => value + 1);
+              }}
+            />
+          </PanelErrorBoundary>
         )}
         {schedulesOpen && (
-          <SchedulesManager onClose={() => setSchedulesOpen(false)} />
+          <PanelErrorBoundary title="Schedules" overlay onClose={() => setSchedulesOpen(false)}>
+            <SchedulesManager onClose={() => setSchedulesOpen(false)} />
+          </PanelErrorBoundary>
         )}
         {mediaOpen && (
-          <MediaManager onClose={() => setMediaOpen(false)} />
+          <PanelErrorBoundary title="Media" overlay onClose={() => setMediaOpen(false)}>
+            <MediaManager onClose={() => setMediaOpen(false)} />
+          </PanelErrorBoundary>
         )}
         {pullRequestsOpen && (
-          <PullRequestsManager onClose={() => setPullRequestsOpen(false)} />
+          <PanelErrorBoundary title="Pull requests" overlay onClose={() => setPullRequestsOpen(false)}>
+            <PullRequestsManager onClose={() => setPullRequestsOpen(false)} />
+          </PanelErrorBoundary>
         )}
-        {usageOpen && <UsageManager onClose={() => setUsageOpen(false)} />}
+        {usageOpen && (
+          <PanelErrorBoundary title="Usage" overlay onClose={() => setUsageOpen(false)}>
+            <UsageManager onClose={() => setUsageOpen(false)} />
+          </PanelErrorBoundary>
+        )}
       </Suspense>
       <AppNoticeHost />
       <AppConfirmationHost />

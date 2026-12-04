@@ -19,12 +19,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.77"
+version = "0.2.78"
 edition = "2021"
 license = "MIT"
 authors = ["Omer Shatzberg <omershatzberg@gmail.com>"]
 repository = "https://github.com/bildhaus/milim"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.dependencies]
 # async / runtime
@@ -71,7 +71,7 @@ milim-mcp-client = { path = "crates/milim-mcp-client" }
 regex = "1"
 milim-automation = { path = "crates/milim-automation" }
 # storage
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 aes-gcm = "0.10"
 rand = "0.8"
 # identity / crypto

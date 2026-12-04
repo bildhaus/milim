@@ -51,6 +51,7 @@ import { useUiPreferences } from "../ui/store";
 import { AgentAvatar } from "./AgentAvatar";
 import { AssistantMessage } from "./AssistantMessage";
 import { ArtifactList } from "./ArtifactList";
+import { ErrorBoundary, MessageErrorFallback } from "./ErrorBoundary";
 import { GeneratedMedia } from "./GeneratedMedia";
 import { MessageAttachments } from "./MessageAttachments";
 import { RunTimeline } from "./RunTimeline";
@@ -807,8 +808,30 @@ function MessageRowView({
   );
 }
 
+/**
+ * One row's render error (a chart spec, a diagram, an MCP App, an unexpected
+ * tool event shape) must not take down the transcript. The row falls back to
+ * its raw text, and a changed message object gets a fresh render.
+ */
+function GuardedMessageRow(props: MessageRowProps) {
+  const { message } = props;
+  return (
+    <ErrorBoundary
+      label="message row"
+      resetKey={message}
+      fallback={(error, retry) => (
+        <div className={`msg ${message.role}`}>
+          <MessageErrorFallback error={error} rawText={message.content ?? ""} onRetry={retry} />
+        </div>
+      )}
+    >
+      <MessageRowView {...props} />
+    </ErrorBoundary>
+  );
+}
+
 export const MessageRow = memo(
-  MessageRowView,
+  GuardedMessageRow,
   (prev, next) =>
     prev.activeId === next.activeId &&
     prev.appSessionId === next.appSessionId &&

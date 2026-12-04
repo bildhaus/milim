@@ -453,8 +453,9 @@ pub struct Model {
     pub architecture: Option<ModelArchitecture>,
 }
 
-/// Optional provider-supplied pricing, currently used by OpenRouter. Each
-/// value is a USD price per token, as a decimal string.
+/// Per-token prices for one model: the provider's own catalog prices
+/// (OpenRouter), or milim's built-in list prices for first-party providers.
+/// Each value is a USD price per token, as a decimal string.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelPricing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,12 +468,34 @@ pub struct ModelPricing {
     /// Price of a prompt token written to the provider's prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cache_write: Option<String>,
+    /// Prices for a request whose prompt is longer than a provider's
+    /// long-context threshold, when the provider prices those differently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<Box<LongContextPricing>>,
+}
+
+/// The prices one request pays when its prompt (cached tokens included)
+/// exceeds `threshold_tokens`. The whole request is priced at this tier. A
+/// price left unset keeps the model's base price.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LongContextPricing {
+    pub threshold_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cache_read: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cache_write: Option<String>,
 }
 
 impl ModelPricing {
-    /// Estimated USD cost of one response's usage. Cache reads and writes
+    /// Estimated USD cost of one request's usage. Cache reads and writes
     /// (already counted in `prompt_tokens`) are charged at their own prices
-    /// when the provider publishes them, else at the prompt price. `None`
+    /// when published, else at the prompt price. A prompt past the
+    /// long-context threshold prices the whole request at that tier, so
+    /// `usage` must be a single request's, not a sum over a turn. `None`
     /// when the prompt or completion price is missing or invalid.
     pub fn estimate_cost_usd(&self, usage: &Usage) -> Option<f64> {
         fn price(value: Option<&str>) -> Option<f64> {
@@ -482,8 +505,27 @@ impl ModelPricing {
                 .ok()
                 .filter(|price| price.is_finite() && *price >= 0.0)
         }
-        let prompt = price(self.prompt.as_deref())?;
-        let completion = price(self.completion.as_deref())?;
+        let tier = self
+            .long_context
+            .as_deref()
+            .filter(|tier| usage.prompt_tokens > tier.threshold_tokens);
+        // The tier's price for a field, else the base price.
+        let tiered = |pick: fn(&LongContextPricing) -> Option<&str>, base: &Option<String>| {
+            tier.and_then(|tier| price(pick(tier)))
+                .or_else(|| price(base.as_deref()))
+        };
+        let prompt = tiered(|tier| tier.prompt.as_deref(), &self.prompt)?;
+        let completion = tiered(|tier| tier.completion.as_deref(), &self.completion)?;
+        let cache_read_price = tiered(
+            |tier| tier.input_cache_read.as_deref(),
+            &self.input_cache_read,
+        )
+        .unwrap_or(prompt);
+        let cache_write_price = tiered(
+            |tier| tier.input_cache_write.as_deref(),
+            &self.input_cache_write,
+        )
+        .unwrap_or(prompt);
         let cache_read = usage
             .cache_read_tokens
             .unwrap_or(0)
@@ -494,8 +536,8 @@ impl ModelPricing {
             .min(usage.prompt_tokens - cache_read);
         let uncached = usage.prompt_tokens - cache_read - cache_write;
         let cost = f64::from(uncached) * prompt
-            + f64::from(cache_read) * price(self.input_cache_read.as_deref()).unwrap_or(prompt)
-            + f64::from(cache_write) * price(self.input_cache_write.as_deref()).unwrap_or(prompt)
+            + f64::from(cache_read) * cache_read_price
+            + f64::from(cache_write) * cache_write_price
             + f64::from(usage.completion_tokens) * completion;
         (cost.is_finite() && cost >= 0.0).then_some(cost)
     }
@@ -706,6 +748,70 @@ mod tests {
         let cost = plain.estimate_cost_usd(&usage).unwrap();
         assert!((cost - (10_000.0 * 0.000002 + 500.0 * 0.00001)).abs() < 1e-12);
         assert_eq!(ModelPricing::default().estimate_cost_usd(&usage), None);
+    }
+
+    #[test]
+    fn pricing_switches_the_whole_request_to_the_long_context_tier() {
+        let pricing = ModelPricing {
+            prompt: Some("0.000002".into()),
+            completion: Some("0.000012".into()),
+            input_cache_read: Some("0.0000002".into()),
+            long_context: Some(Box::new(LongContextPricing {
+                threshold_tokens: 200_000,
+                prompt: Some("0.000004".into()),
+                completion: Some("0.000018".into()),
+                input_cache_read: Some("0.0000004".into()),
+                input_cache_write: None,
+            })),
+            ..Default::default()
+        };
+        let close = |cost: Option<f64>, expected: f64| {
+            let cost = cost.unwrap();
+            assert!((cost - expected).abs() < 1e-9, "{cost} != {expected}");
+        };
+        // At the threshold the base prices still apply.
+        close(
+            pricing.estimate_cost_usd(&Usage::new(200_000, 1_000)),
+            200_000.0 * 0.000002 + 1_000.0 * 0.000012,
+        );
+        // One token past it, every token of the request moves to the tier,
+        // cached tokens included.
+        let long = Usage {
+            cache_read_tokens: Some(150_000),
+            ..Usage::new(200_001, 1_000)
+        };
+        close(
+            pricing.estimate_cost_usd(&long),
+            50_001.0 * 0.000004 + 150_000.0 * 0.0000004 + 1_000.0 * 0.000018,
+        );
+        // A price the tier leaves unset keeps the base price.
+        let partial = ModelPricing {
+            long_context: Some(Box::new(LongContextPricing {
+                threshold_tokens: 100,
+                prompt: Some("0.000004".into()),
+                ..Default::default()
+            })),
+            ..pricing.clone()
+        };
+        close(
+            partial.estimate_cost_usd(&Usage::new(1_000, 10)),
+            1_000.0 * 0.000004 + 10.0 * 0.000012,
+        );
+        // The tier survives the catalog round trip, and catalogs without one
+        // serialize exactly as before.
+        let json = serde_json::to_value(&pricing).unwrap();
+        assert_eq!(json["long_context"]["threshold_tokens"], 200_000);
+        let back: ModelPricing = serde_json::from_value(json).unwrap();
+        close(
+            back.estimate_cost_usd(&long),
+            50_001.0 * 0.000004 + 150_000.0 * 0.0000004 + 1_000.0 * 0.000018,
+        );
+        let plain = serde_json::to_value(ModelPricing {
+            prompt: Some("1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(plain, serde_json::json!({ "prompt": "1" }));
     }
 
     #[test]

@@ -632,3 +632,264 @@ async fn rejected_thinking_replay_is_retried_once_then_left_out() {
     let next = captured.recv().await.unwrap().body;
     assert_eq!(next["messages"][1]["content"], without_thinking);
 }
+
+fn rejection(message: &str) -> &'static str {
+    Box::leak(
+        serde_json::json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": message }
+        })
+        .to_string()
+        .into_boxed_str(),
+    )
+}
+
+/// A model released after the capability table was written rejects
+/// `{type: "disabled"}`; the request is retried with the replacement the
+/// error names, and later requests start with it.
+#[tokio::test]
+async fn rejected_disabled_thinking_is_retried_with_between_tools_and_remembered() {
+    let (base, mut captured) = spawn_sequence(vec![
+        (
+            "400 Bad Request",
+            "application/json",
+            rejection(
+                r#"To turn thinking off on this model, send "thinking": {"type": "between_tools"} instead of {"type": "disabled"}."#,
+            ),
+        ),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+    ])
+    .await;
+    let backend = AnthropicBackend::new("anthropic", base, Some("sk-ant-test".to_string()));
+    // Claude Sonnet 5 accepts `disabled`; this endpoint's copy does not.
+    let mut request = basic_req("claude-sonnet-5");
+    request.reasoning_effort = Some(ReasoningEffort::None);
+
+    let out = backend.complete(request.clone()).await.unwrap();
+    assert_eq!(out.message.text_content(), "ok");
+    let first = captured.recv().await.unwrap().body;
+    assert_eq!(first["thinking"], serde_json::json!({ "type": "disabled" }));
+    let retry = captured.recv().await.unwrap().body;
+    assert_eq!(
+        retry["thinking"],
+        serde_json::json!({ "type": "between_tools" })
+    );
+    assert_eq!(retry["messages"], first["messages"]);
+
+    backend.complete(request).await.unwrap();
+    let next = captured.recv().await.unwrap().body;
+    assert_eq!(
+        next["thinking"],
+        serde_json::json!({ "type": "between_tools" })
+    );
+}
+
+#[tokio::test]
+async fn rejected_effort_and_forced_tool_choice_are_dropped_once_each() {
+    let (base, mut captured) = spawn_sequence(vec![
+        (
+            "400 Bad Request",
+            "application/json",
+            rejection("output_config.effort: 'max' is not supported for this model."),
+        ),
+        (
+            "400 Bad Request",
+            "application/json",
+            rejection(r#"tool_choice: type "tool" and "any" are not supported for this model."#),
+        ),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+    ])
+    .await;
+    let backend = AnthropicBackend::new("anthropic", base, Some("sk-ant-test".to_string()));
+    let mut request = basic_req("claude-opus-5");
+    request.reasoning_effort = Some(ReasoningEffort::Max);
+    request.tools = vec![weather_tool()];
+    request.tool_choice = Some(serde_json::json!("required"));
+
+    let out = backend.complete(request.clone()).await.unwrap();
+    assert_eq!(out.message.text_content(), "ok");
+    let first = captured.recv().await.unwrap().body;
+    assert_eq!(first["output_config"]["effort"], "max");
+    assert_eq!(first["tool_choice"]["type"], "any");
+    let without_effort = captured.recv().await.unwrap().body;
+    assert!(without_effort.get("output_config").is_none());
+    assert_eq!(without_effort["tool_choice"]["type"], "any");
+    assert_eq!(without_effort["thinking"]["type"], "adaptive");
+    let without_forcing = captured.recv().await.unwrap().body;
+    assert!(without_forcing.get("output_config").is_none());
+    assert_eq!(without_forcing["tool_choice"]["type"], "auto");
+    assert_eq!(without_forcing["tools"], first["tools"]);
+
+    // The next request asks for the nearest level still accepted and does
+    // not force the tool.
+    backend.complete(request).await.unwrap();
+    let next = captured.recv().await.unwrap().body;
+    assert_eq!(next["output_config"]["effort"], "xhigh");
+    assert_eq!(next["tool_choice"]["type"], "auto");
+}
+
+#[tokio::test]
+async fn rejected_sampling_is_dropped_and_a_second_rejection_is_returned() {
+    let sampling = rejection("temperature: this model only supports the default value.");
+    let (base, mut captured) = spawn_sequence(vec![
+        ("400 Bad Request", "application/json", sampling),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+    ])
+    .await;
+    let backend = AnthropicBackend::new("anthropic", base, Some("sk-ant-test".to_string()));
+    let mut request = basic_req("claude-sonnet-4-6");
+    request.reasoning_effort = Some(ReasoningEffort::None);
+
+    backend.complete(request.clone()).await.unwrap();
+    let first = captured.recv().await.unwrap().body;
+    assert!(first.get("temperature").is_some());
+    let retry = captured.recv().await.unwrap().body;
+    assert!(retry.get("temperature").is_none());
+    backend.complete(request).await.unwrap();
+    let next = captured.recv().await.unwrap().body;
+    assert!(next.get("temperature").is_none());
+
+    // The same control rejected again is the caller's error, not a loop.
+    let thinking = rejection("thinking: adaptive thinking is not supported on this model.");
+    let (base, mut captured) = spawn_sequence(vec![
+        ("400 Bad Request", "application/json", thinking),
+        ("400 Bad Request", "application/json", thinking),
+    ])
+    .await;
+    let backend = AnthropicBackend::new("anthropic", base, Some("sk-ant-test".to_string()));
+    let mut request = basic_req("claude-opus-4-8");
+    request.reasoning_effort = Some(ReasoningEffort::Auto);
+    let err = backend.complete(request).await.unwrap_err().to_string();
+    assert!(err.contains("400"), "{err}");
+    let first = captured.recv().await.unwrap().body;
+    assert_eq!(first["thinking"]["type"], "adaptive");
+    let retry = captured.recv().await.unwrap().body;
+    assert!(retry.get("thinking").is_none());
+}
+
+#[tokio::test]
+async fn lists_every_page_and_follows_reported_capabilities() {
+    let page_one = r#"{"data":[{"id":"claude-sonnet-5","max_input_tokens":1000000,"max_tokens":128000,"capabilities":{"image_input":{"supported":true},"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":false},"max":{"supported":true}},"thinking":{"supported":true,"types":{"adaptive":{"supported":true},"between_tools":{"supported":true},"disabled":{"supported":false},"enabled":{"supported":false}}}}}],"has_more":true,"first_id":"claude-sonnet-5","last_id":"claude-sonnet-5"}"#;
+    let page_two = r#"{"data":[{"id":"claude-haiku-4-5","max_input_tokens":200000,"max_tokens":64000,"capabilities":{"image_input":{"supported":false},"effort":{"supported":false},"thinking":{"supported":true,"types":{"adaptive":{"supported":false},"between_tools":{"supported":false},"disabled":{"supported":true},"enabled":{"supported":true}}}}},{"id":"glm-4.6"}],"has_more":false,"last_id":"glm-4.6"}"#;
+    let (base, mut captured) = spawn_sequence(vec![
+        ("200 OK", "application/json", page_one),
+        ("200 OK", "application/json", page_two),
+        ("200 OK", "text/event-stream", MINIMAL_SSE),
+    ])
+    .await;
+    let backend = AnthropicBackend::new("anthropic", base, Some("sk-ant-test".to_string()));
+
+    let models = backend.list_models().await.unwrap();
+    assert_eq!(captured.recv().await.unwrap().path, "/v1/models");
+    assert_eq!(
+        captured.recv().await.unwrap().path,
+        "/v1/models?after_id=claude-sonnet-5"
+    );
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["claude-sonnet-5", "claude-haiku-4-5", "glm-4.6"]);
+
+    // The picker offers what the API reported, not the built-in guess: no
+    // `xhigh`, and "off" stays because `between_tools` is accepted.
+    use ReasoningEffort::{High, Low, Max, Medium};
+    let sonnet = models[0].reasoning.as_ref().unwrap();
+    assert_eq!(
+        sonnet.supported_efforts,
+        [ReasoningEffort::None, Low, Medium, High, Max]
+    );
+    assert_eq!(sonnet.mandatory, Some(false));
+    assert_eq!(
+        models[0].capabilities.as_ref().unwrap().image_input,
+        Some(true)
+    );
+    let haiku = models[1].reasoning.as_ref().unwrap();
+    assert_eq!(
+        haiku.supported_efforts,
+        [ReasoningEffort::None, Low, Medium, High]
+    );
+    assert_eq!(
+        models[1].capabilities.as_ref().unwrap().image_input,
+        Some(false)
+    );
+    assert!(models[2].reasoning.is_none());
+    assert!(models[2].capabilities.is_none());
+
+    // Requests to this endpoint use the reported controls.
+    let mut request = basic_req("claude-sonnet-5");
+    request.reasoning_effort = Some(ReasoningEffort::None);
+    backend.complete(request).await.unwrap();
+    assert_eq!(
+        captured.recv().await.unwrap().body["thinking"],
+        serde_json::json!({ "type": "between_tools" })
+    );
+}
+
+#[tokio::test]
+async fn refusals_report_content_filter_with_the_stated_reason() {
+    let sse = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":9,"output_tokens":0}}}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined because it could enable cyber harm."}},"usage":{"output_tokens":0}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n"
+    );
+    let (base, _captured) = spawn_once(sse, "text/event-stream").await;
+    let backend = AnthropicBackend::new("anthropic", base, None);
+    let out = backend
+        .complete(basic_req("claude-opus-5-5"))
+        .await
+        .unwrap();
+    assert_eq!(out.finish_reason, "content_filter");
+    assert_eq!(
+        out.message.text_content(),
+        "The model declined this request (refusal category: cyber). This request was declined because it could enable cyber harm."
+    );
+}
+
+#[tokio::test]
+async fn failed_tool_calls_are_sent_back_as_error_results() {
+    let (base, captured) = spawn_once(MINIMAL_SSE, "text/event-stream").await;
+    let backend = AnthropicBackend::new("anthropic", base, None);
+    let mut request = basic_req("claude-sonnet-4-6");
+    request.messages = vec![
+        ChatMessage::text("user", "Read both files."),
+        ChatMessage {
+            content: None,
+            tool_calls: Some(
+                ["call_ok", "call_bad"]
+                    .iter()
+                    .map(|id| milim_core::api::openai::ToolCall {
+                        id: Some(id.to_string()),
+                        kind: "function".to_string(),
+                        function: milim_core::api::openai::FunctionCall {
+                            name: "read".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                    })
+                    .collect(),
+            ),
+            ..ChatMessage::text("assistant", "")
+        },
+        ChatMessage {
+            tool_call_id: Some("call_ok".to_string()),
+            ..ChatMessage::text("tool", r#"{"content":"hello"}"#)
+        },
+        ChatMessage {
+            tool_call_id: Some("call_bad".to_string()),
+            ..ChatMessage::text("tool", r#"{"error":"no such file"}"#)
+        },
+    ];
+    backend.complete(request).await.unwrap();
+    let body = captured.await.unwrap().body;
+    let results = body["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(results[0]["tool_use_id"], "call_ok");
+    assert!(results[0].get("is_error").is_none());
+    assert_eq!(results[1]["tool_use_id"], "call_bad");
+    assert_eq!(results[1]["is_error"], true);
+}

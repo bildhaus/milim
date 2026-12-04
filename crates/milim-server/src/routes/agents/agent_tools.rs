@@ -186,11 +186,69 @@ impl Tool for MemoryRegisterTool {
                 },
             )
             .await?;
+        // Tell the model what the save did, so it does not promise the user
+        // more than happened.
+        let note = if registration.duplicate {
+            "This was already saved; nothing new was stored."
+        } else if registration.node.reviewed_at.is_none() {
+            "Saved as Needs review. This chat recalls it; other chats recall it once the user marks it reviewed in the Memory library."
+        } else {
+            "Saved."
+        };
         Ok(json!({
             "ok": true,
+            "duplicate": registration.duplicate,
+            "note": note,
             "memory": registration.node,
             "scope": registration.scope,
             "memory_notice": registration.notice
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use milim_inference::test_backend::TestBackend;
+    use milim_storage::Database;
+
+    #[tokio::test]
+    async fn memory_register_reports_review_state_and_repeated_saves() {
+        let store = Arc::new(
+            milim_memory::MemoryStore::new(
+                Database::open_in_memory().unwrap(),
+                Arc::new(TestBackend::new()),
+            )
+            .unwrap(),
+        );
+        let tool = MemoryRegisterTool {
+            store: store.clone(),
+            context: AgentMemoryContext {
+                enabled: true,
+                model: "test-echo".into(),
+                thread_id: Some("thread-a".into()),
+                ..Default::default()
+            },
+        };
+        let args = json!({ "scope": "personal", "content": "Always use pnpm." });
+        let saved = tool.invoke(args.clone()).await.unwrap();
+        assert_eq!(saved["duplicate"], false);
+        assert!(saved["memory"]["reviewed_at"].is_null());
+        assert!(
+            saved["note"].as_str().unwrap().contains("Needs review"),
+            "{saved}"
+        );
+
+        let again = tool.invoke(args).await.unwrap();
+        assert_eq!(again["duplicate"], true);
+        assert_eq!(again["memory"]["id"], saved["memory"]["id"]);
+        assert!(again["note"].as_str().unwrap().contains("already saved"));
+        assert_eq!(store.list_nodes(None, true, 10).unwrap().len(), 1);
+
+        let error = tool
+            .invoke(json!({ "content": "x".repeat(milim_memory::MAX_MEMORY_BODY_CHARS + 1) }))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("the limit is 8000"), "{error}");
     }
 }

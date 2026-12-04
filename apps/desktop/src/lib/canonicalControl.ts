@@ -869,14 +869,24 @@ export function mergeControlRunMessages(
  * holds the `epoch:seq` key of every item already present, so each page costs
  * O(page) rather than rescanning the whole timeline; a full sort only runs
  * when a page arrives out of order.
+ *
+ * A thread's epoch changes when its timeline is rewritten and `seq` restarts,
+ * so items from an earlier epoch no longer describe the thread. A page from a
+ * new epoch replaces them instead of interleaving with them by `seq`.
  */
 export function appendControlTimelineItems(
   items: ControlTimelineItemV1[],
   known: Set<string>,
   page: readonly ControlTimelineItemV1[],
+  pageEpoch: string | undefined = page[page.length - 1]?.epoch,
 ): void {
+  if (pageEpoch !== undefined && items.length > 0 && items[items.length - 1].epoch !== pageEpoch) {
+    items.length = 0;
+    known.clear();
+  }
   let ordered = true;
   for (const item of page) {
+    if (pageEpoch !== undefined && item.epoch !== pageEpoch) continue;
     const key = `${item.epoch}:${item.seq}`;
     if (known.has(key)) continue;
     known.add(key);
@@ -917,9 +927,14 @@ export async function pollControlRun(
   onItems: (items: ControlTimelineItemV1[]) => void,
 ): Promise<{ status: string; error?: string; providerError?: ProviderErrorInfo }> {
   let afterSeq: number | undefined;
+  let epoch: string | undefined;
   const items: ControlTimelineItemV1[] = [];
   const knownItemKeys = new Set<string>();
   let wake: (() => void) | null = null;
+  // An event that lands while a timeline fetch is in flight has no waiter to
+  // wake. It is remembered so the next wait returns at once instead of leaving
+  // a terminal `run_status` unseen until the fallback timer fires.
+  let wakePending = false;
   let socketAvailable = false;
   void streamControlEvents(signal, (event) => {
     if (
@@ -928,16 +943,29 @@ export async function pollControlRun(
       event.thread_id === threadId
     ) {
       socketAvailable = true;
-      wake?.();
+      if (wake) wake();
+      else wakePending = true;
     }
   });
   for (;;) {
     if (signal.aborted) return { status: "aborted" };
+    // Events before this point are covered by the fetch that starts now.
+    wakePending = false;
     const page = await getControlTimeline(
       threadId,
       afterSeq == null ? { tail: 500 } : { afterSeq },
     );
-    appendControlTimelineItems(items, knownItemKeys, page.items);
+    if (epoch !== undefined && page.epoch !== epoch) {
+      // The timeline was rewritten: the cursor belongs to the old epoch, so
+      // this page may skip items. Start over from the new epoch's tail.
+      epoch = page.epoch;
+      afterSeq = undefined;
+      items.length = 0;
+      knownItemKeys.clear();
+      continue;
+    }
+    epoch = page.epoch;
+    appendControlTimelineItems(items, knownItemKeys, page.items, page.epoch);
     afterSeq = page.last_seq ?? afterSeq;
     onItems(items);
     const terminal = lastRunStatusItem(items, runId);
@@ -966,7 +994,7 @@ export async function pollControlRun(
       if (document.visibilityState !== "hidden") {
         timer = window.setTimeout(finish, socketAvailable ? 1_500 : 500);
       }
-      if (signal.aborted) finish();
+      if (signal.aborted || wakePending) finish();
     });
   }
 }

@@ -455,3 +455,116 @@ async fn stream_without_finish_reason_is_a_retryable_cutoff() {
         "{err}"
     );
 }
+
+/// Serve one scripted JSON response per connection, in order.
+async fn spawn_pages(
+    pages: Vec<&'static str>,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<CapturedRequest>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        for body in pages {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if request_complete(&bytes) {
+                    break;
+                }
+            }
+            let _ = tx.send(parse_request(&bytes));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    (format!("http://{addr}/v1beta"), rx)
+}
+
+/// A prompt Gemini blocks comes back with `promptFeedback.blockReason` and
+/// no candidates. It is a final `content_filter` answer naming the reason,
+/// not a cut-off stream to send again.
+#[tokio::test]
+async fn blocked_prompts_report_content_filter_with_the_block_reason() {
+    let sse = concat!(
+        r#"data: {"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":{"promptTokenCount":21,"totalTokenCount":21}}"#,
+        "\n\n"
+    );
+    let (base, _captured) = spawn_once(sse, "text/event-stream").await;
+    let backend = GeminiBackend::new("gemini", base, None);
+    let out = backend
+        .complete(basic_req("gemini-2.5-flash"))
+        .await
+        .unwrap();
+    assert_eq!(out.finish_reason, "content_filter");
+    assert_eq!(
+        out.message.text_content(),
+        "Gemini blocked this prompt (block reason: PROHIBITED_CONTENT)."
+    );
+    assert_eq!(out.usage.prompt_tokens, 21);
+
+    // Prompt feedback that blocks nothing leaves a normal answer alone.
+    let sse = concat!(
+        r#"data: {"promptFeedback":{"safetyRatings":[]},"candidates":[{"content":{"parts":[{"text":"fine"}],"role":"model"},"finishReason":"STOP"}]}"#,
+        "\n\n"
+    );
+    let (base, _captured) = spawn_once(sse, "text/event-stream").await;
+    let backend = GeminiBackend::new("gemini", base, None);
+    let out = backend
+        .complete(basic_req("gemini-2.5-flash"))
+        .await
+        .unwrap();
+    assert_eq!(out.finish_reason, "stop");
+    assert_eq!(out.message.text_content(), "fine");
+}
+
+#[tokio::test]
+async fn a_tool_call_cut_off_by_the_output_limit_reports_length() {
+    let sse = concat!(
+        r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"a.txt"}}}],"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4,"totalTokenCount":16}}"#,
+        "\n\n"
+    );
+    let (base, _captured) = spawn_once(sse, "text/event-stream").await;
+    let backend = GeminiBackend::new("gemini", base, None);
+    let out = backend
+        .complete(basic_req("gemini-2.5-flash"))
+        .await
+        .unwrap();
+    assert_eq!(out.finish_reason, "length");
+    assert_eq!(out.message.tool_calls.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn lists_every_page_of_models() {
+    let (base, mut captured) = spawn_pages(vec![
+        r#"{"models":[{"name":"models/gemini-4-neon","inputTokenLimit":1048576,"outputTokenLimit":65536}],"nextPageToken":"page two/+="}"#,
+        r#"{"models":[{"name":"models/gemini-3.5-flash-lite","inputTokenLimit":1048576,"outputTokenLimit":65536}]}"#,
+    ])
+    .await;
+    let backend = GeminiBackend::new("gemini", base, Some("AIza-test".to_string()));
+
+    let models = backend.list_models().await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["gemini-4-neon", "gemini-3.5-flash-lite"]);
+    assert_eq!(captured.recv().await.unwrap().path, "/v1beta/models");
+    let second = captured.recv().await.unwrap();
+    assert_eq!(second.path, "/v1beta/models?pageToken=page+two%2F%2B%3D");
+    assert_eq!(
+        second.headers.get("x-goog-api-key").map(String::as_str),
+        Some("AIza-test")
+    );
+}

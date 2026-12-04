@@ -1,4 +1,9 @@
 import { useEffect, useId, useState } from "react";
+import {
+  approveRemoteContent,
+  isRemoteContentApproved,
+  mermaidSourceReferencesExternal,
+} from "../lib/markdownUrls";
 import { useTheme } from "../theme/store";
 import { Copy, Download, Image as ImageIcon } from "./icons";
 import { CodeBlock } from "./CodeBlock";
@@ -111,15 +116,28 @@ export function MermaidDiagram({ source }: { source: string }) {
   const theme = useTheme((state) => state.theme);
   const [view, setView] = useState<"diagram" | "code">("diagram");
   const [svg, setSvg] = useState("");
-  const [status, setStatus] = useState<"rendering" | "ready" | "error">("rendering");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // Mermaid fetches image nodes and CSS `url()` values while it renders, so a
+  // diagram that references anything external waits for the reader's request.
+  const approvalKey = `mermaid:${source}`;
+  const [approvedSource, setApprovedSource] = useState<string | null>(null);
+  const blocked = mermaidSourceReferencesExternal(source)
+    && approvedSource !== source
+    && !isRemoteContentApproved(approvalKey);
+  const [status, setStatus] = useState<"rendering" | "ready" | "error" | "blocked">(
+    blocked ? "blocked" : "rendering",
+  );
 
   useEffect(() => setView("diagram"), [source]);
   useEffect(() => {
     let active = true;
     setSvg("");
     setError("");
+    if (blocked) {
+      setStatus("blocked");
+      return;
+    }
     setStatus("rendering");
     void import("mermaid")
       .then(async ({ default: mermaid }) => {
@@ -162,7 +180,7 @@ export function MermaidDiagram({ source }: { source: string }) {
     return () => {
       active = false;
     };
-  }, [componentId, source, theme]);
+  }, [blocked, componentId, source, theme]);
 
   async function runAction(action: () => Promise<void> | void, success: string): Promise<void> {
     setNotice("");
@@ -267,6 +285,19 @@ export function MermaidDiagram({ source }: { source: string }) {
         <div className="mermaid-canvas" role="tabpanel" id={diagramPanelId} aria-labelledby={diagramTabId}>
           {status === "rendering" ? (
             <div className="mermaid-status" role="status">Rendering diagram...</div>
+          ) : status === "blocked" ? (
+            <div className="mermaid-status mermaid-blocked" data-testid="mermaid-blocked">
+              <p>This diagram references external resources, so it was not rendered automatically.</p>
+              <button
+                type="button"
+                onClick={() => {
+                  approveRemoteContent(approvalKey);
+                  setApprovedSource(source);
+                }}
+              >
+                Render diagram
+              </button>
+            </div>
           ) : (
             <div className="mermaid-svg" dangerouslySetInnerHTML={{ __html: svg }} />
           )}

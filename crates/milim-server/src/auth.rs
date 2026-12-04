@@ -1,7 +1,12 @@
-//! Bearer-token auth with loopback trust (Phase 1).
+//! Bearer-token auth for the local API.
 //!
-//! Phase 2 replaces the static key-set with milim's `msk-v1` access-key
-//! validation (secp256k1 ecrecover + whitelist/revocation).
+//! A request is authorized by a static API key or by a valid `msk-v1` access
+//! key (secp256k1 signature recovery against allowed issuers, with
+//! revocation). Loopback peers skip the check only while `trust_loopback` is
+//! set, which the desktop app and any server with configured auth turn off.
+//! With neither kind of key configured (the `milim serve` default) every
+//! request is allowed; browser pages are still held back by the `Origin`
+//! check in [`crate::host_guard`].
 
 use std::net::SocketAddr;
 

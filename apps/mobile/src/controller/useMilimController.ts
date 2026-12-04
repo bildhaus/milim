@@ -20,13 +20,23 @@ import {
   fetchTimeline,
   newCommandId,
   normalizeEndpoint,
+  revokeOwnDevice,
   sendCommand,
+  verifyHostEndpoint,
 } from '../control/client';
+import {
+  HostVerificationError,
+  expireVerifiedEndpoints,
+  forgetVerifiedEndpoints,
+  recordVerifiedEndpoint,
+  setHostVerificationEntropy,
+} from '../control/hostVerification';
 import {
   applyControlEvents,
   applyTimelinePage,
   controlEventInvalidatesBootstrap,
   emptyReplica,
+  mergeTimelinePage,
   type TimelineReplica,
 } from '../control/replica';
 import type {
@@ -46,6 +56,7 @@ import {friendlyConnectionError} from '../mobileUi';
 import {assertHostIdentity, parsePairingClaim} from '../pairing';
 import {
   listHosts,
+  randomHex,
   readDraft,
   readTimelineTail,
   removeHost as removeCachedHost,
@@ -63,6 +74,17 @@ import {createHotStore} from './hotStore';
 
 export type ConnectionStatus = 'offline' | 'connecting' | 'online' | 'incompatible';
 type PendingCommand = {hostId: string; command: ControlCommandV1};
+type TimelineRefreshMode = 'tail' | 'after' | 'before';
+
+// While connected, the desktop is asked to prove itself again this often. The
+// control socket has no heartbeat the app can observe, so this is also what
+// notices a connection that died without a close event.
+const HOST_LIVENESS_INTERVAL_MS = 20_000;
+const HOST_LIVENESS_MAX_MISSES = 2;
+
+// Hermes may not provide `crypto.getRandomValues`; SQLite's generator is the
+// OS-seeded random source the app already ships.
+setHostVerificationEntropy(() => randomHex(32));
 
 export type NearbyPairingStage = 'requesting' | 'waiting' | 'connecting';
 
@@ -135,7 +157,7 @@ export function useMilimController() {
   const timelineRef = useRef<TimelineReplica | null>(null);
   const bootstrapRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bootstrapRefreshPromise = useRef<Promise<ControlBootstrapV1 | null> | null>(null);
-  const timelineRefreshPromises = useRef<Partial<Record<'tail' | 'after' | 'before', Promise<void>>>>({});
+  const timelineRefreshPromises = useRef(new Map<string, Promise<void>>());
   const eventBuffer = useRef<ControlEventV1[]>([]);
   const eventFlushFrame = useRef<number | null>(null);
   const reconciliationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -173,30 +195,41 @@ export function useMilimController() {
     const savedCandidates = [host.lastSuccessfulUrl, ...host.candidates].filter(
       (value, index, all): value is string => Boolean(value) && all.indexOf(value) === index,
     );
-    let lastFailure: unknown = null;
-    for (const endpoint of savedCandidates) {
+    let failure: unknown = null;
+    const attempt = async (endpoint: string) => {
       try {
+        // The endpoint must prove it holds this phone's key before the key is
+        // sent to it. One that cannot is skipped without ever receiving it.
+        await verifyHostEndpoint(endpoint, host.hostId, key);
         const result = await fetchBootstrap(endpoint, key);
         assertHostIdentity(host.hostId, result.host_id);
         return {endpoint, result, key};
       } catch (error) {
-        lastFailure = error;
+        // An address that answered but failed verification explains the
+        // outage better than another address that merely did not answer.
+        const answered = (value: unknown) =>
+          value instanceof HostVerificationError && value.failure !== 'unreachable';
+        if (!answered(failure) || answered(error)) failure = error;
+        return null;
       }
+    };
+    for (const endpoint of savedCandidates) {
+      const connected = await attempt(endpoint);
+      if (connected) return connected;
     }
     const discovered = await discoverMilimHosts().catch(() => []);
+    // Only an advertisement naming this exact desktop is a candidate. The
+    // advertised ID is public, so it selects candidates but proves nothing.
     const candidates = discovered
-      .filter(item => !item.hostId || item.hostId === host.hostId)
-      .map(item => item.endpoint);
+      .filter(item => item.hostId === host.hostId)
+      .map(item => item.endpoint)
+      .filter((value, index, all) =>
+        all.indexOf(value) === index && !savedCandidates.includes(value));
     for (const endpoint of candidates) {
-      try {
-        const result = await fetchBootstrap(endpoint, key);
-        assertHostIdentity(host.hostId, result.host_id);
-        return {endpoint, result, key};
-      } catch (error) {
-        lastFailure = error;
-      }
+      const connected = await attempt(endpoint);
+      if (connected) return connected;
     }
-    throw lastFailure ?? new Error('milim desktop is unavailable.');
+    throw failure ?? new Error('milim desktop is unavailable.');
   }, []);
 
   const flushDraftPersistence = useCallback(async () => {
@@ -271,45 +304,56 @@ export function useMilimController() {
   }, []);
 
   const refreshTimeline = useCallback(
-    (mode: 'tail' | 'after' | 'before' = 'after'): Promise<void> => {
-      const existing = timelineRefreshPromises.current[mode];
+    (mode: TimelineRefreshMode = 'after'): Promise<void> => {
+      const host = activeHostRef.current;
+      const threadId = selectedThreadRef.current;
+      const endpoint = host?.lastSuccessfulUrl;
+      const key = credential.current;
+      if (!host || !endpoint || !key || !threadId) return Promise.resolve();
+      // One request per host, thread, and mode: a refresh already running for
+      // another thread must not stand in for this one.
+      const requestKey = `${host.hostId}\n${threadId}\n${mode}`;
+      const existing = timelineRefreshPromises.current.get(requestKey);
       if (existing) return existing;
+      // The replica as it is now. It can still belong to the previous thread
+      // for a moment after a switch, and it moves while a request is in flight.
+      const replica = () =>
+        timelineRef.current?.threadId === threadId
+          ? timelineRef.current
+          : emptyReplica(threadId);
+      const stillSelected = () =>
+        selectedThreadRef.current === threadId && activeHostRef.current?.hostId === host.hostId;
       const request = (async () => {
-        const host = activeHostRef.current;
-        const threadId = selectedThreadRef.current;
-        if (!host?.lastSuccessfulUrl || !credential.current || !threadId) return;
-        const current = timelineRef.current ?? emptyReplica(threadId);
-        if (mode === 'before' && current.firstSeq === null) return;
+        const started = replica();
+        if (mode === 'before' && started.firstSeq === null) return;
         const query = mode === 'before'
-          ? {beforeSeq: current.firstSeq!}
-          : mode === 'after' && current.lastSeq !== null
-            ? {afterSeq: current.lastSeq}
+          ? {beforeSeq: started.firstSeq!}
+          : mode === 'after' && started.lastSeq !== null
+            ? {afterSeq: started.lastSeq}
             : {tail: 150};
-        const page = await fetchTimeline(
-          host.lastSuccessfulUrl,
-          credential.current,
-          threadId,
-          query,
-        );
-        let next = applyTimelinePage(current, page, mode);
-        if (next.needsTailRefresh) {
-          const tail = await fetchTimeline(
-            host.lastSuccessfulUrl,
-            credential.current,
-            threadId,
-            {tail: 150},
-          );
-          next = applyTimelinePage(next, tail, 'tail');
+        const page = await fetchTimeline(endpoint, key, threadId, query);
+        if (!stillSelected()) return;
+        // Merge into the replica as it is after the wait, not the snapshot the
+        // request started from: live events applied meanwhile must survive.
+        const latest = replica();
+        let next = mergeTimelinePage(latest, page, mode);
+        if (mode !== 'tail' && latest.needsTailRefresh && !started.needsTailRefresh) {
+          // A gap reported while this page was in flight is not covered by it.
+          next = {...next, needsTailRefresh: true};
         }
-        if (selectedThreadRef.current !== threadId || activeHostRef.current?.hostId !== host.hostId) return;
+        if (next.needsTailRefresh) {
+          const tail = await fetchTimeline(endpoint, key, threadId, {tail: 150});
+          if (!stillSelected()) return;
+          next = mergeTimelinePage(replica(), tail, 'tail');
+        }
         timelineRef.current = next;
         hot.set({timeline: next});
         queueTimelineCache(host.hostId, next);
       })();
-      timelineRefreshPromises.current[mode] = request;
+      timelineRefreshPromises.current.set(requestKey, request);
       const release = () => {
-        if (timelineRefreshPromises.current[mode] === request) {
-          delete timelineRefreshPromises.current[mode];
+        if (timelineRefreshPromises.current.get(requestKey) === request) {
+          timelineRefreshPromises.current.delete(requestKey);
         }
       };
       void request.then(release, release);
@@ -346,12 +390,16 @@ export function useMilimController() {
     const host = activeHostRef.current;
     socket.current?.close();
     socket.current = null;
+    // A new connection attempt, a foreground return, or a host switch may
+    // follow a network change, so no earlier verification is carried over.
+    expireVerifiedEndpoints();
     setBootstrap(null);
     setStatus(host && appState === 'active' ? 'connecting' : 'offline');
     if (!host || appState !== 'active') return;
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let stableTimer: ReturnType<typeof setTimeout> | null = null;
+    let livenessTimer: ReturnType<typeof setInterval> | null = null;
     const scheduleReconnect = () => {
       if (cancelled || reconnectTimer || AppState.currentState !== 'active' || reconnectAttempt.current >= 6) return;
       const delay = Math.min(1_000 * 2 ** reconnectAttempt.current++, 30_000);
@@ -389,6 +437,18 @@ export function useMilimController() {
         );
         setStatus('online');
         setLastError(null);
+        let dropped = false;
+        const dropConnection = (reason: unknown) => {
+          if (dropped || cancelled || AppState.currentState !== 'active') return;
+          dropped = true;
+          if (stableTimer) clearTimeout(stableTimer);
+          if (livenessTimer) clearInterval(livenessTimer);
+          livenessTimer = null;
+          expireVerifiedEndpoints();
+          scheduleReconnect();
+          setStatus('offline');
+          setLastError(friendlyConnectionError([endpoint], reason));
+        };
         const connectedSocket = await connectControlSocket(
           endpoint,
           key,
@@ -404,17 +464,7 @@ export function useMilimController() {
               bootstrapRefreshTimer.current = setTimeout(() => void refreshBootstrap(), 250);
             }
           },
-          () => {
-            if (!cancelled && AppState.currentState === 'active') {
-              if (stableTimer) clearTimeout(stableTimer);
-              scheduleReconnect();
-              setStatus('offline');
-              setLastError(friendlyConnectionError(
-                [endpoint],
-                new Error('The connection closed unexpectedly.'),
-              ));
-            }
-          },
+          () => dropConnection(new Error('The connection closed unexpectedly.')),
         );
         if (cancelled) {
           connectedSocket.close();
@@ -422,6 +472,29 @@ export function useMilimController() {
         }
         socket.current = connectedSocket;
         stableTimer = setTimeout(() => { reconnectAttempt.current = 0; }, 30_000);
+        let misses = 0;
+        let probing = false;
+        const probe = async () => {
+          if (probing || dropped || cancelled || AppState.currentState !== 'active') return;
+          probing = true;
+          try {
+            await verifyHostEndpoint(endpoint, host.hostId, key);
+            misses = 0;
+          } catch (error) {
+            // One lost request is tolerated; a desktop that answers but no
+            // longer verifies is not.
+            const answered =
+              error instanceof HostVerificationError && error.failure !== 'unreachable';
+            misses += 1;
+            if (answered || misses >= HOST_LIVENESS_MAX_MISSES) {
+              dropConnection(error);
+              connectedSocket.close();
+            }
+          } finally {
+            probing = false;
+          }
+        };
+        livenessTimer = setInterval(() => void probe(), HOST_LIVENESS_INTERVAL_MS);
       })
       .catch(error => {
         if (!cancelled) {
@@ -437,6 +510,7 @@ export function useMilimController() {
       cancelled = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (stableTimer) clearTimeout(stableTimer);
+      if (livenessTimer) clearInterval(livenessTimer);
       socket.current?.close();
       socket.current = null;
       eventBuffer.current = [];
@@ -535,6 +609,8 @@ export function useMilimController() {
 
   const finishPairing = useCallback(
     async (endpoint: string, hostId: string, paired: {device_key: string}) => {
+      // This endpoint issued the key a moment ago, so it already holds it.
+      recordVerifiedEndpoint(endpoint, hostId, paired.device_key);
       const result = await fetchBootstrap(endpoint, paired.device_key);
       assertHostIdentity(hostId, result.host_id);
       if (!isProtocolCompatible(result.protocol)) {
@@ -678,10 +754,13 @@ export function useMilimController() {
     if (!activeHost) return;
     const oldId = activeHost.hostId;
     if (activeHost.lastSuccessfulUrl && credential.current) {
-      await fetch(`${activeHost.lastSuccessfulUrl}/mobile/device`, {
-        method: 'DELETE',
-        headers: {Authorization: `Bearer ${credential.current}`},
-      }).catch(() => undefined);
+      // Best effort, and only for a desktop that still verifies: the key is
+      // not sent to an address that cannot prove it is this host.
+      await revokeOwnDevice(activeHost.lastSuccessfulUrl, credential.current)
+        .catch(() => undefined);
+    }
+    for (const endpoint of [activeHost.lastSuccessfulUrl, ...activeHost.candidates]) {
+      if (endpoint) forgetVerifiedEndpoints(endpoint);
     }
     await removeDeviceCredential(oldId);
     await removeCachedHost(oldId);
@@ -763,6 +842,17 @@ export function useMilimController() {
         try {
           result = await sendCommand(endpoint, key, command);
         } catch (error) {
+          // The desktop failed verification before the command left the phone,
+          // so this attempt changed nothing: a new command was not accepted,
+          // and an earlier uncertain one is still uncertain.
+          if (error instanceof HostVerificationError) {
+            throw error.failure === 'unreachable'
+              ? new HostVerificationError(
+                'unreachable',
+                'The desktop is unreachable, so this was not sent. Check the connection and try again.',
+              )
+              : error;
+          }
           // An HTTP rejection is definitive. Transport/body failures may follow acceptance.
           if (!(error instanceof ControlHttpError) || error.status >= 500) {
             pendingCommandsRef.current[host.hostId] = {hostId: host.hostId, command};

@@ -679,7 +679,7 @@ export function PullRequestsManager({ onClose }: { onClose: () => void }) {
                     <div className="git-pr-markdown">
                       {details.body.trim() ? (
                         <Suspense fallback={<p>Loading...</p>}>
-                          <Markdown content={details.body} collapseArtifacts={false} allowHtml />
+                          <Markdown content={details.body} collapseArtifacts={false} allowHtml remoteImages="auto" />
                         </Suspense>
                       ) : (
                         <p>No description.</p>
@@ -813,7 +813,7 @@ export function PullRequestsManager({ onClose }: { onClose: () => void }) {
             </header>
             {review.body?.trim() && (
               <Suspense fallback={<p>Loading...</p>}>
-                <Markdown content={review.body} collapseArtifacts={false} allowHtml />
+                <Markdown content={review.body} collapseArtifacts={false} allowHtml remoteImages="auto" />
               </Suspense>
             )}
           </article>
@@ -828,7 +828,7 @@ export function PullRequestsManager({ onClose }: { onClose: () => void }) {
               <span>{item.createdAt ? new Date(item.createdAt).toLocaleString() : ""}</span>
             </header>
             <Suspense fallback={<p>Loading...</p>}>
-              <Markdown content={item.body} collapseArtifacts={false} allowHtml />
+              <Markdown content={item.body} collapseArtifacts={false} allowHtml remoteImages="auto" />
             </Suspense>
           </article>
         ))}

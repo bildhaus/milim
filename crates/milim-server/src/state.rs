@@ -133,6 +133,9 @@ pub struct AppState {
     /// One-shot user decisions for consequential streamed tool calls.
     pub tool_approvals: Arc<milim_agents::ToolApprovalBroker>,
     pub(crate) account_runtime_tools: Arc<Mutex<HashMap<String, AccountRuntimeToolSession>>>,
+    /// Per-run bearer tokens for Claude's Review approval MCP endpoint, keyed
+    /// by approval run id and removed when the run's stream ends.
+    pub(crate) claude_approval_tokens: Arc<Mutex<HashMap<String, String>>>,
     /// Optional MCP client hub: external MCP servers whose tools are merged
     /// into the agent's registry. Managed via `/mcp/servers`.
     pub mcp: Option<Arc<milim_mcp_client::McpHub>>,
@@ -179,6 +182,7 @@ impl AppState {
             workspace: Arc::new(RwLock::new(None)),
             tool_approvals: Arc::new(milim_agents::ToolApprovalBroker::default()),
             account_runtime_tools: Arc::new(Mutex::new(HashMap::new())),
+            claude_approval_tokens: Arc::new(Mutex::new(HashMap::new())),
             mcp: None,
             mcp_app_views: Arc::new(McpAppViewStore::default()),
             computer_use: Arc::new(AtomicBool::new(false)),

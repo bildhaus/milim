@@ -52,7 +52,8 @@ pub struct ServerConfiguration {
     pub gen_top_p: f32,
     /// CORS allow-list. Empty means "no browser origins allowed".
     pub allowed_origins: Vec<String>,
-    /// Optional outbound proxy for remote providers.
+    /// Reserved: an outbound proxy for remote providers. Nothing reads it
+    /// yet; provider requests use the system or environment proxy.
     pub global_proxy_url: Option<String>,
     /// Idle-residency policy for loaded models.
     pub model_idle_residency_policy: ModelIdleResidencyPolicy,

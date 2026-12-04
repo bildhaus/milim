@@ -253,9 +253,14 @@
 }
 .app-error-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px 14px;
   margin-top: 24px;
+}
+.app-error-reload:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 .app-error-reload {
   display: inline-flex;

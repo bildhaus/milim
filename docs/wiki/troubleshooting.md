@@ -11,7 +11,7 @@ updated: 2026-09-27
 
 Start with the current base URL and selected model. Most local issues are either a missing provider, a workspace folder that was never selected, or an optional runtime that is not running yet.
 
-Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim/logs`). milim retains `desktop.log` and one 5 MiB previous log, never uploads them automatically, and exposes the folder from **Settings → About & updates → Diagnostics** and the recovery screen.
+Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim/logs`). milim retains `desktop.log` and one 5 MiB previous log, never uploads them automatically, and exposes the folder from **Settings → About & updates → Diagnostics** and the recovery screen. The log records the desktop app's own events from info level up, warnings and errors from the embedded server and its libraries, and the message and location of a crash; credentials that appear in an error message are masked before the line is written.
 
 ## Diagnostic order
 
@@ -33,6 +33,7 @@ Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim
 | Run fails with "no longer fits this model's context window" | milim already compacted older context and retried once. Run `/compact`, start a fresh chat for the next task, or switch to a model with a larger context window. |
 | Codex, Claude, OpenCode, or Pi CLI not found | Launches from the Dock, Finder, or a desktop entry now also read your login shell's `PATH` (so nvm and fnm installs are found). Otherwise install with the command shown on that runtime's Providers page, or use **Locate binary...** to choose the executable. |
 | An approval no longer asks | A previous **Allow for this chat** rule matched. Remove it under Session controls > Tool approval, or clear all rules there. |
+| A read-only shell command asks anyway | It uses `$` expansion, an absolute path outside the workspace, `~`, `..`, or `git -C`, or the chat has exported environment variables; see [`shell`](desktop). Approve it, or rewrite it with paths relative to the workspace. |
 | Workspace tools are missing | Select a folder. Host filesystem, shell, and Git tools are removed until a workspace exists. |
 | Guarded approval cannot run shell | Switch to Open approval or use the Docker sandbox when command execution is appropriate. |
 | Sandbox run fails | Start Docker, check `MILIM_DOCKER_BIN`, and verify the daemon can run containers. |
@@ -42,10 +43,12 @@ Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim
 | URL preview controls stay disabled | Wait for the native child webview's real page-load-ready event. Only public HTTPS and loopback HTTP URLs are accepted; creation, navigation, and load errors appear in the inspector. |
 | Computer use is unavailable | Build with the `computer-use` feature and enable the `/computer` gate. |
 | MCP tools disappeared | Open **Tools → MCP Servers** (or search the command palette for "MCP") and check each server's status. Imported servers stay disabled and secret-looking env values become required placeholders; fill them and use Test connection before enabling. A **Reconnecting** server withholds its tools until it comes back; **Sign-in required** means an HTTP server needs **Sign in**. Tools that a server marks read-only still need approval, and Guarded mode hides them, unless that server's read-only hints are trusted. |
-| Privacy block error | The server detected PII before a remote send. Use Redact, Off, or a local runtime. |
+| Privacy block error | The server detected a credential or PII before a remote send; the error names the kinds found. Use Redact, Off, or a local runtime. |
 | Desktop port is busy | The embedded server falls back to a free loopback port and the UI asks Tauri for the actual API base URL. |
 | milim shows "milim could not start" | Startup could not open the local database, bind its loopback servers, or initialize the chat runtime. The alert names the failure; details are in the diagnostics log. Fix the reported cause, then relaunch. |
-| Desktop recovery screen appears | Open the local logs for the recorded failure, then restart milim from the same screen. Saved chats and settings remain on device. |
+| A database "was written by a newer version of milim" | An older milim was started on data that a newer one already upgraded (for example after rolling back an update). milim refuses to open it rather than risk damaging it; the message names the schema version found and the newest one this build supports. Install the newer version again, or restore a backup made with the older one. |
+| Request rejected with "request Origin is not allowed for this listener" | A browser page on another site called the local server. Serve the page from `localhost`, or add its origin to `allowedOrigins` in the server config. |
+| Desktop recovery screen appears | Open the local logs for the recorded failure. **New chat** or **Open a different chat** reloads the window on another chat without stopping running chats; **Restart milim** restarts the app and interrupts unfinished runs. Saved chats and settings remain on device. |
 
 ## Next reading path
 

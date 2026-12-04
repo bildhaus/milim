@@ -208,6 +208,91 @@ if (repoVersion !== packageJson.version) {
   );
 }
 
+// The release contract (docs/wiki/release.md): every version surface below is
+// identical to the root VERSION file. A stale one ships a build that reports
+// the wrong version, or fails a release or store workflow after the tag
+// exists. These checks only read; bump every surface together.
+{
+  const repoRoot = join(root, "..", "..");
+  const readRepo = (...parts) => readFileSync(join(repoRoot, ...parts), "utf8");
+  /** `[label, value]` for every place the version is written down. */
+  const surfaces = [];
+  const problems = [];
+
+  const workspaceToml = readRepo("Cargo.toml");
+  surfaces.push([
+    "Cargo.toml [workspace.package] version",
+    workspaceToml.match(/^\[workspace\.package\]\r?\n(?:(?!\[).*\r?\n)*?version = "([^"]+)"/m)?.[1],
+  ]);
+  surfaces.push(["apps/desktop/package.json version", packageJson.version]);
+  surfaces.push(["apps/desktop/src-tauri/Cargo.toml version", cargoVersion]);
+  surfaces.push(["apps/desktop/src-tauri/tauri.conf.json version", config.version]);
+  surfaces.push([
+    "apps/mobile/package.json version",
+    JSON.parse(readRepo("apps", "mobile", "package.json")).version,
+  ]);
+  surfaces.push([
+    "apps/mobile/android/app/build.gradle default version name",
+    readRepo("apps", "mobile", "android", "app", "build.gradle").match(
+      /^def milimVersionName = System\.getenv\("MILIM_MOBILE_VERSION"\) \?: "([^"]+)"/m,
+    )?.[1],
+  ]);
+
+  const marketingVersions = [
+    ...readRepo("apps", "mobile", "ios", "MilimMobile.xcodeproj", "project.pbxproj").matchAll(
+      /MARKETING_VERSION = "?([^";]+)"?;/g,
+    ),
+  ].map((match) => match[1]);
+  if (marketingVersions.length !== 2) {
+    problems.push(
+      `apps/mobile/ios/MilimMobile.xcodeproj/project.pbxproj must set MARKETING_VERSION exactly twice (found ${marketingVersions.length})`,
+    );
+  }
+  marketingVersions.forEach((value, index) =>
+    surfaces.push([`iOS project.pbxproj MARKETING_VERSION entry ${index + 1}`, value]),
+  );
+
+  // The workspace's own packages in a lockfile: named milim-*, with no
+  // `source` (registry and git dependencies have one).
+  const lockedMilimPackages = (lockfile) =>
+    lockfile
+      .split(/^\[\[package\]\]\r?$/m)
+      .slice(1)
+      .map((block) => ({
+        name: block.match(/^name = "([^"]+)"/m)?.[1],
+        version: block.match(/^version = "([^"]+)"/m)?.[1],
+        local: !/^source = /m.test(block),
+      }))
+      .filter((entry) => entry.local && /^milim(-|$)/.test(entry.name ?? ""));
+  for (const [label, parts, required] of [
+    ["Cargo.lock", ["Cargo.lock"], "milim-server"],
+    ["apps/desktop/src-tauri/Cargo.lock", ["apps", "desktop", "src-tauri", "Cargo.lock"], "milim-desktop"],
+  ]) {
+    const entries = lockedMilimPackages(readRepo(...parts));
+    if (!entries.some((entry) => entry.name === required)) {
+      problems.push(`${label} must have a ${required} package entry`);
+    }
+    for (const entry of entries) surfaces.push([`${label} package ${entry.name}`, entry.version]);
+  }
+
+  const releases = JSON.parse(readRepo("apps", "desktop", "src", "update", "releases.json"));
+  const [latestRelease] = Object.keys(releases);
+  surfaces.push(["apps/desktop/src/update/releases.json top entry", latestRelease]);
+  surfaces.push([
+    "apps/desktop/src/update/releases.json top entry's version field",
+    releases[latestRelease]?.version,
+  ]);
+
+  for (const [label, value] of surfaces) {
+    if (value !== repoVersion) {
+      problems.push(`${label} is ${value ?? "(missing)"}, but VERSION is ${repoVersion}`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(`Version surfaces must all match the root VERSION file:\n  ${problems.join("\n  ")}`);
+  }
+}
+
 const csp = config.app?.security?.csp ?? "";
 if (!csp.includes("img-src 'self' asset: http://asset.localhost data: blob: https: http://127.0.0.1:* http://localhost:* http://[::1]:*")) {
   throw new Error("Tauri CSP must allow HTTPS and localhost images");
