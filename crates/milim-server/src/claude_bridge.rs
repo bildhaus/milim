@@ -931,12 +931,17 @@ fn native_event_stream(
     }
 }
 
-struct ClaudeApprovalConfig {
+pub(crate) struct ClaudeApprovalConfig {
     path: PathBuf,
 }
 
 impl ClaudeApprovalConfig {
-    fn materialize(req: &ClaudeRunRequest) -> Result<Option<Self>> {
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn materialize(req: &ClaudeRunRequest) -> Result<Option<Self>> {
         let needs_approval = claude_interactive_tool_approval(req);
         if !needs_approval && req.milim_mcp.is_none() {
             return Ok(None);
@@ -968,9 +973,11 @@ impl ClaudeApprovalConfig {
             }
             servers.insert("milim_approval".into(), server);
         }
-        std::fs::write(
+        // The file carries this run's MCP bearer tokens, so it is created
+        // owner-only and never over an existing path.
+        milim_storage::create_private_file(
             &path,
-            serde_json::to_vec(&json!({ "mcpServers": servers }))?,
+            &serde_json::to_vec(&json!({ "mcpServers": servers }))?,
         )
         .map_err(|error| {
             Error::Other(format!(

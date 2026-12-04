@@ -8260,6 +8260,8 @@ async fn schedules_crud_and_fire_due() {
         )
         .unwrap();
     schedule.created_unix = 0;
+    // Epoch-relative fire times only line up in UTC.
+    schedule.timezone_mode = "utc".to_string();
     schedule.model = "test-model".to_string();
     store.upsert(&schedule).unwrap();
     let backend = MessageCaptureBackend::default();
@@ -8421,6 +8423,8 @@ async fn schedule_mark_failure_retries_an_idempotent_canonical_run() {
         .create("hourly", "0 0 * * * *", None, "must not run")
         .unwrap();
     schedule.created_unix = 0;
+    // Epoch-relative fire times only line up in UTC.
+    schedule.timezone_mode = "utc".to_string();
     schedule.model = "test-model".to_string();
     store.upsert(&schedule).unwrap();
     let blocker = Database::open(&db_path).unwrap();

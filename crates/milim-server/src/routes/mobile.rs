@@ -224,7 +224,9 @@ pub(crate) async fn mobile_companion_device_revoke_self(
             "invalid mobile companion device key".to_string(),
         ))
     })?;
-    let status = bridge.revoke_device(&device.id, now_unix());
+    let status = bridge
+        .revoke_device(&device.id, now_unix())
+        .map_err(revocation_not_saved)?;
     Ok(Json(json!({
         "revoked": true,
         "device_id": device.id,
@@ -242,7 +244,20 @@ pub(crate) async fn mobile_companion_device_revoke(
 ) -> Result<Response, ApiError> {
     authorize(&st, &headers, peer_addr(peer))?;
     let bridge = mobile_bridge(&st)?;
-    Ok(Json(bridge.revoke_device(&id, now_unix())).into_response())
+    let status = bridge
+        .revoke_device(&id, now_unix())
+        .map_err(revocation_not_saved)?;
+    Ok(Json(status).into_response())
+}
+
+/// The error for a revocation that took effect but could not be saved. The
+/// cause names host paths, so it stays in the host's log.
+fn revocation_not_saved(_cause: String) -> ApiError {
+    ApiError(Error::Other(
+        "The device is disconnected for now, but milim could not save that, so the device \
+         would be paired again after milim restarts. Revoke it again from the desktop app."
+            .to_string(),
+    ))
 }
 
 /// `POST /mobile/hello` - unauthenticated host verification. A paired phone

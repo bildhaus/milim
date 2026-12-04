@@ -4166,6 +4166,49 @@ impl UserDataStore {
         Ok(())
     }
 
+    /// Record the outcome of a command whose receipt was written before its
+    /// effect ran. Returns whether that receipt still existed.
+    pub fn control_finalize_command_receipt(
+        &self,
+        command_id: &str,
+        thread_id: Option<&str>,
+        result_json: &str,
+    ) -> Result<bool> {
+        let command_id = required_control_text(command_id, "command id")?;
+        validate_control_json(result_json, "command result")?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| Error::Other("user data DB lock poisoned".into()))?;
+        let changed = db
+            .conn()
+            .prepare_cached(
+                "UPDATE user_command_receipts SET thread_id = ?2, result_json = ?3
+                 WHERE command_id = ?1",
+            )
+            .map_err(sqlite)?
+            .execute(params![command_id, thread_id, result_json])
+            .map_err(sqlite)?;
+        Ok(changed > 0)
+    }
+
+    /// Forget a command's receipt so the same command id can run again.
+    /// Returns whether a receipt was removed.
+    pub fn control_delete_command_receipt(&self, command_id: &str) -> Result<bool> {
+        let command_id = required_control_text(command_id, "command id")?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| Error::Other("user data DB lock poisoned".into()))?;
+        let changed = db
+            .conn()
+            .prepare_cached("DELETE FROM user_command_receipts WHERE command_id = ?1")
+            .map_err(sqlite)?
+            .execute(params![command_id])
+            .map_err(sqlite)?;
+        Ok(changed > 0)
+    }
+
     /// Remove idempotency receipts created before `before_ms`. Returns the
     /// number of receipts removed.
     pub fn control_prune_command_receipts(&self, before_ms: i64) -> Result<usize> {
@@ -9083,6 +9126,48 @@ mod tests {
             "unexpected plan: {plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "unexpected sort: {plan}");
+    }
+
+    #[test]
+    fn command_receipts_are_finalized_or_forgotten() {
+        let store = UserDataStore::new(Database::open_in_memory().unwrap()).unwrap();
+        store
+            .control_put_command_receipt(&ControlCommandReceiptRecord {
+                command_id: "command-1".into(),
+                device_id: Some("device-1".into()),
+                thread_id: None,
+                command_kind: "thread.create".into(),
+                request_json: r#"{"kind":"thread.create"}"#.into(),
+                result_json: r#"{"status":"failed"}"#.into(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        assert!(store
+            .control_finalize_command_receipt(
+                "command-1",
+                Some("thread-1"),
+                r#"{"status":"applied"}"#
+            )
+            .unwrap());
+        let receipt = store.control_command_receipt("command-1").unwrap().unwrap();
+        assert_eq!(receipt.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(receipt.result_json, r#"{"status":"applied"}"#);
+        assert_eq!(receipt.request_json, r#"{"kind":"thread.create"}"#);
+        assert_eq!(receipt.device_id.as_deref(), Some("device-1"));
+        assert!(store
+            .control_finalize_command_receipt("command-1", None, "not json")
+            .is_err());
+        assert!(!store
+            .control_finalize_command_receipt("missing", None, "{}")
+            .unwrap());
+
+        assert!(store.control_delete_command_receipt("command-1").unwrap());
+        assert!(!store.control_delete_command_receipt("command-1").unwrap());
+        assert!(store
+            .control_command_receipt("command-1")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

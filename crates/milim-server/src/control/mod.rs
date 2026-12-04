@@ -5,6 +5,7 @@
 //! sequencing, command idempotency, queues, and live replication around them.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -40,9 +41,13 @@ mod turns;
 mod user_decisions;
 mod views;
 
+#[cfg(test)]
+pub(crate) use harness::canonical_harness_headers;
 pub(crate) use replay::{completion_request_from_value, completion_request_value};
 
 const CONTROL_EVENT_CAPACITY: usize = 1_024;
+/// How long shutdown waits for an aborted account-runtime drain to unwind.
+const HARNESS_ABORT_WAIT: Duration = Duration::from_secs(1);
 pub(crate) const MAX_LINKED_THREAD_WAIT_MS: u64 = 90_000;
 pub const MODEL_FAVORITES_SETTINGS_KEY: &str = "milim.settings";
 pub const MODEL_FAVORITES_EVENT_TYPE: &str = "model_favorites.updated";
@@ -154,6 +159,8 @@ pub struct RunManager {
     /// Account runtimes still exiting after their turn ended, keyed by thread
     /// id. The thread's next runtime turn waits for its predecessor.
     harness_drains: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Set while a background sweep for orphaned runs is waiting to run.
+    orphan_sweep_scheduled: AtomicBool,
     events: broadcast::Sender<ControlEventV1>,
 }
 
@@ -198,6 +205,7 @@ impl RunManager {
             turn_checkpoints: Mutex::new(HashMap::new()),
             turn_contexts: Mutex::new(HashMap::new()),
             harness_drains: Mutex::new(HashMap::new()),
+            orphan_sweep_scheduled: AtomicBool::new(false),
             events,
         });
         manager.backfill_message_timelines()?;
@@ -364,7 +372,12 @@ impl RunManager {
         tickets.remove(ticket)
     }
 
+    /// Stop every active run and wait up to `timeout` for the runs, and
+    /// the account runtimes still exiting behind them, to finish. A run
+    /// that does not finish in time is recorded as interrupted; a runtime
+    /// that does not exit in time is killed, so none outlives milim.
     pub async fn shutdown(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
         self.queue_interrupts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -391,8 +404,27 @@ impl RunManager {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        if tokio::time::timeout(timeout, wait).await.is_err() {
-            let _ = self.store.reconcile_control_startup();
+        if tokio::time::timeout_at(deadline, wait).await.is_err() {
+            if let Err(error) = self.store.reconcile_control_startup() {
+                tracing::error!(
+                    "runs still active at shutdown could not be recorded as interrupted; \
+                     the next start reconciles them: {error}"
+                );
+            }
+        }
+        let drains: Vec<_> = self
+            .harness_drains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, drain)| drain)
+            .collect();
+        for mut drain in drains {
+            if tokio::time::timeout_at(deadline, &mut drain).await.is_err() {
+                // Dropping the drained stream kills the runtime's process tree.
+                drain.abort();
+                let _ = tokio::time::timeout(HARNESS_ABORT_WAIT, drain).await;
+            }
         }
     }
 }

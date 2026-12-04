@@ -5,6 +5,7 @@
 //! runs each schedule's agent, and calls [`ScheduleStore::mark_ran`]. Cron math
 //! is deterministic and unit-tested independent of wall-clock.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Mutex;
 
@@ -20,6 +21,9 @@ use milim_storage::{Database, Migration};
 pub const MAX_SCHEDULE_ATTACHMENTS: usize = 12;
 pub const MAX_SCHEDULE_ATTACHMENT_BYTES: usize = 128 * 1024;
 pub const MAX_SCHEDULE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// How many times one occurrence is dispatched before the scheduler gives up
+/// on it and moves to the schedule's next occurrence.
+pub const MAX_DISPATCH_ATTEMPTS: u32 = 3;
 
 /// File context saved with a schedule and appended to the prompt on each fire.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,6 +89,8 @@ pub struct Schedule {
 pub struct DueSchedule {
     pub schedule: Schedule,
     pub scheduled_for: i64,
+    /// Dispatches of this occurrence that already failed in this process.
+    pub failed_attempts: u32,
 }
 
 /// Named payload for updating an existing schedule.
@@ -411,12 +417,19 @@ fn validate_run_context(privacy: &str, timezone_mode: &str) -> Result<()> {
 /// CRUD + due-selection over [`Schedule`] rows.
 pub struct ScheduleStore {
     db: Mutex<Database>,
+    /// Failed dispatches of the occurrence each schedule is waiting on, as
+    /// `(scheduled_for, attempts)` by schedule id. Kept in memory only: a
+    /// restart gives a failing occurrence a fresh set of attempts.
+    failed_dispatches: Mutex<HashMap<String, (i64, u32)>>,
 }
 
 impl ScheduleStore {
     pub fn new(db: Database) -> Result<Self> {
         db.migrate(SCHEDULE_MIGRATIONS)?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            failed_dispatches: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Create a schedule (validates the cron expression).
@@ -627,7 +640,29 @@ impl ScheduleStore {
         if rows == 0 {
             return Err(Error::Other(format!("schedule not found: {id}")));
         }
+        drop(db);
+        self.failed_dispatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
         Ok(())
+    }
+
+    /// Count one more failed dispatch of an occurrence and return how many
+    /// have failed so far. A caller that reaches [`MAX_DISPATCH_ATTEMPTS`]
+    /// should call [`ScheduleStore::mark_ran`] so the schedule moves on
+    /// instead of retrying the same occurrence forever.
+    pub fn record_failed_dispatch(&self, id: &str, scheduled_for: i64) -> u32 {
+        let mut failed = self
+            .failed_dispatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = failed.entry(id.to_string()).or_insert((scheduled_for, 0));
+        if entry.0 != scheduled_for {
+            *entry = (scheduled_for, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1
     }
 
     /// Enabled schedules whose next fire time (after their last run) is ≤ `now_unix`.
@@ -637,9 +672,17 @@ impl ScheduleStore {
             let after = s.last_run.unwrap_or(s.created_unix);
             if let Some(next) = cron_next_after_in_timezone(&s.cron, after, &s.timezone_mode)? {
                 if next <= now_unix {
+                    let failed_attempts = self
+                        .failed_dispatches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&s.id)
+                        .filter(|(scheduled_for, _)| *scheduled_for == next)
+                        .map_or(0, |(_, attempts)| *attempts);
                     due.push(DueSchedule {
                         schedule: s,
                         scheduled_for: next,
+                        failed_attempts,
                     });
                 }
             }
@@ -768,6 +811,9 @@ mod tests {
         let mut sched = s.create("hourly", "0 0 * * * *", None, "tick").unwrap();
         assert!(s.due(sched.created_unix).unwrap().is_empty());
         sched.created_unix = 0;
+        // Epoch-relative times only line up in UTC; west of it the local
+        // date falls in 1969, before the first year cron evaluates.
+        sched.timezone_mode = "utc".to_string();
         s.upsert(&sched).unwrap();
         // last_run None → after=0 → next fire 3600; now far in the future → due.
         let due = s.due(10_000).unwrap();
@@ -779,6 +825,37 @@ mod tests {
         s.mark_ran(&sched.id, 10_000).unwrap();
         let due_after = s.due(10_050).unwrap();
         assert!(due_after.is_empty());
+    }
+
+    #[test]
+    fn failed_dispatches_are_counted_per_occurrence_until_the_schedule_advances() {
+        let s = store();
+        let mut sched = s.create("hourly", "0 0 * * * *", None, "tick").unwrap();
+        sched.created_unix = 0;
+        // Epoch-relative times only line up in UTC.
+        sched.timezone_mode = "utc".to_string();
+        s.upsert(&sched).unwrap();
+        assert_eq!(s.due(10_000).unwrap()[0].failed_attempts, 0);
+
+        assert_eq!(s.record_failed_dispatch(&sched.id, 3600), 1);
+        assert_eq!(s.record_failed_dispatch(&sched.id, 3600), 2);
+        let due = s.due(10_000).unwrap();
+        assert_eq!(due[0].scheduled_for, 3600);
+        assert_eq!(due[0].failed_attempts, 2);
+        assert_eq!(
+            s.record_failed_dispatch(&sched.id, 3600),
+            MAX_DISPATCH_ATTEMPTS
+        );
+
+        // Giving up advances the schedule; the next occurrence starts clean.
+        s.mark_ran(&sched.id, 10_000).unwrap();
+        assert!(s.due(10_050).unwrap().is_empty());
+        let next = s.due(20_000).unwrap();
+        assert_eq!(next[0].scheduled_for, 10_800);
+        assert_eq!(next[0].failed_attempts, 0);
+        // A count left from another occurrence never carries over.
+        assert_eq!(s.record_failed_dispatch(&sched.id, 3600), 1);
+        assert_eq!(s.record_failed_dispatch(&sched.id, 10_800), 1);
     }
 
     #[test]

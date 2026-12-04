@@ -620,3 +620,273 @@ async fn regenerate_replaces_only_the_last_reply_and_keeps_a_compaction_checkpoi
     assert_eq!(replies.len(), 1, "the old reply was replaced: {messages:?}");
     assert_eq!(replies[0]["runId"], second_run);
 }
+
+/// A manager over a file-backed store, with a second connection to the same
+/// database that tests use to make chosen writes fail.
+struct FaultyStore {
+    manager: Arc<RunManager>,
+    state: AppState,
+    injector: Database,
+    path: std::path::PathBuf,
+}
+
+impl FaultyStore {
+    async fn with_thread() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("milim-lifecycle-fault-{}.db", Uuid::new_v4()));
+        let store = Arc::new(UserDataStore::new(Database::open(&path).unwrap()).unwrap());
+        let manager = RunManager::new(store, "Fault fixture").unwrap();
+        let state = AppState::new(Arc::new(TestBackend::new()), ServerConfiguration::default())
+            .with_control(manager.clone());
+        create_thread(&manager, &state).await;
+        let injector = Database::open(&path).unwrap();
+        Self {
+            manager,
+            state,
+            injector,
+            path,
+        }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.injector.conn().execute_batch(sql).unwrap();
+    }
+
+    fn remaining_faults(&self) -> i64 {
+        self.injector
+            .conn()
+            .query_row("SELECT remaining FROM fault_budget", [], |row| row.get(0))
+            .unwrap()
+    }
+}
+
+impl Drop for FaultyStore {
+    fn drop(&mut self) {
+        for extension in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(self.path.with_extension(extension));
+        }
+    }
+}
+
+fn run_statuses(manager: &RunManager, run_id: &str) -> Vec<String> {
+    timeline(manager)
+        .into_iter()
+        .filter(|item| item.item_type == "run_status" && item.data["run_id"] == run_id)
+        .filter_map(|item| item.data["status"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_write_that_fails_once_is_retried() {
+    let fixture = FaultyStore::with_thread().await;
+    let (manager, state) = (&fixture.manager, &fixture.state);
+    fixture.sql(
+        "CREATE TABLE fault_budget (remaining INTEGER NOT NULL);
+         INSERT INTO fault_budget VALUES (1);
+         CREATE TRIGGER fail_terminal_write BEFORE UPDATE ON user_runs
+         WHEN NEW.completed_at_ms IS NOT NULL AND (SELECT remaining FROM fault_budget) > 0
+         BEGIN
+           UPDATE fault_budget SET remaining = remaining - 1;
+           SELECT RAISE(FAIL, 'injected terminal write failure');
+         END;",
+    );
+    let sent = manager
+        .command(state.clone(), None, send("send-once", "hello"))
+        .await
+        .unwrap();
+    let run_id = sent.run_id.unwrap();
+    wait_until(|| !is_active(manager, &run_id)).await;
+
+    assert_eq!(fixture.remaining_faults(), 0, "the write did fail once");
+    let run = manager.store.control_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, "completed");
+    assert!(run.completed_at_ms.is_some());
+    assert!(manager.store.control_runs(true).unwrap().is_empty());
+    assert_eq!(run_statuses(manager, &run_id), ["completed"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_whose_terminal_write_keeps_failing_is_closed_by_the_sweep() {
+    let fixture = FaultyStore::with_thread().await;
+    let (manager, state) = (&fixture.manager, &fixture.state);
+    fixture.sql(
+        "CREATE TRIGGER fail_terminal_write BEFORE UPDATE ON user_runs
+         WHEN NEW.completed_at_ms IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected terminal write failure'); END;",
+    );
+    let sent = manager
+        .command(state.clone(), None, send("send-stuck", "hello"))
+        .await
+        .unwrap();
+    let run_id = sent.run_id.unwrap();
+    wait_until(|| !is_active(manager, &run_id)).await;
+
+    // The thread is free, but the store still lists its run as working.
+    let stuck = manager.store.control_runs(true).unwrap();
+    assert_eq!(stuck.len(), 1);
+    assert_eq!(stuck[0].id, run_id);
+    // While the store keeps failing, the sweep reports it and changes nothing.
+    assert!(manager.reconcile_orphaned_runs(state).await.is_err());
+    assert_eq!(manager.store.control_runs(true).unwrap().len(), 1);
+
+    fixture.sql("DROP TRIGGER fail_terminal_write;");
+    let mut events = manager.subscribe();
+    assert_eq!(manager.reconcile_orphaned_runs(state).await.unwrap(), 1);
+    let run = manager.store.control_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, "interrupted");
+    assert!(run.completed_at_ms.is_some());
+    let error: Value = serde_json::from_str(run.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(error["code"], super::turns::ORPHANED_RUN_ERROR_CODE);
+    assert_eq!(run_statuses(manager, &run_id), ["interrupted"]);
+    let mut announced = false;
+    while let Ok(event) = events.try_recv() {
+        announced |= event.event_type == "run.updated"
+            && event.data["run_id"] == run_id
+            && event.data["status"] == "interrupted";
+    }
+    assert!(announced, "clients are told the run ended");
+    assert_eq!(manager.reconcile_orphaned_runs(state).await.unwrap(), 0);
+
+    // The thread takes its next turn as usual.
+    let next = manager
+        .command(state.clone(), None, send("send-next", "again"))
+        .await
+        .unwrap();
+    let next_run = next.run_id.unwrap();
+    wait_until(|| !is_active(manager, &next_run)).await;
+    assert_eq!(
+        manager
+            .store
+            .control_run(&next_run)
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_sweep_leaves_a_running_run_alone() {
+    let (manager, state) = manager_and_state();
+    create_thread(&manager, &state).await;
+    let sent = manager
+        .command(state.clone(), None, send("send-long", &long_text()))
+        .await
+        .unwrap();
+    let run_id = sent.run_id.unwrap();
+    assert!(is_active(&manager, &run_id));
+    assert_eq!(manager.reconcile_orphaned_runs(&state).await.unwrap(), 0);
+    assert!(is_active(&manager, &run_id));
+    assert!(manager
+        .store
+        .control_run(&run_id)
+        .unwrap()
+        .unwrap()
+        .completed_at_ms
+        .is_none());
+    manager
+        .command(
+            state.clone(),
+            None,
+            command("stop-long", ControlCommandKindV1::TurnStop, Value::Null),
+        )
+        .await
+        .unwrap();
+    wait_until(|| !is_active(&manager, &run_id)).await;
+    assert_eq!(
+        manager.store.control_run(&run_id).unwrap().unwrap().status,
+        "cancelled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_that_fails_to_launch_reports_its_end_and_returns_its_mail() {
+    let fixture = FaultyStore::with_thread().await;
+    let (manager, state) = (&fixture.manager, &fixture.state);
+    // A linked thread's reply is waiting for this thread's next turn.
+    let now = now_ms();
+    manager
+        .store
+        .control_put_mailbox(&milim_storage::ControlMailboxRecord {
+            id: "exchange-1".into(),
+            origin_thread_id: THREAD.into(),
+            target_thread_id: THREAD.into(),
+            origin_run_id: None,
+            target_run_id: None,
+            status: "replied".into(),
+            request_json: json!({ "content": "question" }).to_string(),
+            reply_json: Some(json!({ "target_title": "Other", "content": "answer" }).to_string()),
+            created_at_ms: now,
+            updated_at_ms: now,
+            consumed_at_ms: None,
+            projected_at_ms: Some(now),
+        })
+        .unwrap();
+    // The run record is written, then the launch fails.
+    fixture.sql(
+        "CREATE TRIGGER fail_run_journal BEFORE INSERT ON user_run_events
+         BEGIN SELECT RAISE(ABORT, 'injected journal failure'); END;",
+    );
+    let failed = manager
+        .command(state.clone(), None, send("send-unlaunched", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(failed.status, ControlCommandStatusV1::Failed, "{failed:?}");
+    assert!(manager.active.lock().unwrap().is_empty());
+
+    let runs = manager.store.control_runs(false).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].completed_at_ms.is_some());
+    assert_eq!(run_statuses(manager, &runs[0].id), ["failed"]);
+    let exchange = manager
+        .store
+        .control_mailbox("exchange-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exchange.consumed_at_ms, None, "the reply was handed back");
+
+    // The turn that does start receives the reply.
+    fixture.sql("DROP TRIGGER fail_run_journal;");
+    let sent = manager
+        .command(state.clone(), None, send("send-launched", "hello"))
+        .await
+        .unwrap();
+    let run_id = sent.run_id.unwrap();
+    let run = manager.store.control_run(&run_id).unwrap().unwrap();
+    let accepted: AcceptedTurnV1 = serde_json::from_str(&run.request_json).unwrap();
+    assert_eq!(accepted.config.claimed_mailbox_ids, ["exchange-1"]);
+    wait_until(|| !is_active(manager, &run_id)).await;
+}
+
+#[tokio::test]
+async fn shutdown_ends_an_account_runtime_that_is_still_exiting() {
+    struct Runtime(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let (manager, _state) = manager_and_state();
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runtime = Runtime(ended.clone());
+    // A runtime whose cleanup never finishes on its own.
+    let drain = tokio::spawn(async move {
+        let _runtime = runtime;
+        std::future::pending::<()>().await;
+    });
+    manager
+        .harness_drains
+        .lock()
+        .unwrap()
+        .insert(THREAD.into(), drain);
+
+    manager.shutdown(Duration::from_millis(30)).await;
+
+    assert!(
+        ended.load(std::sync::atomic::Ordering::SeqCst),
+        "the runtime was dropped, which kills its process tree"
+    );
+    assert!(manager.harness_drains.lock().unwrap().is_empty());
+}

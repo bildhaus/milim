@@ -393,13 +393,26 @@ impl MobileCompanionBridge {
         Ok(response)
     }
 
-    pub fn revoke_device(&self, id: &str, now: u64) -> MobileCompanionStatus {
+    /// Revoke a paired device. Its key stops working at once, whatever
+    /// this returns.
+    ///
+    /// An error means the revocation could not be saved: the saved state
+    /// still lists the device, so its key would work again after a restart.
+    /// Revoking the same device again retries the save.
+    pub fn revoke_device(&self, id: &str, now: u64) -> Result<MobileCompanionStatus, String> {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         inner.devices.retain(|device| device.id != id);
         inner.expire_pairing(now);
         inner.expire_pairing_requests(now);
-        self.persist_inner(&inner);
-        inner.status()
+        if let Err(err) = self.try_persist_inner(&inner) {
+            tracing::error!(
+                target: "milim_desktop::server",
+                device_id = id,
+                "mobile device revocation could not be saved: {err}"
+            );
+            return Err(err);
+        }
+        Ok(inner.status())
     }
 
     pub fn authenticate_device(&self, key: &str, now: u64) -> Option<MobileDeviceInfo> {
@@ -434,19 +447,23 @@ impl MobileCompanionBridge {
     }
 
     fn persist_inner(&self, inner: &MobileCompanionInner) {
-        let Some(path) = self.persistence_path.as_deref() else {
-            return;
-        };
-        if let Err(err) = write_mobile_companion_persistence(
-            path,
-            &inner.persisted(),
-            self.persistence_encryption.as_ref(),
-        ) {
+        if let Err(err) = self.try_persist_inner(inner) {
             tracing::warn!(
                 target: "milim_desktop::server",
                 "mobile companion persistence write failed: {err}"
             );
         }
+    }
+
+    fn try_persist_inner(&self, inner: &MobileCompanionInner) -> Result<(), String> {
+        let Some(path) = self.persistence_path.as_deref() else {
+            return Ok(());
+        };
+        write_mobile_companion_persistence(
+            path,
+            &inner.persisted(),
+            self.persistence_encryption.as_ref(),
+        )
     }
 }
 
@@ -869,7 +886,7 @@ mod tests {
         assert!(disabled
             .authenticate_device(&paired.device_key, 11)
             .is_some());
-        disabled.revoke_device(&paired.device_id, 12);
+        disabled.revoke_device(&paired.device_id, 12).unwrap();
 
         let revoked = MobileCompanionBridge::persistent(path.clone());
         assert!(revoked.status(13).devices.is_empty());
@@ -1016,7 +1033,7 @@ mod tests {
         );
         assert_eq!(replay.unwrap_err(), "pairing session expired or missing");
 
-        host_a.revoke_device(&paired_a.device_id, 7);
+        host_a.revoke_device(&paired_a.device_id, 7).unwrap();
         assert!(host_a
             .authenticate_device(&paired_a.device_key, 8)
             .is_none());
@@ -1147,6 +1164,53 @@ mod tests {
                 6 + PAIRING_REQUEST_TTL_SECS,
             )
             .is_err());
+    }
+
+    #[test]
+    fn revocation_that_cannot_be_saved_is_reported_and_can_be_retried() {
+        let path = unique_persistence_path("milim-mobile-revoke-unsaved");
+        let bridge = MobileCompanionBridge::persistent(path.clone());
+        bridge.set_enabled(true, 1);
+        let pairing = bridge.start_pairing(2).unwrap();
+        let secret = pairing.path.split("secret=").nth(1).unwrap().to_string();
+        let paired = bridge
+            .pair_device(
+                MobilePairRequest {
+                    pair_id: pairing.id,
+                    secret,
+                    device_name: Some("Lost phone".to_string()),
+                },
+                3,
+                None,
+            )
+            .unwrap();
+
+        // Saving writes a temporary file first; a directory in its place
+        // makes every save fail and leaves the saved state as it was.
+        let blocker = path.with_extension("json.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        let error = bridge.revoke_device(&paired.device_id, 4).unwrap_err();
+        assert!(error.contains("failed to write"), "{error}");
+        assert!(
+            bridge.authenticate_device(&paired.device_key, 5).is_none(),
+            "the device is still cut off for this session"
+        );
+        assert!(
+            MobileCompanionBridge::persistent(path.clone())
+                .authenticate_device(&paired.device_key, 6)
+                .is_some(),
+            "the saved state still pairs the device, which is why the caller must be told"
+        );
+
+        // Revoking again saves it, even though the device is already gone
+        // from memory.
+        fs::remove_dir(&blocker).unwrap();
+        let status = bridge.revoke_device(&paired.device_id, 7).unwrap();
+        assert!(status.devices.is_empty());
+        assert!(MobileCompanionBridge::persistent(path.clone())
+            .authenticate_device(&paired.device_key, 8)
+            .is_none());
+        let _ = fs::remove_file(path);
     }
 }
 

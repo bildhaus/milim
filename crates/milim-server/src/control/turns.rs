@@ -1,7 +1,9 @@
 //! Turn lifecycle: acceptance, steering, regeneration, the server-owned run
 //! task, completion, and stop.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use milim_control_contract::{
     ControlAttachmentV1, ControlCommandKindV1, ControlCommandResultV1, ControlCommandStatusV1,
@@ -166,19 +168,8 @@ impl RunManager {
             });
         }
         let run_id = self.start_turn(state, thread_id.clone(), accepted)?;
-        let run = self
-            .store
-            .control_run(&run_id)?
-            .map(run_snapshot)
-            .transpose()?;
-        let run_capabilities = run.as_ref().map(|run| run.capabilities.clone());
-        let native_session_id = run
-            .as_ref()
-            .and_then(|run| run.config.native_session_id.clone());
-        let revision = self
-            .store
-            .control_thread(&thread_id)?
-            .map(|value| value.revision);
+        let (run_capabilities, native_session_id, revision) =
+            self.launched_run_details(&thread_id, &run_id);
         Ok(ControlCommandResultV1 {
             command_id: command.command_id.clone(),
             status: ControlCommandStatusV1::Accepted,
@@ -193,6 +184,39 @@ impl RunManager {
                 "native_session_id": native_session_id,
             }),
         })
+    }
+
+    /// What an accepted-turn result reports about the run it just launched:
+    /// its capabilities, native session, and the thread revision. The run is
+    /// already going, so a failed read here leaves a detail empty instead of
+    /// failing the command; a failed command would invite a retry that sends
+    /// the same turn twice.
+    fn launched_run_details(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> (
+        Option<milim_control_contract::RunCapabilitiesV1>,
+        Option<String>,
+        Option<u64>,
+    ) {
+        let run = self
+            .store
+            .control_run(run_id)
+            .ok()
+            .flatten()
+            .and_then(|run| run_snapshot(run).ok());
+        let revision = self
+            .store
+            .control_thread(thread_id)
+            .ok()
+            .flatten()
+            .map(|thread| thread.revision);
+        (
+            run.as_ref().map(|run| run.capabilities.clone()),
+            run.and_then(|run| run.config.native_session_id),
+            revision,
+        )
     }
 
     pub(super) fn steer_turn(
@@ -409,23 +433,13 @@ impl RunManager {
             unattended: false,
         };
         let run_id = self.start_turn(state, thread_id.clone(), accepted)?;
-        let run = self
-            .store
-            .control_run(&run_id)?
-            .map(run_snapshot)
-            .transpose()?;
-        let run_capabilities = run.as_ref().map(|run| run.capabilities.clone());
-        let native_session_id = run
-            .as_ref()
-            .and_then(|run| run.config.native_session_id.clone());
+        let (run_capabilities, native_session_id, revision) =
+            self.launched_run_details(&thread_id, &run_id);
         Ok(ControlCommandResultV1 {
             command_id: command.command_id.clone(),
             status: ControlCommandStatusV1::Accepted,
             thread_id: Some(thread_id.clone()),
-            revision: self
-                .store
-                .control_thread(&thread_id)?
-                .map(|thread| thread.revision),
+            revision,
             run_id: Some(run_id),
             queue_id: None,
             confirmation_token: None,
@@ -546,17 +560,25 @@ impl RunManager {
                 },
             );
         }
-        if let Err(error) =
-            self.launch_turn(state, thread_id.clone(), run_id.clone(), accepted, stop_rx)
-        {
-            self.abandon_unlaunched_run(&thread_id, &run_id, &error);
+        let mut claimed_mail = Vec::new();
+        if let Err(error) = self.launch_turn(
+            state,
+            thread_id.clone(),
+            run_id.clone(),
+            accepted,
+            stop_rx,
+            &mut claimed_mail,
+        ) {
+            self.abandon_unlaunched_run(&thread_id, &run_id, &claimed_mail, &error);
             return Err(error);
         }
         Ok(run_id)
     }
 
     /// Record an accepted run and spawn its task. The caller has already
-    /// reserved the thread's active slot for `run_id`.
+    /// reserved the thread's active slot for `run_id`. The linked-thread
+    /// replies the run claims are left in `claimed_mail`, so a caller whose
+    /// launch fails can hand them back.
     fn launch_turn(
         self: &Arc<Self>,
         state: AppState,
@@ -564,8 +586,9 @@ impl RunManager {
         run_id: String,
         mut accepted: AcceptedTurnV1,
         stop_rx: watch::Receiver<bool>,
+        claimed_mail: &mut Vec<milim_storage::ControlMailboxRecord>,
     ) -> Result<()> {
-        let claimed_mail = self
+        *claimed_mail = self
             .store
             .control_claim_mailbox_replies(&thread_id, &run_id, 20)?;
         accepted.config.claimed_mailbox_ids =
@@ -626,7 +649,7 @@ impl RunManager {
                 );
             }
         }
-        for exchange in &claimed_mail {
+        for exchange in claimed_mail.iter() {
             let _ = self.persist_and_emit(
                 &thread_id,
                 Some(&run_id),
@@ -697,18 +720,70 @@ impl RunManager {
     }
 
     /// Undo a run whose task never started, so it neither keeps the thread
-    /// busy nor stays listed as an active run.
-    fn abandon_unlaunched_run(&self, thread_id: &str, run_id: &str, error: &Error) {
+    /// busy, stays listed as an active run, nor keeps the linked-thread
+    /// replies it claimed from the turn that does run next.
+    fn abandon_unlaunched_run(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        claimed_mail: &[milim_storage::ControlMailboxRecord],
+        error: &Error,
+    ) {
         self.release_active_run(thread_id, run_id);
-        if let Ok(Some(mut run)) = self.store.control_run(run_id) {
-            if run.completed_at_ms.is_none() {
-                run.status = "failed".into();
-                run.updated_at_ms = now_ms();
-                run.completed_at_ms = Some(run.updated_at_ms);
-                run.error_json =
-                    Some(milim_core::provider_error::run_error_value(error).to_string());
-                let _ = self.store.control_put_run(&run);
+        for exchange in claimed_mail {
+            let mut released = exchange.clone();
+            released.consumed_at_ms = None;
+            if let Err(error) = self.store.control_put_mailbox(&released) {
+                tracing::error!(
+                    thread_id,
+                    run_id,
+                    exchange_id = %exchange.id,
+                    "a linked-thread reply claimed by a run that never started could not be \
+                     released: {error}"
+                );
             }
+        }
+        let run = match self.store.control_run(run_id) {
+            Ok(run) => run,
+            Err(store_error) => {
+                // The orphan sweep finishes a record this could not reach.
+                tracing::error!(
+                    thread_id,
+                    run_id,
+                    "a run that never started could not be read to mark it failed: {store_error}"
+                );
+                return;
+            }
+        };
+        let Some(mut run) = run.filter(|run| run.completed_at_ms.is_none()) else {
+            return;
+        };
+        let error = milim_core::provider_error::run_error_value(error);
+        run.status = "failed".into();
+        run.updated_at_ms = now_ms();
+        run.completed_at_ms = Some(run.updated_at_ms);
+        run.error_json = Some(error.to_string());
+        if let Err(store_error) = self.store.control_put_run(&run) {
+            tracing::error!(
+                thread_id,
+                run_id,
+                "a run that never started could not be marked failed; it stays listed as \
+                 active until it is reconciled: {store_error}"
+            );
+            return;
+        }
+        if let Err(store_error) = self.persist_and_emit(
+            thread_id,
+            Some(run_id),
+            "run_status",
+            json!({ "run_id": run_id, "status": "failed", "error": error }),
+        ) {
+            tracing::error!(
+                thread_id,
+                run_id,
+                "the failure of a run that never started could not be added to its \
+                 timeline: {store_error}"
+            );
         }
     }
 
@@ -829,40 +904,33 @@ impl RunManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(run_id);
-        // A guard finishing after a panic must not overwrite a status the
-        // run already recorded.
-        let run = self.store.control_run(run_id).ok().flatten();
-        let status = match &run {
-            Some(run) if run.completed_at_ms.is_some() => run.status.clone(),
-            _ => status.to_string(),
-        };
-        let _ = self.cancel_run_approvals(&state, thread_id, run_id, &status);
-        if let Some(mut run) = run.filter(|run| run.completed_at_ms.is_none()) {
-            run.status = status.clone();
-            run.updated_at_ms = now_ms();
-            run.completed_at_ms = Some(run.updated_at_ms);
-            run.error_json = error.as_ref().map(Value::to_string);
-            let _ = self.store.control_put_run(&run);
-            let _ = self.persist_and_emit(
-                thread_id,
-                Some(run_id),
-                "run_status",
-                json!({ "run_id": run_id, "status": status, "error": error }),
-            );
-            if status != "completed" {
-                let failure = error
-                    .as_ref()
-                    .and_then(|value| value.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(if status == "cancelled" {
-                        "The linked thread run was cancelled."
-                    } else {
-                        "The linked thread run failed."
-                    });
-                let _ = self.complete_mailbox_exchange(run_id, None, Some(failure));
+        let status = match self
+            .record_run_terminal(&state, thread_id, run_id, status, error.as_ref())
+            .await
+        {
+            Ok(recorded) => recorded,
+            Err(store_error) => {
+                // The thread is released regardless, so the store now lists
+                // a run that no task owns. The sweep closes it.
+                tracing::error!(
+                    thread_id,
+                    run_id,
+                    status,
+                    "a finished run's status could not be recorded after \
+                     {TERMINAL_WRITE_ATTEMPTS} attempts; it stays listed as active until it is \
+                     reconciled: {store_error}"
+                );
+                self.schedule_orphan_sweep(state.clone());
+                status.to_string()
             }
+        };
+        if let Err(store_error) = self.store.control_retarget_pending_steers(run_id) {
+            tracing::error!(
+                thread_id,
+                run_id,
+                "steers left by a finished run could not be queued as follow-ups: {store_error}"
+            );
         }
-        let _ = self.store.control_retarget_pending_steers(run_id);
         if !self.release_active_run(thread_id, run_id) {
             return;
         }
@@ -888,6 +956,203 @@ impl RunManager {
         } else if drain {
             self.drain_queue(state, thread_id.to_string());
         }
+    }
+
+    /// Write a run's terminal record and what follows from it: its pending
+    /// approvals closed, a `run_status` timeline item, and its linked-thread
+    /// exchange failed unless the run completed. Returns the status on
+    /// record, which is an earlier one when the run had already finished.
+    ///
+    /// The caller holds the thread lock. An error means the run record
+    /// itself could not be read or written, after retries; failures of the
+    /// follow-up writes are logged.
+    async fn record_run_terminal(
+        &self,
+        state: &AppState,
+        thread_id: &str,
+        run_id: &str,
+        status: &str,
+        error: Option<&Value>,
+    ) -> Result<String> {
+        let run = match retry_store(|| self.store.control_run(run_id)).await {
+            Ok(run) => run,
+            Err(store_error) => {
+                // Whatever the record says, the run's runtime is gone.
+                let _ = self.cancel_run_approvals(state, thread_id, run_id, status);
+                return Err(store_error);
+            }
+        };
+        // A guard finishing after a panic must not overwrite a status the
+        // run already recorded.
+        let status = match &run {
+            Some(run) if run.completed_at_ms.is_some() => run.status.clone(),
+            _ => status.to_string(),
+        };
+        if let Err(store_error) = self.cancel_run_approvals(state, thread_id, run_id, &status) {
+            tracing::error!(
+                thread_id,
+                run_id,
+                "approvals left by a finished run could not be closed: {store_error}"
+            );
+        }
+        let Some(mut run) = run.filter(|run| run.completed_at_ms.is_none()) else {
+            return Ok(status);
+        };
+        run.status = status.clone();
+        run.updated_at_ms = now_ms();
+        run.completed_at_ms = Some(run.updated_at_ms);
+        run.error_json = error.map(Value::to_string);
+        retry_store(|| self.store.control_put_run(&run)).await?;
+        if let Err(store_error) = retry_store(|| {
+            self.persist_and_emit(
+                thread_id,
+                Some(run_id),
+                "run_status",
+                json!({ "run_id": run_id, "status": status, "error": error }),
+            )
+        })
+        .await
+        {
+            tracing::error!(
+                thread_id,
+                run_id,
+                status,
+                "a finished run's status could not be added to its timeline: {store_error}"
+            );
+        }
+        if status != "completed" {
+            let failure = error
+                .and_then(|value| value.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(match status.as_str() {
+                    "cancelled" => "The linked thread run was cancelled.",
+                    "interrupted" => "The linked thread run was interrupted.",
+                    _ => "The linked thread run failed.",
+                });
+            if let Err(store_error) = self.complete_mailbox_exchange(run_id, None, Some(failure)) {
+                tracing::error!(
+                    thread_id,
+                    run_id,
+                    "a finished run's linked-thread exchange could not be closed: {store_error}"
+                );
+            }
+        }
+        Ok(status)
+    }
+
+    /// Close every run the store still lists as active although no task
+    /// owns it, and return how many were closed.
+    ///
+    /// A run ends up that way when its terminal status could not be written
+    /// while it finished. Its thread was released at the time, so only the
+    /// record is stale: clients would show the run as working forever. Such a
+    /// run is recorded as `interrupted`, the status a restart gives a run it
+    /// finds unfinished.
+    pub(crate) async fn reconcile_orphaned_runs(
+        self: &Arc<Self>,
+        state: &AppState,
+    ) -> Result<usize> {
+        // A restore replaces the store; it reconciles on the restart it asks for.
+        let Ok(_admission) = self.mutation_guard() else {
+            return Ok(0);
+        };
+        let mut reconciled = 0;
+        let mut failure = None;
+        for run in self.store.control_runs(true)? {
+            if self.run_is_active(&run.thread_id, &run.id) {
+                continue;
+            }
+            let lease = self.lock_for_thread(&run.thread_id);
+            let _thread = lease.lock().await;
+            // A run is entered in `active` before its record is written and
+            // leaves it only after `finish_run`, both under this lock.
+            if self.run_is_active(&run.thread_id, &run.id) {
+                continue;
+            }
+            let error = json!({
+                "code": ORPHANED_RUN_ERROR_CODE,
+                "message": "milim could not record how this run ended.",
+            });
+            match self
+                .record_run_terminal(state, &run.thread_id, &run.id, "interrupted", Some(&error))
+                .await
+            {
+                Ok(status) => {
+                    reconciled += 1;
+                    tracing::warn!(
+                        thread_id = %run.thread_id,
+                        run_id = %run.id,
+                        status,
+                        "closed a run that was still listed as active after it ended"
+                    );
+                    if let Err(store_error) = self.store.control_retarget_pending_steers(&run.id) {
+                        tracing::error!(
+                            thread_id = %run.thread_id,
+                            run_id = %run.id,
+                            "steers left by a reconciled run could not be queued as \
+                             follow-ups: {store_error}"
+                        );
+                    }
+                    self.emit(
+                        "run.updated",
+                        Some(&run.thread_id),
+                        self.store
+                            .control_thread(&run.thread_id)
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            .map(|thread| thread.epoch.as_str()),
+                        None,
+                        json!({ "run_id": run.id, "status": status }),
+                    );
+                }
+                Err(store_error) => failure = Some(store_error),
+            }
+        }
+        match failure {
+            Some(store_error) => Err(store_error),
+            None => Ok(reconciled),
+        }
+    }
+
+    fn run_is_active(&self, thread_id: &str, run_id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread_id)
+            .is_some_and(|active_run| active_run.run_id == run_id)
+    }
+
+    /// Retry the orphan sweep in the background until it goes through once,
+    /// for a run whose terminal write just failed. Bootstrap sweeps as well,
+    /// so giving up here only delays the repair until a client next syncs.
+    fn schedule_orphan_sweep(self: &Arc<Self>, state: AppState) {
+        if self.orphan_sweep_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            for delay in ORPHAN_SWEEP_DELAYS {
+                tokio::time::sleep(delay).await;
+                // Cleared first: a run orphaned from here on schedules anew.
+                manager
+                    .orphan_sweep_scheduled
+                    .store(false, Ordering::SeqCst);
+                match manager.reconcile_orphaned_runs(&state).await {
+                    Ok(_) => return,
+                    Err(store_error) => tracing::error!(
+                        "runs still listed as active after they ended could not be \
+                         reconciled: {store_error}"
+                    ),
+                }
+                if manager.orphan_sweep_scheduled.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+            }
+            manager
+                .orphan_sweep_scheduled
+                .store(false, Ordering::SeqCst);
+        });
     }
 
     pub(super) fn complete_assistant_message(
@@ -1012,6 +1277,36 @@ impl RunManager {
                 "already_stopped": run.is_none(),
             }),
         })
+    }
+}
+
+/// Store attempts at reading or writing a finished run's record before the
+/// run is left to the orphan sweep.
+const TERMINAL_WRITE_ATTEMPTS: u32 = 4;
+const TERMINAL_WRITE_BACKOFF: Duration = Duration::from_millis(50);
+/// Waits before each background attempt at the orphan sweep.
+const ORPHAN_SWEEP_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
+/// `error.code` of a run closed by the orphan sweep.
+pub(crate) const ORPHANED_RUN_ERROR_CODE: &str = "run_outcome_unrecorded";
+
+/// Run a store operation, retrying a failure a few times with a short,
+/// growing pause. The store is local SQLite: what fails once (a busy
+/// database, a full disk being cleared) often works moments later.
+async fn retry_store<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt >= TERMINAL_WRITE_ATTEMPTS => return Err(error),
+            Err(_) => {
+                tokio::time::sleep(TERMINAL_WRITE_BACKOFF * attempt).await;
+                attempt += 1;
+            }
+        }
     }
 }
 
