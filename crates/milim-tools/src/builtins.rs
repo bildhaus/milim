@@ -760,9 +760,12 @@ impl Tool for HttpFetchTool {
         }
         let mut resp = None;
         for redirect in 0..=MAX_REDIRECTS {
-            // Proxies are bypassed: one would resolve the host itself, past
-            // the address check and the pinned addresses.
-            let client = pinned_http_client(&url, false).await?;
+            // A configured system or environment proxy still applies, as it
+            // always has: bypassing it would break fetches on networks that
+            // only reach the web through one. Such a proxy resolves the host
+            // itself, so the address check above then covers the name the
+            // model asked for rather than the connection.
+            let client = pinned_http_client(&url, true).await?;
             let response = client
                 .get(url.clone())
                 .header(reqwest::header::USER_AGENT, FETCH_USER_AGENT)
