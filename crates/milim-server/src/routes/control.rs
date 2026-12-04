@@ -96,6 +96,11 @@ pub(crate) async fn control_bootstrap(
 ) -> Result<Response, ApiError> {
     control_identity(&st, &headers, peer_addr(peer))?;
     let manager = control_manager(&st)?;
+    // A client is about to rebuild its view from the store: first close any
+    // run the store still lists as active although nothing is running it.
+    if let Err(error) = manager.reconcile_orphaned_runs(&st).await {
+        tracing::error!("orphaned runs could not be reconciled before bootstrap: {error}");
+    }
     Ok(Json(manager.bootstrap(&st).await.map_err(ApiError)?).into_response())
 }
 
@@ -759,6 +764,25 @@ pub(crate) async fn control_socket(
         .into_response())
 }
 
+/// How long one WebSocket send may wait for a client to take it.
+const CONTROL_SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Send one message to a control socket. Returns false when the send fails
+/// or the client does not take it within `limit`; the caller then drops the
+/// socket. A client that stops reading without closing would otherwise park
+/// its loop in the send for as long as the connection lasts, past the
+/// credential checks that end a revoked device's session.
+async fn send_bounded<S>(socket: &mut S, message: Message, limit: Duration) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    use futures::SinkExt;
+    matches!(
+        tokio::time::timeout(limit, socket.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn control_socket_loop(
     mut socket: WebSocket,
     state: AppState,
@@ -778,7 +802,12 @@ async fn control_socket_loop(
                         .and_then(|bridge| bridge.authenticate_device(key, now_unix()))
                         .is_some();
                     if !valid {
-                        let _ = socket.send(Message::Close(None)).await;
+                        send_bounded(
+                            &mut socket,
+                            Message::Close(None),
+                            CONTROL_SOCKET_SEND_TIMEOUT,
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -787,7 +816,13 @@ async fn control_socket_loop(
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if !send_bounded(
+                            &mut socket,
+                            Message::Pong(payload),
+                            CONTROL_SOCKET_SEND_TIMEOUT,
+                        )
+                        .await
+                        {
                             return;
                         }
                     }
@@ -811,7 +846,13 @@ async fn control_socket_loop(
                 let Ok(text) = serde_json::to_string(&event) else {
                     continue;
                 };
-                if socket.send(Message::Text(text.into())).await.is_err() {
+                if !send_bounded(
+                    &mut socket,
+                    Message::Text(text.into()),
+                    CONTROL_SOCKET_SEND_TIMEOUT,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -1191,5 +1232,65 @@ mod replay_tests {
         let partial = bigram_similarity("read the file", "read a file");
         assert!(partial > 0.4 && partial < 1.0);
         assert_eq!(partial, bigram_similarity("read a file", "read the file"));
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// A client connection whose peer has stopped reading: no send is ever
+    /// taken, and nothing reports an error either.
+    #[derive(Default)]
+    struct StalledSocket {
+        accepted: Vec<Message>,
+        stalled: bool,
+    }
+
+    impl futures::Sink<Message> for StalledSocket {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.stalled {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.accepted.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_send_gives_up_on_a_client_that_stopped_reading() {
+        let limit = Duration::from_millis(40);
+        let mut socket = StalledSocket::default();
+        assert!(send_bounded(&mut socket, Message::Text("first".into()), limit).await);
+        assert_eq!(socket.accepted.len(), 1);
+
+        socket.stalled = true;
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_bounded(&mut socket, Message::Text("second".into()), limit),
+        )
+        .await
+        .expect("a stalled client must not hold the socket loop");
+        assert!(!sent, "the caller is told to drop the socket");
+        assert!(started.elapsed() >= limit);
+        assert_eq!(socket.accepted.len(), 1);
     }
 }
