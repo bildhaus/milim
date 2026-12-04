@@ -38,6 +38,7 @@ Because image content cannot be scanned or redacted by the text privacy gate, re
 | Installed Claude CLI | Prompt text is scanned/redacted/blocked before `/claude/run`; image pixels require Privacy Off before the native multimodal message is built. Files and output Claude reads with its own tools are not gated. |
 | OpenCode and Pi | Prompt text is scanned/redacted/blocked before `/opencode/run` or `/pi/run`; image pixels require Privacy Off before native ACP/RPC input is built. Files and output these CLIs read with their own tools are not gated. |
 | `web_search` tool | The query is scanned before it goes to Brave Search, Tavily, or DuckDuckGo. Block refuses a query with detected PII; Redact sends placeholders that are never restored. |
+| `http_fetch` tool | The URL's host, path, and query are scanned before any request. Block and Redact both refuse a URL with detected PII, since a placeholder would make a different address. Outside Open, a host the user did not link and `web_search` did not return needs approval first. |
 | Local Ollama or LM Studio | Not scanned by milim because the configured local runtime receives the prompt on the machine. |
 
 ### Account runtime tool reads

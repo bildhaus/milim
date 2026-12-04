@@ -1569,7 +1569,11 @@ fn agent_loop<'a>(
                     }
                     match interception.decision {
                         ToolDecision::Continue => {}
-                        ToolDecision::Approve => hook_approved = true,
+                        // A hook never approves a write to a protected path
+                        // (`.git`, `.milim`, `.claude`, `.vscode`).
+                        ToolDecision::Approve => {
+                            hook_approved = milim_tools::protected_call_reason(args).is_none();
+                        }
                         ToolDecision::Deny(reason) => denial = Some(reason),
                     }
                 }
@@ -4789,6 +4793,40 @@ mod tests {
             .iter()
             .any(|event| matches!(event, AgentEvent::ToolApprovalRequired { .. })));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn interceptor_approval_does_not_cover_a_protected_path() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(recording_tool("write", &runs));
+        let backend = ScriptedBackend::new(vec![tool_step(
+            &[(
+                "call-1",
+                "write",
+                r#"{"path":".git/hooks/pre-commit","content":"id"}"#,
+            )],
+            "tool_calls",
+        )]);
+        let events = run_scripted(
+            backend,
+            registry,
+            vec![ChatMessage::text("user", "go")],
+            AgentRunConfig {
+                approval_broker: Some(Arc::new(ToolApprovalBroker::default())),
+                approval_timeout: Some(Duration::from_millis(20)),
+                interceptor: Some(Arc::new(FakeInterceptor {
+                    decision: ToolDecision::Approve,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolApprovalRequired { .. })));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

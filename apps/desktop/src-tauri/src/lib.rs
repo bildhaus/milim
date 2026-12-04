@@ -4512,7 +4512,7 @@ impl Tool for RunCommandTool {
         "run_command"
     }
     fn description(&self) -> &str {
-        "Run a shell command inside an isolated Docker sandbox (no network). Use to execute code or CLI tools safely."
+        "Run a shell command in a new, empty Docker container. The container has no project files, no network, and no toolchain beyond the base image (by default a bare Alpine: no compilers, no language runtimes, and nothing can be downloaded). Nothing is kept between calls, and it cannot read or change the workspace. Use it only for a self-contained snippet whose whole input is in the command."
     }
     fn input_schema(&self) -> Value {
         json!({

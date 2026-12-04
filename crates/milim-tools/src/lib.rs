@@ -11,6 +11,7 @@ mod file_errors;
 mod fs;
 mod html;
 pub mod notebook;
+mod protected;
 pub mod shell_command;
 mod todo;
 mod web_search;
@@ -28,13 +29,16 @@ use serde_json::Value;
 
 use milim_core::{Error, Result};
 
-pub use builtins::{CurrentTimeTool, EchoTool, HttpFetchTool, RenderChartTool};
+pub use builtins::{
+    fetch_host, CurrentTimeTool, EchoTool, FetchHostTrust, HttpFetchTool, RenderChartTool,
+};
 pub use deferred::{CALL_TOOL_TOOL, TOOL_SEARCH_TOOL};
 pub use file_errors::{explain_file_error, name_distance, similar_in_directory, MAX_SIMILAR_PATHS};
 pub use fs::{
     atomic_write, fs_tools, read_file_result, read_text_range, resolve_workspace_path, ListDirTool,
     ReadFileTool, WriteFileTool, PATH_DESCRIPTION,
 };
+pub use protected::{protected_call_reason, protected_path_reason};
 pub use todo::{TodoItem, TodoStatus, TodoWriteTool};
 pub use web_search::{
     WebSearchApi, WebSearchApiSource, WebSearchProvider, WebSearchQueryFilter, WebSearchTool,
@@ -525,7 +529,7 @@ impl ToolRegistry {
         #[cfg(debug_assertions)]
         r.register(Arc::new(EchoTool));
         r.register(Arc::new(CurrentTimeTool));
-        r.register(Arc::new(HttpFetchTool));
+        r.register(Arc::new(HttpFetchTool::default()));
         r.register(Arc::new(RenderChartTool));
         r.register(Arc::new(WebSearchTool::default()));
         r.register(Arc::new(TodoWriteTool::default()));

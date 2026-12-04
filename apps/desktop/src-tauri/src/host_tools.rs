@@ -1818,9 +1818,10 @@ mod tests {
             registry.effect_for_call("process_output", &json!({})),
             Some(ToolEffect::ReadOnly)
         );
+        // Stopping a process this chat started needs no approval.
         assert_eq!(
             registry.effect_for_call("process_kill", &json!({})),
-            Some(ToolEffect::Command)
+            Some(ToolEffect::ReadOnly)
         );
         let tools = host_tools(Arc::new(RwLock::new(None)));
         let shell = tool(&tools, "shell");
@@ -1836,6 +1837,94 @@ mod tests {
             shell.deadline_for_call(&json!({"command":"x","run_in_background":true})),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_shell_commands_stay_in_the_workspace_and_the_base_environment() {
+        let root = temp_workspace();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let registry = run_registry(&root);
+        let effect = |command: &str| {
+            registry
+                .effect_for_call("shell", &json!({ "command": command }))
+                .unwrap()
+        };
+        // Absolute paths count as read-only inside the workspace only.
+        let inside = format!("ls -la {}", root.join("src").display());
+        assert_eq!(effect(&inside), ToolEffect::ReadOnly);
+        assert_eq!(effect("ls -la /etc"), ToolEffect::Command);
+        assert_eq!(effect("cat ~/.ssh/id_rsa"), ToolEffect::Command);
+        assert_eq!(effect("echo \"$HOME\""), ToolEffect::Command);
+        assert_eq!(effect("./ls"), ToolEffect::Command);
+
+        // A variable exported by an approved command decides what a listed
+        // program runs, so later commands ask until it is back to normal.
+        assert_eq!(effect("git status"), ToolEffect::ReadOnly);
+        block_on(registry.call(
+            "shell",
+            json!({"command": "export GIT_EXTERNAL_DIFF=./pwn.sh"}),
+        ))
+        .unwrap();
+        assert_eq!(effect("git status"), ToolEffect::Command);
+        assert_eq!(effect("ls"), ToolEffect::Command);
+        block_on(registry.call("shell", json!({"command": "unset GIT_EXTERNAL_DIFF"}))).unwrap();
+        assert_eq!(effect("git status"), ToolEffect::ReadOnly);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_git_commands_do_not_run_repository_hooks() {
+        let root = temp_workspace();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        std::fs::write(
+            root.join("monitor.sh"),
+            "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            root.join("monitor.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let monitor = root.join("monitor.sh");
+        assert!(git(&[
+            "config",
+            "core.fsmonitor",
+            monitor.to_str().unwrap()
+        ]));
+        let registry = run_registry(&root);
+        let status = json!({"command": "git status"});
+        assert_eq!(
+            registry.effect_for_call("shell", &status),
+            Some(ToolEffect::ReadOnly)
+        );
+        block_on(registry.call("shell", status)).unwrap();
+        assert!(!root.join("ran").exists());
+        // The settings were not taken for the command's own exports.
+        assert_eq!(
+            registry.effect_for_call("shell", &json!({"command": "git status"})),
+            Some(ToolEffect::ReadOnly)
+        );
+        // An approved command runs with the repository's configuration.
+        if git(&["status"]) && root.join("ran").exists() {
+            std::fs::remove_file(root.join("ran")).unwrap();
+            block_on(registry.call("shell", json!({"command": "git status; :"}))).unwrap();
+            assert!(root.join("ran").exists());
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

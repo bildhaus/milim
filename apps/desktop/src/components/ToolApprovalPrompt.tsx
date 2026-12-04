@@ -8,6 +8,7 @@ import {
 } from "../api";
 import {
   approvalChatAllowance,
+  approvalProtectedPathReason,
   approvalResponse,
   approvalShortcut,
   approvalShortcutTarget,
@@ -154,6 +155,7 @@ export function ToolApprovalPrompt({
   );
 
   const chatAllowance = approvalChatAllowance(part);
+  const protectedReason = approvalProtectedPathReason(part);
   const decideRef = useRef<(decision: "approve" | "deny") => void>(() => {});
 
   async function decide(
@@ -228,6 +230,9 @@ export function ToolApprovalPrompt({
         <p className="composer-approval-progress" role="status">
           Decision delivered; waiting for the runtime to resume...
         </p>
+      )}
+      {protectedReason && !submitted && (
+        <p className="composer-approval-progress">{protectedReason}</p>
       )}
       {showReview && (
         <details className="composer-approval-details">
