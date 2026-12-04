@@ -405,6 +405,7 @@ import {
   type TurnReviewState,
 } from "./TurnChangesCard";
 import { SheetDialog } from "./SheetDialog";
+import { PanelErrorBoundary } from "./ErrorBoundary";
 import { WorkspaceLauncherButton } from "./WorkspaceLauncher";
 import { BatonTargetSheet, HotSwapPreflightSheet } from "./HotSwapDialogs";
 import {
@@ -9211,6 +9212,7 @@ export function ChatView({
             )}
           </div>
           {contextPanelOpen && (
+            <PanelErrorBoundary title="Context" resetKey={activeId} onClose={closeContextPanel}>
             <Suspense fallback={null}>
               <QuickSummaryPanel
                 summary={quickSummary}
@@ -9250,6 +9252,7 @@ export function ChatView({
                 )}
               />
             </Suspense>
+            </PanelErrorBoundary>
           )}
         </div>
         {sidePanelVisible && (
@@ -9274,6 +9277,11 @@ export function ChatView({
               data-testid="inspector-shell"
               role={inspectorTab === "git" ? "tabpanel" : undefined}
               aria-labelledby={inspectorTab === "git" ? "inspector-tab-git" : undefined}
+            >
+            <PanelErrorBoundary
+              title="Inspector"
+              resetKey={`${activeId}:${inspectorTab}`}
+              onClose={() => setSessionInspectorOpen(activeId, false)}
             >
             <Suspense fallback={null}>
             {inspectorTab === "workers" ? (
@@ -9422,6 +9430,7 @@ export function ChatView({
               )
             )}
             </Suspense>
+            </PanelErrorBoundary>
             </div>
           </>
         )}
@@ -9494,6 +9503,7 @@ export function ChatView({
 
       <Suspense fallback={null}>
         {providersOpen && (
+          <PanelErrorBoundary title="Providers" overlay onClose={() => setProvidersOpen(false)}>
           <ProvidersManager
             initialTarget={providersTarget}
             onClose={() => {
@@ -9506,15 +9516,18 @@ export function ChatView({
               listProviders().then(setProviders);
             }}
           />
+          </PanelErrorBoundary>
         )}
 
         {mcpOpen && (
+          <PanelErrorBoundary title="MCP servers" overlay onClose={() => setMcpOpen(false)}>
           <McpManager
             onClose={() => {
               setMcpOpen(false);
               void listTools().then(setComposerTools).catch(() => setComposerTools([]));
             }}
           />
+          </PanelErrorBoundary>
         )}
 
         {attachmentPreview?.dataUrl && (
