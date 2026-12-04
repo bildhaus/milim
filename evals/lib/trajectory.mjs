@@ -49,7 +49,7 @@ const commandOf = (args) => {
 const normalizePath = (path) => String(path).replace(/\\/g, "/").replace(/^\.\//, "");
 
 /** Stable JSON with sorted keys, for comparing two calls' arguments. */
-function canonical(value) {
+export function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value && typeof value === "object") {
     return `{${Object.keys(value)

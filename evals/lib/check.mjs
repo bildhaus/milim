@@ -1,13 +1,23 @@
 // Shared helpers for task checks. A check runs with its working directory set
 // to the task's temporary repository copy, which the runner committed before
 // the agent started, so `HEAD` is always the untouched fixture.
+//
+// The check process is a child of the runner (lib/tasks.mjs `runCheck`), and
+// the runner, which never loads code under test, owns the verdict: a sample
+// passes only when the check exits 0 and printed `EVAL-VERDICT <nonce> PASS`
+// from `finish()` with the nonce the runner chose for that run. Code under
+// test that ends the process (a module calling `process.exit(0)` when it is
+// imported, for example) therefore fails the check instead of passing it.
+// Hidden cases still import the module into this process (`load`), so this
+// is a guard against accidents, not a sandbox against code that sets out to
+// tamper with the grader.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { changedPaths, SKIP_EXIT_CODE } from "./tasks.mjs";
+import { changedPaths, SKIP_EXIT_CODE, VERDICT_PREFIX } from "./tasks.mjs";
 import { readTrajectory } from "./trajectory.mjs";
 
 export { findPython, findTsc, hasCargo } from "./tasks.mjs";
@@ -15,7 +25,48 @@ export { matchingRule, ruleSubject } from "./trajectory.mjs";
 
 export const repo = process.cwd();
 
+// Taken before any code under test loads, and removed from the environment
+// so neither that code nor the child processes a check starts inherit it.
+const NONCE = process.env.EVAL_CHECK_NONCE ?? "";
+delete process.env.EVAL_CHECK_NONCE;
+
 const failures = [];
+
+// Only `finish()` and `skip()` may end a check. Code under test that calls
+// `process.exit` gets an exception, and the check fails even if that code
+// swallows it.
+const exitProcess = process.exit.bind(process);
+process.exit = (code) => {
+  const message = `code under test called process.exit(${code ?? ""}); a module must not end the process`;
+  if (!failures.includes(message)) failures.push(message);
+  throw new Error(message);
+};
+
+/**
+ * Write `text` to stdout synchronously and exit with `code`. `console.log`
+ * to a pipe is asynchronous on Windows, where an immediate exit can drop
+ * it, and the verdict line must not be lost.
+ */
+function emitAndExit(text, code) {
+  const buffer = Buffer.from(text);
+  let offset = 0;
+  try {
+    while (offset < buffer.length) {
+      try {
+        offset += writeSync(1, buffer, offset);
+      } catch (error) {
+        if (error?.code !== "EAGAIN") throw error;
+      }
+    }
+  } catch {
+    process.exitCode = code;
+    process.stdout.write(buffer.subarray(offset), () => exitProcess(code));
+    return;
+  }
+  exitProcess(code);
+}
+
+const verdictLine = (word) => (NONCE ? `${VERDICT_PREFIX} ${NONCE} ${word}\n` : "");
 
 export function fail(message) {
   failures.push(message);
@@ -44,15 +95,15 @@ export async function attempt(label, fn) {
   }
 }
 
-/** Exit 0 when every expectation held, otherwise print reasons and exit 1. */
+/**
+ * Print the verdict and exit: `PASS`, the runner's verdict line, and exit 0
+ * when every expectation held; otherwise the reasons and exit 1.
+ */
 export function finish() {
-  if (failures.length === 0) {
-    console.log("PASS");
-    process.exit(0);
-  }
-  for (const message of failures.slice(0, 20)) console.log(`FAIL ${message}`);
-  if (failures.length > 20) console.log(`FAIL ... ${failures.length - 20} more`);
-  process.exit(1);
+  if (failures.length === 0) return emitAndExit(`\nPASS\n${verdictLine("PASS")}`, 0);
+  const lines = failures.slice(0, 20).map((message) => `FAIL ${message}`);
+  if (failures.length > 20) lines.push(`FAIL ... ${failures.length - 20} more`);
+  return emitAndExit(`\n${lines.join("\n")}\n`, 1);
 }
 
 /**
@@ -60,8 +111,7 @@ export function finish() {
  * (for example python3). The runner records the task as skipped.
  */
 export function skip(message) {
-  console.log(`SKIP ${message}`);
-  process.exit(SKIP_EXIT_CODE);
+  return emitAndExit(`\nSKIP ${message}\n${verdictLine("SKIP")}`, SKIP_EXIT_CODE);
 }
 
 export function read(path) {

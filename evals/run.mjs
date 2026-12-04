@@ -9,16 +9,29 @@
 //   node evals/run.mjs --dry-run      # list selected tasks, no app needed
 //   node evals/run.mjs --self-test    # plumbing check with the mock-echo model
 
-import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
 import { resolveControlCredentials, retryUntilReady } from "./lib/control.mjs";
-import { changedPaths, EVALS, loadTasks, missingRequirement, prepareRepo, runCheck, snapshotTree, taskTimeout } from "./lib/tasks.mjs";
-import { emptyTrajectory, matchingRule, parseArguments, wasteMetrics, writeTrajectory } from "./lib/trajectory.mjs";
+import {
+  changedPaths,
+  EVALS,
+  git,
+  loadTasks,
+  missingRequirement,
+  prepareRepo,
+  runCheck,
+  snapshotTree,
+  taskTimeout,
+  tempDir,
+  workspaceDiff,
+} from "./lib/tasks.mjs";
+import { canonical, emptyTrajectory, matchingRule, parseArguments, wasteMetrics, writeTrajectory } from "./lib/trajectory.mjs";
 
 const RESULTS_DIR = join(EVALS, "results");
+const REPO_ROOT = dirname(EVALS);
 const SCHEMA_VERSION = 2;
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const REQUEST_EVENTS = new Set(["model_request_resolved", "harness_request_committed"]);
@@ -49,7 +62,9 @@ env:
   MILIM_EVAL_REASONING_EFFORT  Per-thread reasoning effort override (optional)
   MILIM_EVAL_TIMEOUT_SCALE     Multiply every task timeout (optional, default 1)
   MILIM_EVAL_CONNECT_TIMEOUT_MS  How long to wait for the app to accept requests (default 60000)
-  MILIM_EVAL_KEEP=1   Keep temporary task repositories
+  MILIM_EVAL_KEEP=1   Keep every temporary task repository and trajectory
+  MILIM_EVAL_FAILURE_ARTIFACTS=0  Do not keep the trajectory and workspace diff of failed samples
+  MILIM_EVAL_ARTIFACTS_DIR  Where those go (default evals/results/artifacts/<results name>/)
   MILIM_EVAL_ARCHIVE=1  Archive each eval thread after it finishes`);
   process.exit(0);
 }
@@ -411,6 +426,78 @@ export function collectToolCalls(events, timelineItems, runIds) {
   return calls;
 }
 
+// ----- provenance -----
+
+/**
+ * Where a result came from: the commit and app version of the checkout this
+ * runner runs from, and whether that checkout had uncommitted changes. For
+ * a headless run (evals/ci/headless-evals.sh) the app under test is built
+ * from the same checkout; for a paired app it is whatever build is running.
+ */
+export function harnessProvenance(root = REPO_ROOT) {
+  const run = (gitArgs) => {
+    const result = spawnSync("git", gitArgs, { cwd: root, encoding: "utf8" });
+    return result.status === 0 ? result.stdout.trim() : null;
+  };
+  const status = run(["status", "--porcelain"]);
+  let appVersion = null;
+  try {
+    appVersion = readFileSync(join(root, "VERSION"), "utf8").trim() || null;
+  } catch {
+    // Not a milim checkout; leave the version unknown.
+  }
+  return { commit: run(["rev-parse", "HEAD"]), dirty: status === null ? null : status.length > 0, app_version: appVersion };
+}
+
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+
+/** A provider message's text: a string, or the text parts of a content array. */
+function messageText(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((part) => (typeof part === "string" ? part : part?.text ?? "")).join("");
+  return "";
+}
+
+/**
+ * Hashes of what the model was first asked: the system prompt and the tool
+ * list of the sample's first provider request, read from the ledger's first
+ * `model_request_resolved` event (the events API inlines the stored request
+ * as `data.artifact`). `workspace` is replaced by a placeholder first, so
+ * the random temporary path does not change the hash. `tools_sha256` is the
+ * stable one: it changes only when a tool's name, description, or schema
+ * does. The system prompt also carries the environment block (date,
+ * platform, workspace contents), so `system_prompt_sha256` is comparable
+ * only between samples of the same task on the same day and platform.
+ * Returns null for account runtimes, which record no provider request.
+ */
+export function requestFingerprint(events, { workspace } = {}) {
+  const first = events.find(
+    (event) => eventType(event) === "model_request_resolved" && event.data?.artifact && typeof event.data.artifact === "object",
+  );
+  if (!first) return null;
+  const request = first.data.artifact;
+  const variants = workspace ? [...new Set([workspace, workspace.replace(/\\/g, "/"), JSON.stringify(workspace).slice(1, -1)])] : [];
+  const neutral = (text) => variants.reduce((value, variant) => value.split(variant).join("<workspace>"), text);
+  const messages = Array.isArray(request.messages) ? request.messages : [];
+  const system = neutral(
+    messages
+      .filter((message) => message?.role === "system" || message?.role === "developer")
+      .map(messageText)
+      .join("\n\n"),
+  );
+  const tools = Array.isArray(request.tools) ? request.tools : [];
+  const systemHash = sha256(system);
+  const toolsHash = sha256(neutral(canonical(tools)));
+  return {
+    system_prompt_sha256: systemHash,
+    system_prompt_chars: system.length,
+    tools_sha256: toolsHash,
+    tool_count: tools.length,
+    request_sha256: sha256(`${systemHash}\n${toolsHash}`),
+  };
+}
+
 /** The last assistant message text of a run, from the timeline. */
 function runAnswer(timelineItems, runId) {
   const message = timelineItems.filter((item) => item.run_id === runId && item.data?.role === "assistant").at(-1);
@@ -553,24 +640,70 @@ function newRecord(task, sample) {
     run_ms: null,
     check: null,
     metrics: null,
+    request: null,
     auto_approved: 0,
     flags: [],
     error: null,
   };
 }
 
+/**
+ * The thread title while the agent works. The title is part of the thread
+ * the host describes to the model, so it reads like a user's own first
+ * line and never names the eval or the task; `runTask` renames the thread
+ * to `[eval] <task>` once its last turn has ended.
+ */
+export function neutralTitle(prompt) {
+  const line = String(prompt ?? "").trim().split("\n")[0].trim();
+  if (!line) return "New chat";
+  return line.length > 48 ? `${line.slice(0, 47)}...` : line;
+}
+
+/** `path` relative to the repository root when it is inside it, with forward slashes. */
+function displayPath(path) {
+  const inside = relative(REPO_ROOT, path);
+  if (!inside || inside.startsWith("..") || isAbsolute(inside)) return path;
+  return inside.split(sep).join("/");
+}
+
+/**
+ * Keep what is needed to debug a sample that did not pass: its trajectory
+ * (prompts, answers, tool calls, approvals), the workspace as one diff
+ * against the fixture (not the whole repository), and the sample record with
+ * the check output.
+ */
+export function saveFailureArtifacts(dir, { record, trajectory, repo, baseline }) {
+  mkdirSync(dir, { recursive: true });
+  writeTrajectory(join(dir, "trajectory.json"), trajectory);
+  writeFileSync(join(dir, "record.json"), `${JSON.stringify(record, null, 2)}\n`);
+  if (repo) {
+    let diff;
+    try {
+      diff = workspaceDiff(repo, baseline ?? "HEAD");
+    } catch (error) {
+      diff = `workspace diff failed: ${error.message}\n`;
+    }
+    writeFileSync(join(dir, "workspace.diff"), diff);
+  }
+}
+
 async function runTask(client, task, config, sample = 1) {
   const started = Date.now();
   const record = newRecord(task, sample);
   let repo;
+  let baseline;
   // The trajectory file lives outside the workspace so the agent never sees
-  // it and it never counts as a change.
-  const scratch = mkdtempSync(join(tmpdir(), `milim-eval-trajectory-${task.id}-`));
+  // it and it never counts as a change. Its directory has a neutral name
+  // (see `tempDir`): it sits next to the workspace.
+  const scratch = tempDir();
   const trajectoryPath = join(scratch, "trajectory.json");
   const trajectory = emptyTrajectory();
   const policy = task.approvals;
   try {
     repo = prepareRepo(task);
+    // The fixture commit, so a failed sample's diff also shows what the
+    // agent committed.
+    baseline = git(repo, ["rev-parse", "HEAD"]).trim();
     const settings = {
       folder: repo,
       model: config.model,
@@ -583,7 +716,7 @@ async function runTask(client, task, config, sample = 1) {
       settings.reasoningEffortOverrides = { [config.model]: config.reasoningEffort };
     }
     const created = await client.command("thread.create", null, {
-      title: `[eval] ${task.id}${config.repeat > 1 ? ` #${sample}` : ""}`,
+      title: neutralTitle(task.turns[0]?.prompt),
       settings,
     });
     record.thread_id = created.thread_id;
@@ -647,6 +780,7 @@ async function runTask(client, task, config, sample = 1) {
         if (turn) turn.answer = entry.answer.length > 2_000 ? `${entry.answer.slice(0, 2_000)}...` : entry.answer;
       }
       trajectory.tool_calls = collectToolCalls(events, timeline, runIds);
+      record.request = requestFingerprint(events, { workspace: repo });
       record.metrics = {
         ...collectMetrics(events, timeline, runIds),
         ...wasteMetrics(trajectory.tool_calls, { rules: policy?.deny, startedAtMs: record.turns[0]?.started_at_ms }),
@@ -675,6 +809,26 @@ async function runTask(client, task, config, sample = 1) {
     record.run_ms = runTimes.length ? runTimes.reduce((a, b) => a + b, 0) : null;
     if (!record.error) Object.assign(record, classify(record, task.turns.length));
     record.wall_ms = Date.now() - started;
+    // The agent is done, so the title can say what the thread was for.
+    if (record.thread_id) {
+      await client
+        .command("thread.rename", record.thread_id, { title: `[eval] ${task.id}${config.repeat > 1 ? ` #${sample}` : ""}` })
+        .catch(() => {});
+    }
+    if (config.artifactsDir) {
+      const dir = join(config.artifactsDir, `${task.id}-${sample}`);
+      // Drop what an earlier run left for this sample, also when it passes now.
+      rmSync(dir, { recursive: true, force: true });
+      if (!["pass", "skipped"].includes(record.status)) {
+        try {
+          record.artifacts = displayPath(dir);
+          saveFailureArtifacts(dir, { record, trajectory, repo, baseline });
+        } catch (error) {
+          delete record.artifacts;
+          record.flags.push(`failure artifacts not saved: ${error.message}`);
+        }
+      }
+    }
     if (repo && !config.keep) rmSync(repo, { recursive: true, force: true });
     else if (repo) record.repo = repo;
     if (config.keep) record.trajectory = trajectoryPath;
@@ -912,6 +1066,11 @@ async function main() {
     process.exit(ok ? 0 : 1);
   }
 
+  const startedAt = new Date();
+  const out = option("--out") ? resolve(option("--out")) : join(RESULTS_DIR, `${startedAt.toISOString().replace(/[:.]/g, "-")}.json`);
+  // Read before anything is written, so a results file inside the checkout
+  // does not make it look dirty.
+  const provenance = harnessProvenance();
   const config = {
     model,
     reasoningEffort: process.env.MILIM_EVAL_REASONING_EFFORT || null,
@@ -919,9 +1078,14 @@ async function main() {
     keep: process.env.MILIM_EVAL_KEEP === "1",
     archive: process.env.MILIM_EVAL_ARCHIVE === "1",
     repeat: repeatValue,
+    // Trajectory, workspace diff, and record of every sample that does not
+    // pass. Always under the git-ignored results directory by default, also
+    // when --out points at a tracked one such as evals/baselines/.
+    artifactsDir:
+      process.env.MILIM_EVAL_FAILURE_ARTIFACTS === "0"
+        ? null
+        : resolve(process.env.MILIM_EVAL_ARTIFACTS_DIR || join(RESULTS_DIR, "artifacts", basename(out, ".json"))),
   };
-  const startedAt = new Date();
-  const out = option("--out") ? resolve(option("--out")) : join(RESULTS_DIR, `${startedAt.toISOString().replace(/[:.]/g, "-")}.json`);
   mkdirSync(dirname(out), { recursive: true });
   const records = [];
   const build = () => {
@@ -934,6 +1098,12 @@ async function main() {
       reasoning_effort: config.reasoningEffort,
       repeat: repeatValue,
       host: { host_id: bootstrap.host_id, host_name: bootstrap.host_name, protocol: bootstrap.protocol },
+      // The checkout this run came from, and every distinct tool-list hash
+      // its samples saw (normally exactly one).
+      harness: {
+        ...provenance,
+        tools_sha256: [...new Set(records.map((record) => record.request?.tools_sha256).filter(Boolean))].sort(),
+      },
       node: process.version,
       platform: `${process.platform}-${process.arch}`,
       tasks: records,
@@ -965,6 +1135,8 @@ async function main() {
   writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
   console.log(markdownTable(result));
   console.log(`\nResults: ${out}`);
+  const kept = records.filter((record) => record.artifacts).length;
+  if (kept > 0) console.log(`Failure artifacts (trajectory, workspace diff, record) for ${kept} sample(s): ${displayPath(config.artifactsDir)}`);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summaryLine(result, process.env.MILIM_EVAL_ARTIFACT_NAME)}\n`);
   }

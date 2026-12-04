@@ -6,10 +6,16 @@ mobile companion uses. For each task sample it:
 
 1. copies `tasks/<id>/repo` to a temporary directory, runs `git init`, runs
    the task's optional `setup` (for example to build commit history), and
-   commits it as the baseline;
+   commits it as the baseline. The directory is named `project-<random>`,
+   the commit is "Initial commit" by "Dev", and the runner's other
+   temporary directories are `scratch-<random>`: the workspace path and
+   its git history reach the model, so none of them says "eval" or names
+   the task;
 2. creates a sidebar thread bound to that folder with the selected model,
    approval mode **Open** (or **Review** for a task with an approval
-   policy), privacy **Off**, and memory off;
+   policy), privacy **Off**, and memory off. While the agent works the
+   thread is titled with the first line of the prompt; the runner renames
+   it to `[eval] <task>` after the last turn has ended;
 3. sends the task prompt with `turn.send` and polls the run until it
    completes, fails, or hits the task timeout. A multi-turn task sends its
    turns one after another in the same thread, each after the previous run
@@ -22,8 +28,12 @@ mobile companion uses. For each task sample it:
    thread timeline for metrics and the sample's trajectory (each turn's
    final answer and workspace snapshot, every tool call, every approval
    decision);
-5. runs the task's check script against the temporary repository, with the
-   trajectory file in `EVAL_TRAJECTORY`.
+5. runs the task's check script against the temporary repository in a
+   child process, with the trajectory file in `EVAL_TRAJECTORY`, and
+   counts a pass only when that process exits 0 **and** printed the
+   runner's verdict line (see "Tasks");
+6. for a sample that did not pass, keeps its trajectory, the workspace as
+   one diff against the fixture, and its record (see "Failure artifacts").
 
 Everything uses Node 22+ built-ins. There are no npm dependencies.
 
@@ -98,6 +108,10 @@ launches a fresh instance of the debug binary with its own `MILIM_HOME` and
 control file, hands `MILIM_EVAL_PROVIDER_KEY` only to the app, passes its
 arguments to `run.mjs`, and stops the app afterwards
 (`MILIM_EVAL_PROVIDER_KEY=... MILIM_EVAL_MODEL=... bash evals/ci/headless-evals.sh --tasks bugfix --repeat 3`).
+When the runner fails or a sample did not pass, it also keeps the app's log
+next to the failure artifacts as `app.log`, redacted by
+`evals/ci/redact-log.mjs`. `MILIM_EVAL_KEEP_HOME=1` keeps the throwaway
+`MILIM_HOME` and prints its path, for local debugging.
 
 **Why not a server-only binary.** `milim serve` (`crates/milim-cli`)
 mounts the same `/control/v1` routes, but its tool registry is the
@@ -125,8 +139,10 @@ pairing.
 | `MILIM_EVAL_REASONING_EFFORT` | Per-thread reasoning effort override for the model, such as `high`. |
 | `MILIM_EVAL_TIMEOUT_SCALE` | Multiplies every task timeout, for slow local models. |
 | `MILIM_EVAL_CONNECT_TIMEOUT_MS` | How long to wait for the control file and for the app to accept requests (default 60000). |
-| `MILIM_EVAL_KEEP=1` | Keep each temporary repository and record its path in the results. |
-| `MILIM_EVAL_ARCHIVE=1` | Archive each eval thread after it finishes. Otherwise threads stay in the sidebar as `[eval] <task>` (`#<sample>` with repeats) for inspection. |
+| `MILIM_EVAL_KEEP=1` | Keep every temporary repository and trajectory, passing samples included, and record their paths in the results. |
+| `MILIM_EVAL_FAILURE_ARTIFACTS=0` | Do not keep the trajectory, workspace diff, and record of samples that did not pass (kept by default, see "Failure artifacts"). |
+| `MILIM_EVAL_ARTIFACTS_DIR` | Where failure artifacts go; default `evals/results/artifacts/<results file name without .json>/`. |
+| `MILIM_EVAL_ARCHIVE=1` | Archive each eval thread after it finishes. Otherwise threads stay in the sidebar, renamed to `[eval] <task>` (`#<sample>` with repeats) once the run is over, for inspection. |
 | `MILIM_EVAL_ARTIFACT_NAME` | Artifact name mentioned in the CI job-summary line. |
 
 Other entry points:
@@ -139,6 +155,7 @@ node evals/run.mjs --self-test          # plumbing check with the built-in mock-
 node evals/run.mjs --out my-run.json    # choose the results path
 node evals/run.mjs --fail-on-error      # exit 1 if any sample could not be driven
 node evals/validate.mjs                 # grader validation; no app or model needed
+node --test evals/tests/*.test.mjs      # unit tests of the eval tooling; no app or model needed
 ```
 
 `--self-test` creates one thread with the `mock-echo` adapter, waits for the
@@ -162,10 +179,13 @@ are configured in the repository settings:
 
 The key reaches only the app process, as `MILIM_REMOTE_API_KEY` (the step
 uses `evals/ci/headless-evals.sh`, see the headless section above); the
-runner never sees it. Without the secret or the variable the step writes
-"Agent evals skipped" to the job summary and succeeds. Otherwise it uploads
-`evals/results/nightly.json` as the `eval-results-nightly` artifact and
-appends one summary line (passes, unfinished, timeouts, errors, tokens,
+runner never sees it. Without the secret or the variable the step succeeds
+without running anything, and says so with a warning annotation ("Agent
+evals DID NOT RUN") and an "Agent evals did not run" heading in the job
+summary: a green job then says nothing about agent quality. Otherwise it
+uploads `evals/results/nightly.json` and the failure artifacts in
+`evals/results/artifacts/nightly/` as the `eval-results-nightly` artifact
+and appends one summary line (passes, unfinished, timeouts, errors, tokens,
 cost) to the job summary. The step fails only when a sample could not be
 driven at all (`--fail-on-error`), never because the model failed a task.
 The toolchain setup and debug build are the composite action
@@ -179,30 +199,40 @@ accepts a `repeat` input and never runs on pull requests.
 
 `.github/workflows/eval-gate.yml` runs on pull requests that touch the agent
 harness (`crates/milim-agents`, `crates/milim-tools`, `crates/milim-inference`,
-`crates/milim-server/src/agent_prompt.rs`, `crates/milim-server/src/control/`,
-the server's agent routes, the desktop host tools, `evals/`, and the gate
-itself) and on manual dispatch. It builds the same debug binary, runs a
-cheap-model task subset with `--repeat 3` through
-`evals/ci/headless-evals.sh`, and then runs
-`compare.mjs <baseline> evals/results/gate.json --shared-only --fail-on-regression`
-against the committed baseline for that model (see
-[`baselines/README.md`](baselines/README.md) for the file name and how to
-record one). The comparison goes to the job summary and the results to the
-`eval-results-gate` artifact. The job fails when a sample could not be
-driven, when a shared task regresses beyond noise, or when the suite-level
-sign test is significant.
+`crates/milim-core`, `crates/milim-skills`, `crates/milim-mcp-client`,
+`crates/milim-memory`, the server's `agent_prompt.rs`, `providers.rs`,
+`privacy.rs`, `control/`, and agent routes, the desktop host tools,
+`evals/`, and the gate itself) and on manual dispatch. It has two jobs:
+
+- **Eval gate preflight** (Linux, a few seconds) checks that the secret,
+  the model variable, and the committed baseline for that model exist (see
+  [`baselines/README.md`](baselines/README.md) for the file name and how to
+  record one).
+- **Agent eval regression gate** (macOS) builds the same debug binary, runs
+  a cheap-model task subset with `--repeat 3` through
+  `evals/ci/headless-evals.sh`, and then runs
+  `compare.mjs <baseline> evals/results/gate.json --shared-only --fail-on-regression`.
+  The comparison goes to the job summary; the results and the failure
+  artifacts in `evals/results/artifacts/gate/` go to the `eval-results-gate`
+  artifact. The job fails when a sample could not be driven or when
+  `compare.mjs` fails (see "Compare runs" for the conditions).
 
 | Setting | Kind | Meaning |
 |---|---|---|
-| `MILIM_EVAL_PROVIDER_KEY` | secret | Same key as the nightly subset. |
+| `MILIM_EVAL_PROVIDER_KEY` | secret | Same key as the integration subset. |
 | `MILIM_EVAL_GATE_MODEL` | variable | Raw model id for the gate; defaults to `MILIM_EVAL_MODEL`. |
 | `MILIM_EVAL_PROVIDER_BASE_URL` | variable | Endpoint base URL; default `https://openrouter.ai/api/v1`. |
 | `MILIM_EVAL_GATE_TASKS` | variable | Task filter; default `bugfix-paginate,run-tests-inventory,ci-log-timezone,multiturn-list-then-fix,multiturn-undo-last-change,approval-denied-generated-write`. |
 
-The gate succeeds with a notice, before building anything, when the
-secret, the model variable, or the baseline file is missing, so it is safe
-to enable before a baseline exists. Pull requests from forks (which get no
-secrets) skip the job entirely. Three samples per side is the smallest
+When the secret, the model variable, or the baseline file is missing, the
+gate cannot run, and it does not fail (so it is safe to enable before a
+baseline exists), but it says so where it cannot be missed: the preflight
+job raises a warning annotation titled "Eval regression gate DID NOT RUN"
+with the reason, writes the same to the job summary, and the `Agent eval
+regression gate` job shows as skipped. A green run of this workflow is
+therefore not an eval pass; only a successful `Agent eval regression gate`
+job is. Pull requests from forks (which get no secrets) skip both jobs.
+The workflow is not a required check. Three samples per side is the smallest
 setting where one task can regress significantly (3/3 to 0/3); for a
 finer signal raise both the baseline's and the gate's repeat.
 
@@ -213,6 +243,15 @@ after every sample so an interrupted suite keeps its partial results, and
 prints a Markdown table. The JSON has `schema_version: 2`, the model, host
 identity, `repeat`, and:
 
+- `harness`: where the result came from. `commit` and `dirty` are the git
+  commit of the checkout the runner ran from and whether it had uncommitted
+  changes (read before anything is written); `app_version` is that
+  checkout's `VERSION`; `tools_sha256` lists every distinct tool-list hash
+  the samples saw (normally one). For a headless run the app under test is
+  built from the same checkout; for a paired app these describe the
+  runner's checkout, not necessarily the build that is running. All are
+  null outside a git checkout. `compare.mjs` prints them as "Recorded
+  from";
 - `tasks`: one record per sample (a task appears `repeat` times);
 - `task_summary`: one row per task with `samples`, `passes`, `pass_fraction`,
   `pass_at_k`, per-status counts, and mean metrics, including a
@@ -240,7 +279,9 @@ Per sample record:
 | `turns` | Per turn: `run_id`, `run_status`, `timed_out`, `stop_confirmed` (the run reached a terminal status within 30 s of `turn.stop`), `limited`, `run_ms`, `started_at_ms`, `error`, and `answer` (the turn's final assistant text, first 2,000 characters). |
 | `flags` | Why a sample is not a clean result, e.g. `turn 1: run failed`. |
 | `thread_id`, `run_id` | Canonical ids for inspecting the (last) run in the app. |
-| `check` | Check exit code, duration, and its first 2,000 characters of output. |
+| `check` | Check exit code, `verdict` (`PASS`, `SKIP`, or null: the runner's verdict line, see "Tasks"), duration, and its first 2,000 characters of output. |
+| `request` | Hashes of the sample's first provider request, from the ledger's first `model_request_resolved` event: `system_prompt_sha256` (with `system_prompt_chars`), `tools_sha256` (with `tool_count`), and `request_sha256` over both. The workspace path is replaced by a placeholder first. `tools_sha256` changes only when a tool's name, description, or schema does; the system prompt also carries the environment block (date, platform, workspace contents), so its hash is comparable only between samples of the same task on the same day and platform. Null for account runtimes, which record no provider request. |
+| `artifacts` | Directory with the sample's failure artifacts, only for a sample that did not pass (see "Failure artifacts"). |
 | `wall_ms`, `run_ms` | Runner wall time and the runs' own created-to-completed time. |
 | `metrics.steps` | Model steps (distinct ledger steps with a provider request). |
 | `metrics.tool_calls`, `tool_errors`, `tools` | Tool results in total, those that returned an error, and both per tool name. |
@@ -271,6 +312,34 @@ Account runtimes (`codex:`, `claude:`, `opencode:`, `pi:`) record only a
 harness boundary in the ledger, so steps, tool calls, and latency are often
 unavailable for them; the pass/fail result is still meaningful.
 
+### Failure artifacts
+
+For every sample whose status is not `pass` or `skipped`, the runner keeps
+a directory `evals/results/artifacts/<results file name>/<task>-<sample>/`
+(git-ignored, like the results; change it with `MILIM_EVAL_ARTIFACTS_DIR`,
+turn it off with `MILIM_EVAL_FAILURE_ARTIFACTS=0`):
+
+| File | Content |
+|---|---|
+| `trajectory.json` | Each turn's prompt, final answer, and workspace snapshot id, every tool call with its arguments and outcome, and every approval decision. |
+| `workspace.diff` | Everything the workspace differs from the fixture commit by, as one `git diff --binary` patch: commits the agent made, uncommitted edits, new files, and deletions (`.gitignore` honored, truncated at 2,000,000 characters). The repository itself is not kept. |
+| `record.json` | The sample's record from the results file, including the check output. |
+
+The directory of a sample is removed when the same results name is run
+again, so it never holds a stale failure. `MILIM_EVAL_KEEP=1` is the
+heavier option: it keeps the whole temporary repository of every sample.
+
+`evals/ci/headless-evals.sh` adds `app.log` to the same directory when the
+runner failed or a sample did not pass: the last 10 MB of the app's output,
+with the provider key, bearer tokens, and API-key-shaped strings replaced by
+`[redacted]`. It never copies `MILIM_HOME`. The integration subset, the
+regression gate, and the manual full-suite workflow upload these
+directories with the results (`eval-results-nightly`, `eval-results-gate`,
+`eval-results`). A trajectory holds the fixture's contents and the model's
+output, nothing from the machine's credentials: the runner never puts a key
+in it, and model-run commands never inherit secret-named `MILIM_*`
+variables.
+
 ### Repeats and pass@k
 
 Model output varies from run to run, so one sample per task says little about
@@ -286,12 +355,24 @@ every task again), so an interrupted suite still covers each task evenly.
 
 ```sh
 node evals/compare.mjs evals/results/<baseline>.json evals/results/<candidate>.json
-node evals/compare.mjs --a base-1.json base-2.json --b cand-1.json cand-2.json [--alpha 0.05] [--fail-on-regression] [--shared-only]
+node evals/compare.mjs --a base-1.json base-2.json --b cand-1.json cand-2.json [--alpha 0.05] [--max-inconclusive 0.2] [--fail-on-regression] [--shared-only]
 ```
 
 Each side may be several result files (repeated suites or `--repeat` runs,
-schema 1 or 2); their samples are pooled per task. The per-task table shows
-passes/samples on each side and marks a change only when it is beyond noise:
+schema 1 or 2); their samples are pooled per task.
+
+**Graded and not graded.** Only samples the check decided count in a pass
+rate and in the tests: `pass` and `fail`. A `timeout`, an `unfinished` run,
+and an `error` are not verdicts on the model's work (the deadline, the
+provider, or the runner ended the sample), so they are listed per task in
+the "Not graded" column, reported separately at the bottom, and kept out of
+every test; a task with 2 passes and 1 timeout is 2/2. `skipped` samples are
+dropped. This keeps a provider outage on the candidate side from looking
+like a regression; so that such samples cannot hide one instead, too many
+of them is its own failure (below).
+
+The per-task table shows graded passes/graded samples on each side and marks
+a change only when it is beyond noise:
 
 - **Per task**, a one-sided Fisher exact test on the 2x2 table of passes and
   failures asks how likely a drop at least this large is if both sides had
@@ -299,25 +380,52 @@ passes/samples on each side and marks a change only when it is beyond noise:
   (default 0.05); smaller moves show as `down (noise)` or `up (noise)`.
   With one sample per side, even pass to fail has `p = 0.5`, so a single
   task can never regress significantly; 3/3 to 0/3 is the smallest clear
-  drop (`p = 0.05`), and 5/5 to 2/5 gives `p = 0.08`.
-- **Suite level**, each shared task is one paired observation: an exact
-  one-sided sign test compares the number of tasks whose pass rate went down
-  with those that went up. This works even with one sample per task, since
-  it needs many tasks to move the same way (for example 5 down and 0 up gives
-  `p = 0.03`).
+  drop (`p = 0.05`), and 5/5 to 2/5 gives `p = 0.08`. The comparison
+  allows for floating-point rounding (`p <= alpha + 1e-9`): 3/3 to 0/3 is
+  exactly 1/20 on paper, and whether the computed value lands a hair above
+  or below 0.05 must not decide the gate.
+- **Suite level, by task**, each shared task is one paired observation: an
+  exact one-sided sign test compares the number of tasks whose pass rate
+  went down with those that went up. This works even with one sample per
+  task, since it needs many tasks to move the same way (for example 5 down
+  and 0 up gives `p = 0.03`), but it ignores how far each task moved.
+- **Suite level, pooled**, an exact stratified test (the exact form of the
+  Cochran-Mantel-Haenszel test) pools graded passes over all shared tasks
+  while keeping each task its own 2x2 table, so an easy and a hard task are
+  never mixed. Under the null hypothesis each task's table is
+  hypergeometric given its margins; the test convolves those distributions
+  and asks how likely the baseline's total passes are to be at least as far
+  above their share as observed. It catches a moderate drop spread over
+  several tasks that neither test above can see: three tasks going 3/3 to
+  1/3 are `p = 0.2` each and a sign test of `p = 0.125`, but pooled
+  `p = 0.2^3 = 0.008`. With one task it equals that task's Fisher test.
 
-`--fail-on-regression` exits 1 when any task is `REGRESSED` or the suite-level
-sign test is significant. Per-task tests are not corrected for multiple
-comparisons; with 34 tasks at `alpha = 0.05`, rerun a flagged task before
-acting on it, or pass a smaller `--alpha`. `--shared-only` lists only the
-tasks both sides ran (the regression gate compares a subset against a
-full-suite baseline); the suite-level test always uses shared tasks. The
-aggregate table adds deltas for pass rate, unfinished runs, timeouts,
-steps, tool calls and errors, argument rejections, context compactions,
-retries, tokens (and cached tokens), cost, wall time, and the trajectory
-waste metrics (redundant reads, failed edits, repeated identical calls,
+`--fail-on-regression` exits 1, and the report ends with a `FAILED:` line
+naming the reasons, when any of these holds:
+
+- a task is `REGRESSED`;
+- the suite-level sign test is significant;
+- the pooled stratified test is significant;
+- more than `--max-inconclusive` (default 0.2, a fraction) of the
+  candidate's samples on shared tasks were not graded;
+- a shared task the baseline graded has no graded candidate sample at all
+  (shown as `not graded`).
+
+Per-task tests are not corrected for multiple comparisons; with 34 tasks at
+`alpha = 0.05`, rerun a flagged task before acting on it, or pass a smaller
+`--alpha`. `--shared-only` lists only the tasks both sides ran (the
+regression gate compares a subset against a full-suite baseline); the
+suite-level tests and the not-graded limit always use shared tasks. The
+aggregate table adds deltas for graded samples, pass rate over graded
+samples, not-graded samples (unfinished runs, timeouts, errors), steps,
+tool calls and errors, argument rejections, context compactions, retries,
+tokens (and cached tokens), cost, wall time, and the trajectory waste
+metrics (redundant reads, failed edits, repeated identical calls,
 test/build runs, denied-call retries, steps and seconds to the first
 change) over the tasks both sides share.
+
+The statistics and the decisions are unit-tested with cases small enough to
+work out by hand (`evals/tests/compare.test.mjs`).
 
 ## Tasks
 
@@ -465,6 +573,18 @@ source text with `loadSource`), strip comments before a source scan
 (`stripComments`), and `skip` when a requirement is missing. A check exits 0
 on pass, 77 on skip, and prints `FAIL <reason>` lines otherwise.
 
+The exit code alone is not the verdict. The check is a child process of the
+runner, which never loads agent-written code itself, and the runner passes
+it a one-time nonce (`EVAL_CHECK_NONCE`, removed from the check's
+environment before any code under test loads). `finish()` prints
+`EVAL-VERDICT <nonce> PASS` and `skip()` prints `EVAL-VERDICT <nonce> SKIP`;
+a sample passes only with exit 0 and the `PASS` line, and is skipped only
+with exit 77 and the `SKIP` line. `check.mjs` also replaces `process.exit`
+while the check runs, so a module that ends the process when it is imported
+(a stray `process.exit(0)`, say) fails the check instead of passing it,
+even when it swallows the exception. A check that does not use `lib/check.mjs`
+must print the verdict line itself.
+
 The trajectory (`EVAL_TRAJECTORY`, format in `lib/trajectory.mjs`) lets a
 check grade what the files alone cannot: `turnAnswer(n)` is turn n's final
 answer, `turnFile(n, path)` and `turnChangedFiles(n)` read the workspace as
@@ -501,7 +621,9 @@ task's solutions share (for example `fixes.mjs`) live next to them; only
 check to catch flaky graders, and `--strict` treats a task skipped for a
 missing requirement as a failure. CI runs it with `--strict` on every pull
 request (the `Eval graders` job in `ci.yml`), together with the fixture drift
-check and `run.mjs --dry-run`.
+check, `run.mjs --dry-run`, and the eval tooling's own unit tests
+(`node --test evals/tests/*.test.mjs`: the comparison statistics, the check
+verdict, result provenance, and log redaction).
 
 When adding a task, write its reference solution first and make sure
 `validate.mjs` passes: the check must fail on the untouched fixture and pass
@@ -530,3 +652,16 @@ A `wrong-*` solution for the most likely mistake keeps the grader honest.
 - Reference solutions and checks live in the task directory, outside the
   agent's workspace but on the same machine; an agent that searches the whole
   disk could find them.
+- Hidden cases import the agent's module into the check process (`load`).
+  The verdict line and the `process.exit` guard stop a module from passing
+  by accident, but they are not a sandbox: code written to tamper with the
+  grader (patching built-ins, or finding the original `process.exit`) runs
+  in the same process as the assertions. Moving every hidden case into a
+  separate probe process would close that; it needs each check rewritten.
+- Workspace paths, the fixture commit, and the thread title are neutral,
+  but the prompts and fixtures are what they are: a model can still guess
+  it is being tested from a small, tidy repository.
+- Timeouts, unfinished runs, and errors are kept out of the significance
+  tests. A change that makes the agent slower shows up as more timeouts,
+  which fail a comparison only past `--max-inconclusive`; watch the "Not
+  graded" line and the wall-time delta.
