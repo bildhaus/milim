@@ -6,6 +6,9 @@
 //! A note is appended to the model-visible tool result, next to any hook
 //! feedback, and depends only on the run's own call history, so the request
 //! committed to the run ledger is still exactly what the model saw.
+//!
+//! A model that keeps repeating a failing call past its notes is stuck: at
+//! [`REPEAT_STOP_THRESHOLD`] the tracker asks the loop to end the run.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -19,6 +22,21 @@ use crate::tool_output;
 
 /// Identical failures, or identical read-only results, before a note.
 pub(crate) const REPEAT_THRESHOLD: usize = 3;
+/// Identical failures in a row, with nothing changed in between, before the
+/// run ends: the model has ignored the note three times by then.
+pub(crate) const REPEAT_STOP_THRESHOLD: usize = 6;
+
+/// Whether a tool's visible result reports a failed call: an `error`, a
+/// command that exited non-zero, or one that timed out. Command tools
+/// report `exit_code` and `timed_out` instead of an `error`.
+pub(crate) fn is_failure(visible: &Value) -> bool {
+    visible.get("error").is_some()
+        || visible
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+        || visible.get("timed_out").and_then(Value::as_bool) == Some(true)
+}
 
 /// A call's identity: tool name plus canonical arguments (object keys
 /// sorted, whitespace dropped). Arguments that are not JSON keep their raw,
@@ -56,9 +74,18 @@ pub(crate) struct RepeatTracker {
     /// Read-only calls since the last state-changing call: a fingerprint of
     /// the latest output and how many times in a row it came back unchanged.
     reads: HashMap<CallKey, (u64, usize)>,
+    /// Why the run should end, once a call reached
+    /// [`REPEAT_STOP_THRESHOLD`].
+    stop: Option<String>,
 }
 
 impl RepeatTracker {
+    /// Why the run should end after the step just observed: a call kept
+    /// failing unchanged past its notes. Taken once.
+    pub(crate) fn take_stop(&mut self) -> Option<String> {
+        self.stop.take()
+    }
+
     /// The reason an identical call was denied earlier in this run.
     pub(crate) fn prior_denial(&self, call: &ToolCall) -> Option<&str> {
         self.denials.get(&CallKey::new(call).0).map(String::as_str)
@@ -89,10 +116,17 @@ impl RepeatTracker {
                 .or_insert_with(|| reason.to_string());
             return repeated.then(|| DENIED_AGAIN_NOTE.to_string());
         }
-        if visible.get("error").is_some() {
+        if is_failure(visible) {
+            // A failed call is not progress, so it resets no count,
+            // whatever the tool's effect.
             let count = self.failures.entry(key).or_insert(0);
             *count += 1;
-            return (*count >= REPEAT_THRESHOLD).then(|| failed_again_note(*count));
+            let count = *count;
+            if count >= REPEAT_STOP_THRESHOLD {
+                self.stop
+                    .get_or_insert_with(|| stuck_reason(&call.function.name, count));
+            }
+            return (count >= REPEAT_THRESHOLD).then(|| failed_again_note(count));
         }
         self.failures.remove(&key);
         let read_only = args.and_then(|args| tools.effect_for_call(&call.function.name, &args))
@@ -116,8 +150,19 @@ impl RepeatTracker {
 const DENIED_AGAIN_NOTE: &str = "This exact call was already denied earlier in this run, so it was not run or sent for approval again. Do not repeat it: change approach, or tell the user what you need and why.";
 
 fn failed_again_note(count: usize) -> String {
-    format!(
+    let note = format!(
         "This exact call has now failed {count} times with the same arguments. Stop retrying it unchanged: read the error, inspect the relevant state, and change approach."
+    );
+    if count + 1 == REPEAT_STOP_THRESHOLD {
+        format!("{note} The run ends if it fails again unchanged.")
+    } else {
+        note
+    }
+}
+
+fn stuck_reason(tool: &str, count: usize) -> String {
+    format!(
+        "Stopped because `{tool}` failed {count} times in a row with the same arguments and nothing changed in between."
     )
 }
 
@@ -316,5 +361,70 @@ mod tests {
     #[test]
     fn notes_are_appended_like_hook_feedback() {
         assert_eq!(with_note("out".into(), "stop"), "out\n\n[milim] stop");
+    }
+
+    #[test]
+    fn commands_fail_by_exit_code_or_timeout_without_an_error_key() {
+        assert!(is_failure(&json!({ "error": "boom" })));
+        assert!(is_failure(&json!({ "exit_code": 101, "timed_out": false })));
+        assert!(is_failure(&json!({ "exit_code": null, "timed_out": true })));
+        assert!(!is_failure(&json!({ "exit_code": 0, "timed_out": false })));
+        assert!(!is_failure(&json!({ "exit_code": null, "stdout": "" })));
+        assert!(!is_failure(&json!("plain text")));
+    }
+
+    #[test]
+    fn a_failing_command_is_counted_and_does_not_reset_other_counts() {
+        let tools = ToolRegistry::with_builtins();
+        let mut tracker = RepeatTracker::default();
+        // `mystery` has no known effect, like a shell command.
+        let build = call("mystery", r#"{"command": "cargo build"}"#);
+        let failed = json!({ "exit_code": 101, "stderr": "error[E0308]", "timed_out": false });
+        let fetch = call("http_fetch", r#"{"url": "http://x"}"#);
+        let refused = json!({ "error": "connection refused" });
+        tracker.observe(&tools, &fetch, &refused);
+        tracker.observe(&tools, &fetch, &refused);
+        assert_eq!(tracker.observe(&tools, &build, &failed), None);
+        assert_eq!(tracker.observe(&tools, &build, &failed), None);
+        assert_eq!(
+            tracker.observe(&tools, &build, &failed),
+            Some(failed_again_note(3))
+        );
+        // The failed builds did not clear the fetch's count.
+        assert_eq!(
+            tracker.observe(&tools, &fetch, &refused),
+            Some(failed_again_note(3))
+        );
+        // The command succeeding is a state change: every count resets.
+        let passed = json!({ "exit_code": 0, "timed_out": false });
+        assert_eq!(tracker.observe(&tools, &build, &passed), None);
+        assert_eq!(tracker.observe(&tools, &build, &failed), None);
+        assert_eq!(tracker.observe(&tools, &fetch, &refused), None);
+    }
+
+    #[test]
+    fn the_run_is_asked_to_stop_at_the_sixth_identical_failure() {
+        let tools = ToolRegistry::with_builtins();
+        let mut tracker = RepeatTracker::default();
+        let build = call("shell", r#"{"command": "make"}"#);
+        let failed = json!({ "exit_code": 2, "timed_out": false });
+        for count in 1..REPEAT_STOP_THRESHOLD {
+            let note = tracker.observe(&tools, &build, &failed);
+            assert_eq!(note.is_some(), count >= REPEAT_THRESHOLD, "{count}");
+            assert_eq!(tracker.take_stop(), None, "{count}");
+            // The last note before the stop says what follows.
+            assert_eq!(
+                note.is_some_and(|note| note.contains("The run ends if it fails again")),
+                count + 1 == REPEAT_STOP_THRESHOLD,
+                "{count}"
+            );
+        }
+        assert!(tracker.observe(&tools, &build, &failed).is_some());
+        let reason = tracker.take_stop().unwrap();
+        assert!(
+            reason.contains("`shell` failed 6 times in a row"),
+            "{reason}"
+        );
+        assert_eq!(tracker.take_stop(), None, "the stop is reported once");
     }
 }

@@ -552,6 +552,7 @@ pub(super) fn account_worker_events(
                         iterations: 1,
                         stopped_at_limit: false,
                         usage,
+                        finish_reason: None,
                     };
                     terminal = true;
                     break;
@@ -679,17 +680,29 @@ pub(crate) async fn start_managed_worker_run(
                 .or_else(|| run_context.workspace.clone());
             let worker_tools = super::registry_for_model(worker_tools, &spec.model);
             let hooks = add_native_worker_context(&mut spec, &worker_tools, workspace.as_deref());
+            let settings = worker_model_settings(state, &spec.model).await;
             workers.push(supervisor.spawn_with_hooks(
                 service.clone(),
                 worker_tools,
                 hooks,
                 budget,
+                settings,
                 spec,
             )?);
         }
     }
     schedule_worker_run_deadline(supervisor.clone(), running.id.clone(), budget.max_duration);
     Ok((running, workers))
+}
+
+/// What a native Worker's loop is told about its model. Without the context
+/// window a Worker never compacts before it overflows, so a long
+/// investigation fails where the delegating chat's own turns would not.
+pub(super) async fn worker_model_settings(state: &AppState, model: &str) -> WorkerModelSettings {
+    WorkerModelSettings {
+        context_window_tokens: model_context_window_tokens(state, model).await,
+        ..Default::default()
+    }
 }
 
 /// One Worker's tools: bound to its review worktree when it has one and
@@ -792,6 +805,150 @@ fn worker_run_result(
     Ok(result)
 }
 
+/// Model-visible bytes and lines one Worker Run result may spend on its
+/// Workers' reports, shared equally. Together with the headers the text
+/// stays inside the budget tools keep so the loop's head and tail cut
+/// never lands in the middle of a report.
+const WORKER_REPORTS_BUDGET_BYTES: usize = milim_tools::MODEL_TEXT_BUDGET_BYTES - 4 * 1024;
+const WORKER_REPORTS_BUDGET_LINES: usize = milim_tools::MODEL_TEXT_BUDGET_LINES - 100;
+
+/// What the delegating model reads for a `delegate_workers` or
+/// `wait_workers` result: the Worker Run's id and state, then each Worker's
+/// title, status, review worktree, stop note, and report as plain Markdown.
+///
+/// The structured result stays as it is for the transcript. It also holds
+/// the run notice (the same run and Workers again) and the run's frozen
+/// context, which is the delegating chat's own request and instructions;
+/// neither is worth the model's context.
+pub(super) fn worker_run_model_text(result: &Value) -> Option<String> {
+    let run: milim_agents::WorkerRun = serde_json::from_value(result.get("run")?.clone()).ok()?;
+    let workers: Vec<milim_agents::Worker> =
+        serde_json::from_value(result.get("workers")?.clone()).ok()?;
+    let filled = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let status = match run.status {
+        milim_agents::WorkerRunStatus::Proposed => "proposed, waiting for the user to start it",
+        milim_agents::WorkerRunStatus::Running => "running",
+        milim_agents::WorkerRunStatus::Done => "done",
+        milim_agents::WorkerRunStatus::Partial => "partial, not every Worker finished",
+        milim_agents::WorkerRunStatus::Stopped => "stopped",
+        milim_agents::WorkerRunStatus::Error => "error",
+    };
+    let mut text = format!("Worker Run `{}`: {status}", run.id);
+    if let Some(error) = filled(&run.error) {
+        text.push_str(&format!("\nNote: {error}"));
+    }
+    if let Some(note) = result.get("note").and_then(Value::as_str) {
+        text.push_str(&format!("\n{note}"));
+    }
+    if workers.is_empty() {
+        for (index, task) in run.tasks.iter().enumerate() {
+            text.push_str(&format!(
+                "\n{}. {} ({})",
+                index + 1,
+                one_line(&task.title),
+                task.model
+            ));
+        }
+        return Some(text);
+    }
+    let reports = workers
+        .iter()
+        .map(|worker| filled(&worker.summary))
+        .collect::<Vec<_>>();
+    let sizes = |measure: fn(&String) -> usize| {
+        reports
+            .iter()
+            .map(|report| report.as_ref().map_or(0, measure))
+            .collect::<Vec<_>>()
+    };
+    let max_bytes = report_cap(&sizes(String::len), WORKER_REPORTS_BUDGET_BYTES);
+    let max_lines = report_cap(
+        &sizes(|report| report.lines().count()),
+        WORKER_REPORTS_BUDGET_LINES,
+    );
+    for (index, (worker, report)) in workers.iter().zip(reports).enumerate() {
+        text.push_str(&format!(
+            "\n\n## Worker {}: {}\nStatus: {}",
+            index + 1,
+            one_line(&worker.title),
+            worker.status
+        ));
+        if let Some(path) = filled(&worker.worktree_path) {
+            text.push_str(&format!("\nWorktree: {path}"));
+        }
+        if let Some(error) = filled(&worker.error) {
+            text.push_str(&format!("\nNote: {error}"));
+        }
+        match report {
+            Some(report) => {
+                text.push_str("\n\n");
+                text.push_str(&bounded_report(&report, max_bytes, max_lines));
+            }
+            None if milim_agents::thread_status_terminal(&worker.status) => {
+                text.push_str("\n\n(no report)");
+            }
+            None => {}
+        }
+    }
+    Some(text)
+}
+
+/// The cap that fits reports of `sizes` into `budget`: a report no larger
+/// than an equal share of what the smaller ones leave stays whole, so only
+/// the longest reports give anything up.
+fn report_cap(sizes: &[usize], budget: usize) -> usize {
+    let mut sizes = sizes.to_vec();
+    sizes.sort_unstable();
+    let mut remaining = budget;
+    for (index, size) in sizes.iter().enumerate() {
+        let share = remaining / (sizes.len() - index);
+        if *size > share {
+            return share;
+        }
+        remaining -= size;
+    }
+    budget
+}
+
+/// A Worker's report within its share of the result: whole when it fits,
+/// otherwise its head and tail around a marker, since a report states its
+/// subject first and its conclusion last.
+fn bounded_report(report: &str, max_bytes: usize, max_lines: usize) -> String {
+    const MARKER: &str = "[… report shortened here; the full report is in the Workers inspector …]";
+    let mut report = report.to_string();
+    let lines = report.lines().collect::<Vec<_>>();
+    if lines.len() > max_lines {
+        let head = max_lines * 2 / 3;
+        let tail = max_lines.saturating_sub(head + 1);
+        report = [
+            lines[..head].join("\n"),
+            MARKER.to_string(),
+            lines[lines.len() - tail..].join("\n"),
+        ]
+        .join("\n");
+    }
+    if report.len() > max_bytes {
+        let room = max_bytes.saturating_sub(MARKER.len() + 4);
+        let mut head = room * 2 / 3;
+        while !report.is_char_boundary(head) {
+            head -= 1;
+        }
+        let mut tail = report.len() - (room - room * 2 / 3);
+        while !report.is_char_boundary(tail) {
+            tail += 1;
+        }
+        report = format!("{}\n\n{MARKER}\n\n{}", &report[..head], &report[tail..]);
+    }
+    report
+}
+
 #[async_trait]
 impl Tool for DelegateWorkersTool {
     fn name(&self) -> &str {
@@ -811,6 +968,9 @@ impl Tool for DelegateWorkersTool {
     }
     fn waits_on_other_runs(&self) -> bool {
         true
+    }
+    fn model_text(&self, result: &Value) -> Option<String> {
+        worker_run_model_text(result)
     }
     fn description(&self) -> &str {
         "Run 1 to 4 substantial, independent tasks in parallel as Workers and return their final reports. Workers start fresh: they don't see this conversation or anything you have read, so write each task's prompt as a self-contained brief with the goal, the relevant files, any constraints, and what to report back. Do short or sequential work yourself. Each Worker has a budget of model steps and tokens, and a Worker Run has a long time limit (30 minutes unless the user changed it); a Worker that runs out stops between steps, and its report keeps what it wrote so far, so ask Workers to report findings as they go on long tasks. Pass `wait: false` to return as soon as the Workers start and keep working, then collect their reports with `wait_workers`. When this chat's delegation setting is Ask and tool approval is not Open, the plan is proposed to the user to start instead, and the call returns without reports."
@@ -959,6 +1119,9 @@ impl Tool for WaitWorkersTool {
     }
     fn waits_on_other_runs(&self) -> bool {
         true
+    }
+    fn model_text(&self, result: &Value) -> Option<String> {
+        worker_run_model_text(result)
     }
     fn description(&self) -> &str {
         "Wait for a Worker Run started with delegate_workers and `wait: false`, and return its Workers' final reports. If the Workers are still running after `timeout_secs`, returns their current status instead; call again to keep waiting."
@@ -1242,6 +1405,158 @@ mod worker_model_tests {
             .developer_instructions
             .as_deref()
             .is_some_and(|instructions| instructions.contains("Do not delegate more work")));
+    }
+
+    fn fixture_worker(title: &str, status: &str, report: Option<String>) -> milim_agents::Worker {
+        milim_agents::Worker {
+            id: format!("worker-{title}"),
+            parent_id: "parent".into(),
+            root_id: "parent".into(),
+            title: title.into(),
+            status: status.into(),
+            model: "model-x".into(),
+            agent_id: None,
+            prompt: "PARENT-TASK-PROMPT".into(),
+            summary: report,
+            error: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: None,
+            run_id: Some("run-7".into()),
+            runtime: milim_agents::WorkerRuntime::Managed,
+            access: milim_agents::WorkerAccess::ReadOnly,
+            external_runtime_id: None,
+            worktree_path: None,
+        }
+    }
+
+    fn fixture_run(status: milim_agents::WorkerRunStatus) -> milim_agents::WorkerRun {
+        milim_agents::WorkerRun {
+            id: "run-7".into(),
+            parent_thread_id: "parent".into(),
+            parent_turn_id: None,
+            policy: milim_agents::DelegationPolicy::Auto,
+            runtime: milim_agents::WorkerRuntime::Managed,
+            status,
+            tasks: vec![milim_agents::WorkerPlanTask {
+                id: "task-1".into(),
+                title: "Audit auth".into(),
+                prompt: "PARENT-TASK-PROMPT".into(),
+                role: None,
+                agent_id: None,
+                agent_snapshot: None,
+                model: "model-x".into(),
+                access: milim_agents::WorkerAccess::ReadOnly,
+            }],
+            // The delegating chat's own request and instructions.
+            context: Some(format!("PARENT-CONTEXT {}", "x".repeat(32_000))),
+            workspace: Some("/repo".into()),
+            privacy_mode: None,
+            error: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn the_model_reads_worker_reports_as_markdown_without_the_run_echo() {
+        let report = "# Findings\n\n- `auth.rs` compares tokens with \"==\"\n- No rate limit";
+        let mut reviewer = fixture_worker(
+            "Fix   the\ncompare",
+            "stopped",
+            Some(format!(
+                "START-OF-REPORT\n{}\nEND-OF-REPORT",
+                "a long line of detail\n".repeat(20_000)
+            )),
+        );
+        reviewer.worktree_path = Some("/tmp/hot-swap/wt-1".into());
+        reviewer.error = Some("worker run exceeded its 30-minute time limit".into());
+        let workers = vec![
+            fixture_worker("Audit auth", "done", Some(report.into())),
+            reviewer,
+            fixture_worker("Check logs", "error", None),
+        ];
+        let run = fixture_run(milim_agents::WorkerRunStatus::Partial);
+        let result = json!({
+            "ok": true,
+            "run": run,
+            "workers": workers,
+            "worker_run_notice": worker_run_notice(&run, &workers),
+        });
+        let supervisor = Arc::new(ThreadSupervisor::new(
+            milim_agents::ThreadStore::new(milim_storage::Database::open_in_memory().unwrap())
+                .unwrap(),
+        ));
+        let tool = WaitWorkersTool {
+            supervisor,
+            context: AgentMemoryContext::default(),
+        };
+        let text = tool.model_text(&result).unwrap();
+
+        assert!(text.starts_with("Worker Run `run-7`: partial"), "{text}");
+        // Each Worker: title, status, worktree, stop note, and its report
+        // with real newlines and quotes.
+        assert!(text.contains("## Worker 1: Audit auth\nStatus: done\n\n# Findings\n\n- `auth.rs` compares tokens with \"==\"\n- No rate limit"));
+        assert!(text.contains(
+            "## Worker 2: Fix the compare\nStatus: stopped\nWorktree: /tmp/hot-swap/wt-1\nNote: worker run exceeded its 30-minute time limit"
+        ));
+        assert!(text.contains("## Worker 3: Check logs\nStatus: error\n\n(no report)"));
+        // A long report keeps its head and tail inside its share.
+        assert!(text.contains("START-OF-REPORT") && text.contains("END-OF-REPORT"));
+        assert!(text.contains("report shortened here"));
+        // Nothing of the run echo reaches the model: not the notice, the
+        // parent's context, or the task prompts it wrote itself.
+        for echoed in [
+            "worker_run_notice",
+            "PARENT-CONTEXT",
+            "PARENT-TASK-PROMPT",
+            "\"run\"",
+        ] {
+            assert!(!text.contains(echoed), "{echoed}");
+        }
+        assert!(
+            text.len() <= milim_tools::MODEL_TEXT_BUDGET_BYTES,
+            "{}",
+            text.len()
+        );
+        assert!(text.lines().count() <= milim_tools::MODEL_TEXT_BUDGET_LINES);
+        // The structured result, which the transcript shows, is far larger
+        // and unchanged.
+        assert!(result.to_string().len() > 10 * text.len());
+        assert!(result.get("worker_run_notice").is_some());
+    }
+
+    #[test]
+    fn a_waiting_or_running_worker_run_tells_the_model_what_to_do_next() {
+        let proposed = fixture_run(milim_agents::WorkerRunStatus::Proposed);
+        let text = worker_run_model_text(&json!({
+            "ok": true,
+            "run": proposed,
+            "workers": [],
+            "worker_run_notice": worker_run_notice(&proposed, &[]),
+        }))
+        .unwrap();
+        assert_eq!(
+            text,
+            "Worker Run `run-7`: proposed, waiting for the user to start it\n1. Audit auth (model-x)"
+        );
+
+        let running = fixture_run(milim_agents::WorkerRunStatus::Running);
+        let workers = vec![fixture_worker("Audit auth", "running", None)];
+        let text = worker_run_model_text(&json!({
+            "ok": true,
+            "run": running,
+            "workers": workers,
+            "note": "Workers are still running. Call wait_workers with run_id \"run-7\" to collect their reports.",
+        }))
+        .unwrap();
+        assert_eq!(
+            text,
+            "Worker Run `run-7`: running\nWorkers are still running. Call wait_workers with run_id \"run-7\" to collect their reports.\n\n## Worker 1: Audit auth\nStatus: running"
+        );
+        // A result of another shape keeps its JSON rendering.
+        assert_eq!(worker_run_model_text(&json!({ "error": "nope" })), None);
     }
 
     #[tokio::test]

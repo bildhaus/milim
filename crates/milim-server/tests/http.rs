@@ -372,10 +372,12 @@ impl ModelService for ChildThreadToolBackend {
             .map(|message| message.text_content())
             .collect();
         // A background delegation collects its reports with `wait_workers`.
+        // The model reads the Run as Markdown that opens with its id:
+        // "Worker Run `<id>`: running".
         let wait_call = (last_user.contains("in the background") && tool_replies.len() == 1)
-            .then(|| serde_json::from_str::<Value>(&tool_replies[0]).ok())
+            .then(|| tool_replies[0].strip_prefix("Worker Run `"))
             .flatten()
-            .and_then(|reply| reply["run"]["id"].as_str().map(str::to_string))
+            .and_then(|rest| rest.split('`').next())
             .map(|run_id| json!({ "run_id": run_id, "timeout_secs": 30 }).to_string());
         let collected = last_user.contains("in the background") && tool_replies.len() == 2;
         let stream = async_stream::stream! {
