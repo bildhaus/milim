@@ -1,6 +1,6 @@
 {
   "name": "milim-mobile",
-  "version": "0.2.77",
+  "version": "0.2.78",
   "private": true,
   "scripts": {
     "android": "react-native run-android",
