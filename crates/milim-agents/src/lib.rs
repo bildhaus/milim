@@ -2206,8 +2206,8 @@ async fn compact_context(
     })
 }
 
-/// Whether running `call` again is harmless, which decides how the stub of
-/// its elided output is worded. A call the run's tools do not know (one
+/// Whether running `call` again is harmless, which decides what the stub of
+/// its elided output says. A call the run's tools do not know (one
 /// replayed from a turn with other tools) counts as not repeatable.
 fn call_is_read_only(registry: &ToolRegistry, call: &ToolCall) -> bool {
     let call = resolve_proxy_call(registry, call.clone());
