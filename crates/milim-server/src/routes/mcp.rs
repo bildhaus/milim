@@ -119,22 +119,46 @@ mod skill_tool_tests {
         assert_eq!(load.effect(), ToolEffect::ReadOnly);
         assert_eq!(load.concurrency(), milim_tools::ToolConcurrency::Parallel);
 
-        let loaded = load.invoke(json!({ "name": "release" })).await.unwrap();
+        // The user's skill keeps the bare name; the repository's same-named
+        // skill loads only as `project:<name>` and says where it comes from.
+        let user = load.invoke(json!({ "name": "release" })).await.unwrap();
+        assert_eq!(user["instructions"], "User body.");
+        assert!(!load
+            .model_text(&user)
+            .unwrap()
+            .contains(milim_skills::PROJECT_SKILL_NOTICE));
+
+        let loaded = load
+            .invoke(json!({ "name": "project:release" }))
+            .await
+            .unwrap();
         assert_eq!(loaded["source"], "project");
+        assert_eq!(loaded["name"], "project:Release");
         assert_eq!(loaded["instructions"], "Run scripts/cut.sh.");
         assert_eq!(loaded["files"], json!(["scripts/cut.sh"]));
         let text = load.model_text(&loaded).unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "# Skill: project:Release\n{}\n",
+                milim_skills::PROJECT_SKILL_NOTICE
+            )),
+            "{text}"
+        );
         assert!(text.contains("Run scripts/cut.sh."));
         assert!(text.contains("- scripts/cut.sh"));
 
         let file = load
-            .invoke(json!({ "name": "Release", "file": "scripts/cut.sh" }))
+            .invoke(json!({ "name": "project:Release", "file": "scripts/cut.sh" }))
             .await
             .unwrap();
         assert_eq!(file["content"], "echo cut");
         assert_eq!(load.model_text(&file).unwrap(), "echo cut");
         assert!(load
-            .invoke(json!({ "name": "Release", "file": "../../../outside.txt" }))
+            .invoke(json!({ "name": "project:Release", "file": "../../../outside.txt" }))
+            .await
+            .is_err());
+        assert!(load
+            .invoke(json!({ "name": "Release", "file": "scripts/cut.sh" }))
             .await
             .is_err());
         let _ = std::fs::remove_dir_all(workspace);
@@ -243,7 +267,7 @@ impl Tool for MilimSkillSearchTool {
         Ok(json!({
             "skills": skills.into_iter().map(|skill| json!({
                 "id": skill.id,
-                "name": skill.name,
+                "name": milim_skills::listed_skill_name(&skill),
                 "description": compact_skill_description(&skill.description),
             })).collect::<Vec<_>>()
         }))
@@ -286,6 +310,11 @@ impl Tool for LoadSkillTool {
         }
         let name = result.get("name")?.as_str()?;
         let mut text = format!("# Skill: {name}\n");
+        if result.get("source").and_then(Value::as_str) == Some(milim_skills::PROJECT_SKILL_SOURCE)
+        {
+            text.push_str(milim_skills::PROJECT_SKILL_NOTICE);
+            text.push('\n');
+        }
         if let Some(description) = result
             .get("description")
             .and_then(Value::as_str)

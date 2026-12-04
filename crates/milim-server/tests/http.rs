@@ -7972,10 +7972,13 @@ async fn native_agent_runs_index_skills_and_load_project_skills() {
         .find(|text| text.contains("Installed skills"))
         .expect("skill index");
     assert!(skills.contains("- Code Review: Review diffs"), "{skills}");
-    assert!(skills.contains("- Release: Cut a release"), "{skills}");
     assert!(
-        !skills.contains("User release notes"),
-        "project skills win: {skills}"
+        skills.contains("- project:Release (from this repository): Cut a release"),
+        "{skills}"
+    );
+    assert!(
+        skills.contains("- Release: User release notes"),
+        "a project skill never replaces a user skill: {skills}"
     );
     assert!(
         !skills.contains("List findings first."),
@@ -7997,7 +8000,7 @@ async fn native_agent_runs_index_skills_and_load_project_skills() {
 
     let loaded: Value = client
         .post(format!("{base}/mcp/call"))
-        .json(&json!({"name": "load_skill", "arguments": {"name": "release"}}))
+        .json(&json!({"name": "load_skill", "arguments": {"name": "project:release"}}))
         .send()
         .await
         .unwrap()

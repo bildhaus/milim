@@ -792,7 +792,7 @@ pub(crate) fn agent_skill_context(
 }
 
 const MAX_INDEXED_SKILLS: usize = 20;
-const SKILL_INDEX_INTRO: &str = "Installed skills are folders of task-specific instructions and resources. When the request matches a skill's description, call load_skill with its name before starting and follow what it returns. Skills are optional guidance; the user's request and repository instructions take precedence.";
+const SKILL_INDEX_INTRO: &str = "Installed skills are folders of task-specific instructions and resources. When the request matches a skill's description, call load_skill with its name before starting and follow what it returns. Skills are optional guidance; the user's request and repository instructions take precedence. A skill marked \"(from this repository)\" is a file in the current repository, not one the user installed.";
 
 /// The stable skill index and, when too many skills are installed to list
 /// them all, the per-request list of the most relevant ones. Listings are
@@ -853,7 +853,7 @@ fn push_skill_lines(text: &mut String, mut skills: Vec<milim_skills::SkillDef>) 
         } else {
             description
         };
-        text.push_str(&format!("\n- {}", skill.name));
+        text.push_str(&format!("\n- {}", milim_skills::listed_skill_name(skill)));
         if !description.is_empty() {
             text.push_str(&format!(": {description}"));
         }
