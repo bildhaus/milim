@@ -6,10 +6,16 @@ import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import { openExternalUrl, type ChatArtifact } from "../api";
 import { extractArtifactsFromContent, isPreviewableArtifact } from "../lib/artifacts";
+import {
+  approveRemoteContent,
+  classifyMarkdownImageSource,
+  isRemoteContentApproved,
+  markdownLinkTarget,
+} from "../lib/markdownUrls";
 import { markPerfRender } from "../lib/perf";
 import { highlightSyntax, type SyntaxNode } from "../lib/syntaxHighlight";
 import { CodeBlock } from "./CodeBlock";
-import { ExternalLink } from "./icons";
+import { ExternalLink, Image as ImageIcon } from "./icons";
 import { MermaidDiagram } from "./MermaidDiagram";
 
 type MarkdownRehypePlugins = NonNullable<ComponentProps<typeof ReactMarkdown>["rehypePlugins"]>;
@@ -23,6 +29,12 @@ type MarkdownProps = {
   collapseArtifacts?: boolean;
   renderMermaid?: boolean;
   sourceLinks?: boolean;
+  /**
+   * Remote images wait for a click by default, because loading one sends a
+   * request the reader did not make. `"auto"` is for surfaces whose content
+   * the model did not write, such as GitHub pull request bodies.
+   */
+  remoteImages?: "click" | "auto";
 };
 
 type MarkdownRehypePlugin = MarkdownRehypePlugins[number];
@@ -228,10 +240,89 @@ export function sourceLinkDetails(
   }
 }
 
+/** Every Markdown link click is handled here; the webview never navigates. */
 function openMarkdownLink(event: MouseEvent<HTMLAnchorElement>, href: string | undefined): void {
-  if (!isHttpHref(href)) return;
   event.preventDefault();
-  void openExternalUrl(href).catch((error) => console.warn("failed to open link", error));
+  // `auxclick` also fires for the right button, which only opens the context menu.
+  if (event.type === "auxclick" && event.button !== 1) return;
+  const target = markdownLinkTarget(href);
+  if (target.kind === "external") {
+    void openExternalUrl(target.url).catch((error) => console.warn("failed to open link", error));
+  } else if (target.kind === "fragment") {
+    const scope = event.currentTarget.closest(".md") ?? document;
+    const anchor = Array.from(scope.querySelectorAll("[id]")).find((element) => element.id === target.id)
+      ?? document.getElementById(target.id);
+    anchor?.scrollIntoView({ block: "nearest" });
+  }
+}
+
+type MarkdownImageProps = {
+  src?: string;
+  alt?: string;
+  title?: string;
+  width?: number | string;
+  height?: number | string;
+};
+
+function RemoteImage({ host, src, alt, title, width, height }: MarkdownImageProps & { host: string; src: string }) {
+  const approvalKey = `image:${src}`;
+  const [requested, setRequested] = useState(() => isRemoteContentApproved(approvalKey));
+  const [failed, setFailed] = useState(false);
+  if (requested && !failed) {
+    return (
+      <img
+        src={src}
+        alt={alt ?? ""}
+        title={title}
+        width={width}
+        height={height}
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  return (
+    <span className="md-remote-image" data-testid="md-remote-image">
+      <button
+        type="button"
+        title={src}
+        aria-label={`${failed ? "Retry loading" : "Load"} image from ${host}`}
+        onClick={(event) => {
+          // The image may sit inside a link; loading it must not follow that link.
+          event.preventDefault();
+          event.stopPropagation();
+          approveRemoteContent(approvalKey);
+          setFailed(false);
+          setRequested(true);
+        }}
+      >
+        <ImageIcon size={12} aria-hidden="true" />
+        {failed ? "Retry image" : "Load image"}
+      </button>
+      <span className="md-remote-image-host" dir="ltr">{host}</span>
+      {failed
+        ? <span className="md-remote-image-alt">Could not load</span>
+        : alt ? <span className="md-remote-image-alt">{alt}</span> : null}
+    </span>
+  );
+}
+
+function MarkdownImage({ remoteImages, ...image }: MarkdownImageProps & { remoteImages: "click" | "auto" }) {
+  const source = classifyMarkdownImageSource(image.src);
+  if (source.kind === "blocked" || !image.src) return image.alt ? <span>{image.alt}</span> : null;
+  if (source.kind === "remote" && remoteImages === "click") {
+    return <RemoteImage {...image} src={image.src} host={source.host} />;
+  }
+  return (
+    <img
+      src={image.src}
+      alt={image.alt ?? ""}
+      title={image.title}
+      width={image.width}
+      height={image.height}
+      referrerPolicy={source.kind === "remote" ? "no-referrer" : undefined}
+    />
+  );
 }
 
 function SourceLink({
@@ -293,6 +384,7 @@ function SourceLink({
         aria-label={`${label}, ${source.host}, opens in browser`}
         aria-describedby={previewOpen ? previewId : undefined}
         onClick={(event) => openMarkdownLink(event, href)}
+        onAuxClick={(event) => openMarkdownLink(event, href)}
         onFocus={() => setPreviewOpen(true)}
         onBlur={() => setPreviewOpen(false)}
         onMouseEnter={() => setPreviewOpen(true)}
@@ -328,6 +420,7 @@ function MarkdownBody({
   collapseArtifacts = true,
   renderMermaid = false,
   sourceLinks = false,
+  remoteImages = "click",
 }: MarkdownProps) {
   const effectivePreviewArtifacts = useMemo(
     () =>
@@ -375,7 +468,13 @@ function MarkdownBody({
           const source = sourceLinks ? sourceLinkDetails(href) : null;
           if (!source || !href) {
             return (
-              <a href={href} target="_blank" rel="noreferrer" onClick={(event) => openMarkdownLink(event, href)}>
+              <a
+                href={href}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(event) => openMarkdownLink(event, href)}
+                onAuxClick={(event) => openMarkdownLink(event, href)}
+              >
                 {children}
               </a>
             );
@@ -385,6 +484,11 @@ function MarkdownBody({
             <SourceLink href={href} label={label} source={source}>{children}</SourceLink>
           );
         },
+        img: ({ src, alt, title, width, height }) => (
+          <MarkdownImage src={src} alt={alt} title={title} width={width} height={height} remoteImages={remoteImages} />
+        ),
+        // `<picture><source srcset>` would fetch around the image gate.
+        ...(remoteImages === "click" ? { source: () => null } : {}),
       }}
     >
       {content}

@@ -2488,6 +2488,35 @@ g.native-chart-mark:focus-visible .native-chart-point {
 .md-source-preview strong { overflow: hidden; color: var(--primary-text); text-overflow: ellipsis; white-space: nowrap; }
 .md-source-preview code { overflow: hidden; color: var(--tertiary-text); font: 10px/1.3 var(--mono); text-overflow: ellipsis; white-space: nowrap; }
 .md img { max-width: 100%; height: auto; }
+.md-remote-image {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 8px 2px 2px;
+  border: 1px dashed var(--border-secondary);
+  border-radius: 7px;
+  color: var(--tertiary-text);
+  font-size: 11px;
+  vertical-align: middle;
+}
+.md-remote-image button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-primary);
+  border-radius: 5px;
+  background: var(--chip-hover);
+  color: var(--primary-text);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.md-remote-image button:hover { border-color: var(--focus-border); }
+.md-remote-image button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.md-remote-image-host { font: 10px/1.2 var(--mono); overflow-wrap: anywhere; }
+.md-remote-image-alt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .md blockquote { margin: 0 0 10px; padding: 2px 12px; border-left: 3px solid var(--border-secondary); color: var(--secondary-text); }
 .md hr { border: none; border-top: 1px solid var(--border-primary); margin: 14px 0; }
 .md table { border-collapse: collapse; margin: 0 0 10px; font-size: 13px; display: block; overflow-x: auto; }
@@ -2653,6 +2682,18 @@ g.native-chart-mark:focus-visible .native-chart-point {
 .mermaid-svg { display: flex; justify-content: center; min-width: 0; width: 100%; }
 .mermaid-svg svg { display: block; width: auto; max-width: 100%; height: auto; max-height: 70vh; }
 .mermaid-status { padding: 34px 12px; color: var(--tertiary-text); text-align: center; }
+.mermaid-blocked { padding: 18px 12px; font-size: 12px; }
+.mermaid-blocked p { margin: 0 0 10px; }
+.mermaid-blocked button {
+  padding: 4px 10px;
+  border: 1px solid var(--border-primary);
+  border-radius: 6px;
+  background: var(--chip-hover);
+  color: var(--primary-text);
+  font: inherit;
+  cursor: pointer;
+}
+.mermaid-blocked button:hover { border-color: var(--focus-border); }
 .mermaid-source .code-block { margin: 0; border: 0; border-radius: 0; }
 .mermaid-error,
 .mermaid-notice { padding: 7px 10px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
