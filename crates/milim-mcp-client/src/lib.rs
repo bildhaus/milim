@@ -534,6 +534,17 @@ impl McpClient {
         cwd: Option<&str>,
         env: &HashMap<String, String>,
     ) -> Result<Arc<McpClient>> {
+        let (link, transport, notifications) = Self::spawn_stdio(command, args, cwd, env)?;
+        Self::initialize(link, transport, notifications).await
+    }
+
+    /// Spawn a stdio server and start reading from it, before any handshake.
+    fn spawn_stdio(
+        command: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &HashMap<String, String>,
+    ) -> Result<(Arc<Link>, Transport, mpsc::UnboundedReceiver<Value>)> {
         // On Windows, route through `cmd /C` so PATHEXT shims (npx.cmd, uvx.cmd)
         // resolve; elsewhere spawn the executable directly.
         let mut cmd = if cfg!(windows) {
@@ -576,7 +587,7 @@ impl McpClient {
         let transport = Transport::Stdio(Box::new(StdioTransport::start(
             child, tree, &link, secrets,
         )?));
-        Self::initialize(link, transport, notifications).await
+        Ok((link, transport, notifications))
     }
 
     /// Connect a Streamable HTTP server (or a legacy HTTP+SSE one).
@@ -894,6 +905,24 @@ fn base_child_env() -> HashMap<String, String> {
         .collect()
 }
 
+/// How long a failed write to a stdio server waits for the reason the
+/// connection closed. The reader records it after draining stderr.
+const CLOSE_REASON_WAIT: Duration = Duration::from_secs(1);
+
+/// The error for a request that could not be written. A write to a stdio
+/// server that already exited fails with a bare pipe error before the reader
+/// has recorded why the connection closed; that reason carries the server's
+/// last stderr output, so wait briefly for it and report it instead.
+async fn send_failure(link: &Link, transport: &Transport, error: SendError) -> SendError {
+    if !matches!(transport, Transport::Stdio(_)) {
+        return error;
+    }
+    match tokio::time::timeout(CLOSE_REASON_WAIT, link.wait_closed()).await {
+        Ok(reason) => SendError::Other(Error::Other(format!("MCP connection closed: {reason}"))),
+        Err(_) => error,
+    }
+}
+
 /// Send one request over `transport` and await its response by id.
 async fn exchange(
     link: &Link,
@@ -912,7 +941,9 @@ async fn exchange(
     let rx = link.register(id);
     let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     let outcome = tokio::time::timeout(timeout, async {
-        transport.send(&message).await?;
+        if let Err(error) = transport.send(&message).await {
+            return Err(send_failure(link, transport, error).await);
+        }
         rx.await
             .map_err(|_| SendError::Other(Error::Other("MCP connection closed".into())))
     })
@@ -3358,6 +3389,30 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("ghp_sup3rsecret"), "{error}");
+    }
+
+    /// The server is gone before the first write: its stdin is closed, but a
+    /// child still holds stderr open, so the reader has not yet recorded why
+    /// the connection closed when the write fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stdio_server_that_exits_before_the_first_write_reports_its_stderr() {
+        let args = vec![
+            "-c".to_string(),
+            "echo 'fatal: bad config' >&2; (sleep 0.25 <&- >&-) & exit 3".to_string(),
+        ];
+        let (link, transport, notifications) =
+            McpClient::spawn_stdio("sh", &args, None, &HashMap::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let error = match McpClient::initialize(link, transport, notifications).await {
+            Ok(_) => panic!("the server exited before the handshake"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("MCP connection closed"), "{error}");
+        assert!(
+            error.contains("Last stderr output:\nfatal: bad config"),
+            "{error}"
+        );
     }
 
     #[test]
