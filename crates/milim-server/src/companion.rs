@@ -1347,7 +1347,7 @@ mod hello_tests {
 
         bridge.set_enabled(true, 13);
         assert!(valid(&bridge.hello("host-a", &request(&key_id)).unwrap()));
-        bridge.revoke_device(&paired.device_id, 14);
+        bridge.revoke_device(&paired.device_id, 14).unwrap();
         let revoked = bridge.hello("host-a", &request(&key_id)).unwrap();
         assert!(well_formed(&revoked));
         assert!(!valid(&revoked));
