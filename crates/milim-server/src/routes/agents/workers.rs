@@ -680,7 +680,7 @@ pub(crate) async fn start_managed_worker_run(
                 .or_else(|| run_context.workspace.clone());
             let worker_tools = super::registry_for_model(worker_tools, &spec.model);
             let hooks = add_native_worker_context(&mut spec, &worker_tools, workspace.as_deref());
-            let settings = worker_model_settings(state, &spec.model).await;
+            let settings = worker_model_settings(state, &spec.parent_id, &spec.model).await;
             workers.push(supervisor.spawn_with_hooks(
                 service.clone(),
                 worker_tools,
@@ -697,11 +697,23 @@ pub(crate) async fn start_managed_worker_run(
 
 /// What a native Worker's loop is told about its model. Without the context
 /// window a Worker never compacts before it overflows, so a long
-/// investigation fails where the delegating chat's own turns would not.
-pub(super) async fn worker_model_settings(state: &AppState, model: &str) -> WorkerModelSettings {
+/// investigation fails where the delegating chat's own turns would not. The
+/// generation controls and reasoning effort are the ones the delegating
+/// chat has saved for that model, so a Worker on it runs as the chat does.
+pub(super) async fn worker_model_settings(
+    state: &AppState,
+    parent_thread_id: &str,
+    model: &str,
+) -> WorkerModelSettings {
+    let (sampling, reasoning_effort) = state
+        .control
+        .as_ref()
+        .map(|control| control.thread_model_generation(parent_thread_id, model))
+        .unwrap_or_default();
     WorkerModelSettings {
         context_window_tokens: model_context_window_tokens(state, model).await,
-        ..Default::default()
+        sampling,
+        reasoning_effort,
     }
 }
 
@@ -1557,6 +1569,78 @@ mod worker_model_tests {
         );
         // A result of another shape keeps its JSON rendering.
         assert_eq!(worker_run_model_text(&json!({ "error": "nope" })), None);
+    }
+
+    #[tokio::test]
+    async fn native_workers_use_the_chats_saved_settings_for_their_model() {
+        let store = Arc::new(
+            milim_storage::UserDataStore::new(milim_storage::Database::open_in_memory().unwrap())
+                .unwrap(),
+        );
+        let manager = crate::control::RunManager::new(store, "Fixture desktop").unwrap();
+        let state = AppState::new(
+            Arc::new(milim_inference::test_backend::TestBackend::new()),
+            Default::default(),
+        )
+        .with_control(manager.clone());
+        let created = manager
+            .command(
+                state.clone(),
+                None,
+                crate::control::ControlCommandV1 {
+                    command_id: "create-parent".into(),
+                    kind: crate::control::ControlCommandKindV1::ThreadCreate,
+                    thread_id: None,
+                    expected_revision: None,
+                    payload: json!({
+                        "id": "parent",
+                        "title": "Parent",
+                        "settings": {
+                            "model": "model-a",
+                            "reasoningEffortOverrides": { "model-b": "high", "model-c": "auto" },
+                            "generationOverrides": {
+                                "model-b": { "temperature": 0.2, "maxTokens": 4096 }
+                            }
+                        }
+                    }),
+                    confirmation_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            created.status,
+            crate::control::ControlCommandStatusV1::Applied
+        );
+
+        // A Worker on a model the chat has settings for runs with them.
+        let settings = worker_model_settings(&state, "parent", "model-b").await;
+        assert_eq!(
+            settings.reasoning_effort,
+            Some(milim_core::api::openai::ReasoningEffort::High)
+        );
+        assert_eq!(settings.sampling.temperature, Some(0.2));
+        assert_eq!(settings.sampling.max_tokens, Some(4096));
+        assert_eq!(
+            settings.sampling.prompt_cache_key, None,
+            "the Worker keys the cache by its own id, not the chat's"
+        );
+
+        // An effort saved without generation settings is read the same way.
+        let settings = worker_model_settings(&state, "parent", "model-c").await;
+        assert_eq!(
+            settings.reasoning_effort,
+            Some(milim_core::api::openai::ReasoningEffort::Auto)
+        );
+        assert_eq!(settings.sampling.temperature, None);
+
+        // Any other model, and a parent control does not know, keep the
+        // provider's defaults.
+        for (parent, model) in [("parent", "model-z"), ("missing", "model-b")] {
+            let settings = worker_model_settings(&state, parent, model).await;
+            assert_eq!(settings.reasoning_effort, None, "{parent} {model}");
+            assert_eq!(settings.sampling.temperature, None, "{parent} {model}");
+        }
     }
 
     #[tokio::test]
