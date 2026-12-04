@@ -34,7 +34,45 @@ const MAX_LIST_ENTRIES: usize = 1000;
 
 /// Resolve `rel` under `root`, rejecting `..` traversal and symlinks. An
 /// absolute path is accepted when it names a location inside `root`.
+///
+/// This is the rule for paths a tool writes to. Read-only tools use
+/// [`ReadFileTool::resolve_read_path`], which follows links that stay inside
+/// the workspace.
 pub fn resolve_workspace_path(root: &Path, rel: &str) -> Result<PathBuf> {
+    resolve_within(root, rel, false)
+}
+
+/// Why the link at `link` (a workspace path whose last component is a
+/// symlink or junction) cannot be used, naming the link and where it leads.
+fn link_error(canonical_root: &Path, link: &Path) -> Error {
+    let shown = |path: &Path| {
+        path.strip_prefix(canonical_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let name = shown(link);
+    Error::InvalidRequest(match std::fs::canonicalize(link) {
+        Ok(target) if !target.starts_with(canonical_root) => format!(
+            "{name} is a symlink or junction to {}, which is outside the workspace",
+            target.display()
+        ),
+        Ok(target) => format!(
+            "symlinks and junctions are not followed here: {name} links to {} inside the workspace; use that path instead",
+            shown(&target)
+        ),
+        Err(error) => format!(
+            "{name} is a symlink or junction whose target {} cannot be resolved: {error}",
+            std::fs::read_link(link).unwrap_or_default().display()
+        ),
+    })
+}
+
+/// [`resolve_workspace_path`], optionally following a symlink or junction
+/// whose resolved target is still inside the workspace (as pnpm's
+/// `node_modules` and linked monorepo packages are). The result is always the
+/// canonical path, so the caller never opens a path with a link left in it.
+fn resolve_within(root: &Path, rel: &str, follow_links: bool) -> Result<PathBuf> {
     let canonical_root = std::fs::canonicalize(root)?;
     let within;
     // A rooted path counts as absolute even without a drive (`/etc` on
@@ -71,17 +109,22 @@ pub fn resolve_workspace_path(root: &Path, rel: &str) -> Result<PathBuf> {
         }
         match std::fs::symlink_metadata(&out) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(Error::InvalidRequest(
-                        "workspace paths may not contain symlinks or junctions".into(),
-                    ));
+                let is_link = metadata.file_type().is_symlink();
+                if is_link && !follow_links {
+                    return Err(link_error(&canonical_root, &out));
                 }
-                let canonical = std::fs::canonicalize(&out)?;
-                if !canonical.starts_with(&canonical_root) {
-                    return Err(Error::InvalidRequest(
-                        "path resolves outside the workspace".into(),
-                    ));
-                }
+                let canonical = match std::fs::canonicalize(&out) {
+                    Ok(canonical) if canonical.starts_with(&canonical_root) => canonical,
+                    // A dangling link is refused too: writing "through" it
+                    // would create its target wherever it points.
+                    _ if is_link => return Err(link_error(&canonical_root, &out)),
+                    Ok(_) => {
+                        return Err(Error::InvalidRequest(
+                            "path resolves outside the workspace".into(),
+                        ))
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 out = canonical;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
@@ -386,6 +429,12 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
     resolve_workspace_path(root, rel)
 }
 
+/// [`safe_join`] for read-only tools: links that stay inside the workspace
+/// are followed.
+fn read_join(root: &Path, rel: &str) -> Result<PathBuf> {
+    resolve_within(root, rel, true)
+}
+
 /// [`explain_file_error`] suggesting similar names from the same directory,
 /// shown relative to `root`.
 fn explain(error: Error, root: &Path, path: &Path, shown: &str, tool: &str) -> Error {
@@ -455,9 +504,10 @@ impl ReadFileTool {
         Ok((offset, limit))
     }
 
-    /// Resolve a path `read_file` may open under `root`. Absolute paths inside
-    /// the registered tool output directory are accepted as well, so saved
-    /// oversized tool output stays readable from workspace-scoped runs.
+    /// Resolve a path `read_file` may open under `root`. A symlink or junction
+    /// is followed when its target is inside the workspace. Absolute paths
+    /// inside the registered tool output directory are accepted as well, so
+    /// saved oversized tool output stays readable from workspace-scoped runs.
     pub fn resolve_read_path(root: &Path, rel: &str) -> Result<PathBuf> {
         let requested = Path::new(rel);
         if requested.is_absolute() {
@@ -472,7 +522,7 @@ impl ReadFileTool {
                 }
             }
         }
-        resolve_workspace_path(root, rel)
+        read_join(root, rel)
     }
 
     /// Numbered-line text for the model: `  12\t<line>`, followed by a hint
@@ -631,7 +681,7 @@ impl Tool for ListDirTool {
                 .as_str()
                 .ok_or_else(|| Error::InvalidRequest("path must be a string".into()))?,
         };
-        let dir = safe_join(&self.root, rel)?;
+        let dir = read_join(&self.root, rel)?;
         Self::list(&dir).map_err(|error| explain(error, &self.root, &dir, rel, "list_dir"))
     }
 }
@@ -973,6 +1023,133 @@ mod tests {
             .to_string();
         assert!(missing_dir.contains("srcs does not exist"), "{missing_dir}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reads_follow_links_that_stay_inside_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let root = tmp();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        // pnpm layout: node_modules/lib -> ../.pnpm/lib@1/node_modules/lib
+        let store = root.join("node_modules/.pnpm/lib@1/node_modules/lib");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("index.js"), "module.exports = 1;").unwrap();
+        symlink(
+            ".pnpm/lib@1/node_modules/lib",
+            root.join("node_modules/lib"),
+        )
+        .unwrap();
+        symlink("node_modules/lib/index.js", root.join("entry.js")).unwrap();
+        symlink("entry.js", root.join("chained.js")).unwrap();
+
+        let tools = fs_tools(root.clone());
+        let by = |n: &str| tools.iter().find(|t| t.name() == n).unwrap().clone();
+        for path in ["node_modules/lib/index.js", "entry.js", "chained.js"] {
+            let read = by("read_file")
+                .invoke(json!({ "path": path }))
+                .await
+                .unwrap();
+            assert_eq!(read["content"], "module.exports = 1;", "{path}");
+            assert_eq!(
+                ReadFileTool::resolve_read_path(&root, path).unwrap(),
+                canonical.join("node_modules/.pnpm/lib@1/node_modules/lib/index.js"),
+                "the resolved path has no link left in it"
+            );
+        }
+        let listed = by("list_dir")
+            .invoke(json!({"path": "node_modules/lib"}))
+            .await
+            .unwrap();
+        assert_eq!(listed["entries"][0]["name"], "index.js");
+
+        // Writes keep refusing links, and say where the link leads.
+        let error = by("write_file")
+            .invoke(json!({"path": "node_modules/lib/index.js", "content": "changed"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "node_modules/lib links to node_modules/.pnpm/lib@1/node_modules/lib inside the workspace; use that path instead"
+            ),
+            "{error}"
+        );
+        assert!(resolve_workspace_path(&root, "entry.js").is_err());
+        assert_eq!(
+            std::fs::read_to_string(store.join("index.js")).unwrap(),
+            "module.exports = 1;"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_that_leave_the_workspace_are_named_with_their_target() {
+        use std::os::unix::fs::symlink;
+        let root = tmp();
+        let outside = std::fs::canonicalize(tmp()).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        symlink(&outside, root.join("pkg/escape")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("alias.txt")).unwrap();
+        // A link inside the workspace that leads to one leaving it.
+        symlink("pkg/escape", root.join("hop")).unwrap();
+        symlink(outside.join("missing.txt"), root.join("dangling.txt")).unwrap();
+        symlink("loop-b", root.join("loop-a")).unwrap();
+        symlink("loop-a", root.join("loop-b")).unwrap();
+
+        let read = |path: &str| {
+            ReadFileTool::resolve_read_path(&root, path)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            read("pkg/escape/secret.txt"),
+            format!(
+                "invalid request: pkg/escape is a symlink or junction to {}, which is outside the workspace",
+                outside.display()
+            )
+        );
+        let alias = read("alias.txt");
+        assert!(
+            alias.contains("alias.txt is a symlink or junction to")
+                && alias.contains(&outside.join("secret.txt").display().to_string()),
+            "{alias}"
+        );
+        assert!(read("hop/secret.txt").contains("hop is a symlink or junction to"));
+        let dangling = read("dangling.txt");
+        assert!(
+            dangling.contains("dangling.txt is a symlink or junction whose target")
+                && dangling.contains("missing.txt cannot be resolved"),
+            "{dangling}"
+        );
+        assert!(read("loop-a").contains("cannot be resolved"));
+
+        // The same links stay refused for writes; nothing is created outside.
+        let tools = fs_tools(root.clone());
+        let write = tools.iter().find(|t| t.name() == "write_file").unwrap();
+        for path in [
+            "pkg/escape/new.txt",
+            "alias.txt",
+            "dangling.txt",
+            "hop/new.txt",
+        ] {
+            let error = write
+                .invoke(json!({"path": path, "content": "no"}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("symlink or junction"), "{path}: {error}");
+        }
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("missing.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "secret"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[tokio::test]
