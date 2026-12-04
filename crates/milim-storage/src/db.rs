@@ -8516,7 +8516,11 @@ mod tests {
                 .execute(
                     "INSERT INTO user_sessions (id, session_json, sort_order, updated_at_ms)
                      VALUES (?1, ?2, ?3, 1)",
-                    params![id, serde_json::json!({ "id": id }).to_string(), sort_order as i64],
+                    params![
+                        id,
+                        serde_json::json!({ "id": id }).to_string(),
+                        sort_order as i64
+                    ],
                 )
                 .unwrap();
         }
