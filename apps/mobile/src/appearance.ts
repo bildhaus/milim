@@ -1,5 +1,5 @@
 import ReactNativeBlobUtil from 'react-native-blob-util';
-import {normalizeEndpoint} from './control/client';
+import {ensureEndpointVerified, normalizeEndpoint} from './control/client';
 
 const BACKGROUND_PREFIX = 'milim-appearance-background-';
 const MAX_BACKGROUND_BYTES = 8 * 1024 * 1024;
@@ -49,6 +49,7 @@ export async function fetchAppearanceBackground(
   const partialPath = `${path}.part`;
   const markerPath = `${path}.complete`;
   await ReactNativeBlobUtil.fs.unlink(partialPath).catch(() => undefined);
+  await ensureEndpointVerified(endpoint, deviceKey);
   const response = await ReactNativeBlobUtil.fetch(
     'GET',
     `${normalizeEndpoint(endpoint)}/control/v1/appearance/background?revision=${encodeURIComponent(revision)}`,

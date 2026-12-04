@@ -96,6 +96,37 @@ export function applyTimelinePage(
   };
 }
 
+/**
+ * Applies a fetched page to the replica as it is when the response arrives.
+ * Live events can land while the request is in flight, so the page may be
+ * older than the replica: items past the page's end are kept when they
+ * continue it without a gap, instead of being overwritten by the page.
+ */
+export function mergeTimelinePage(
+  latest: TimelineReplica,
+  page: TimelinePageV1,
+  mode: 'tail' | 'after' | 'before',
+): TimelineReplica {
+  const next = applyTimelinePage(latest, page, mode);
+  if (
+    !latest.epoch ||
+    next.epoch !== latest.epoch ||
+    latest.lastSeq === null ||
+    next.lastSeq === null ||
+    latest.lastSeq <= next.lastSeq
+  ) {
+    return next;
+  }
+  const end = next.lastSeq;
+  const newer = latest.items.filter(item => item.seq > end);
+  if (!newer.length || newer[0].seq !== end + 1) return next;
+  return {
+    ...next,
+    lastSeq: newer[newer.length - 1].seq,
+    items: [...next.items, ...newer],
+  };
+}
+
 export function applyControlEvent(
   current: TimelineReplica,
   event: ControlEventV1,

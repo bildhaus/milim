@@ -865,6 +865,170 @@ async fn loopback_router_rejects_dns_rebinding_hosts() {
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 }
 
+/// Independent HMAC-SHA256 so the test does not reuse the code under test.
+fn test_hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let inner = Sha256::new()
+        .chain_update(block.map(|byte| byte ^ 0x36))
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(block.map(|byte| byte ^ 0x5c))
+        .chain_update(inner)
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn mobile_companion_hello_proves_the_device_key_before_the_phone_sends_it() {
+    let state = control_mobile_test_state();
+    let main = spawn(state.clone()).await;
+    let mobile = spawn_mobile(state).await;
+    let client = reqwest::Client::new();
+
+    client
+        .post(format!("{main}/mobile/enabled"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let pairing: Value = client
+        .post(format!("{main}/mobile/pairing"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = pairing["path"]
+        .as_str()
+        .unwrap()
+        .split("secret=")
+        .nth(1)
+        .unwrap();
+    let paired: Value = client
+        .post(format!("{mobile}/mobile/pair"))
+        .json(&json!({ "pair_id": pairing["id"], "secret": secret }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = paired["device_key"].as_str().unwrap();
+    let device_id = paired["device_id"].as_str().unwrap();
+    let probe: Value = client
+        .get(format!("{mobile}/mobile"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host_id = probe["host_id"].as_str().unwrap();
+
+    let key_id = test_hmac_sha256_hex(key.as_bytes(), b"milim-hello-key-id-v1");
+    let client_nonce = "5a".repeat(32);
+    // No Authorization header: the phone has not sent its key yet.
+    let hello = |key_id: String| {
+        let request = client
+            .post(format!("{mobile}/mobile/hello"))
+            .json(&json!({ "key_id": key_id, "client_nonce": client_nonce }));
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<Value>().await.unwrap()
+        }
+    };
+    let proves_key = |body: &Value, key_id: &str| {
+        let message = format!(
+            "milim-hello-v1\n{host_id}\n{key_id}\n{client_nonce}\n{}",
+            body["server_nonce"].as_str().unwrap()
+        );
+        body["proof"] == test_hmac_sha256_hex(key.as_bytes(), message.as_bytes())
+    };
+    let shape = |body: &Value| {
+        let mut keys = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        (
+            keys.join(","),
+            body["server_nonce"].as_str().unwrap().len(),
+            body["proof"].as_str().unwrap().len(),
+        )
+    };
+
+    let known = hello(key_id.clone()).await;
+    assert_eq!(known["host_id"], host_id);
+    assert!(proves_key(&known, &key_id));
+    assert_eq!(shape(&known), ("host_id,proof,server_nonce".into(), 64, 64));
+    assert!(!known.to_string().contains(key));
+
+    // A replayed request gets a fresh nonce and therefore a fresh proof.
+    let repeated = hello(key_id.clone()).await;
+    assert_ne!(repeated["server_nonce"], known["server_nonce"]);
+    assert!(proves_key(&repeated, &key_id));
+
+    // An unknown device is answered exactly like a paired one, minus the proof.
+    let unknown_key_id = "0".repeat(64);
+    let unknown = hello(unknown_key_id.clone()).await;
+    assert_eq!(unknown["host_id"], host_id);
+    assert_eq!(shape(&unknown), shape(&known));
+    assert!(!proves_key(&unknown, &unknown_key_id));
+
+    for body in [
+        json!({ "key_id": "short", "client_nonce": client_nonce }),
+        json!({ "key_id": key_id, "client_nonce": "short" }),
+        json!({ "key_id": key_id, "client_nonce": "Z".repeat(64) }),
+    ] {
+        let response = client
+            .post(format!("{mobile}/mobile/hello"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // The main router serves the same handshake for a phone paired through it.
+    let via_main: Value = client
+        .post(format!("{main}/mobile/hello"))
+        .json(&json!({ "key_id": key_id, "client_nonce": client_nonce }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(proves_key(&via_main, &key_id));
+
+    // A revoked device is indistinguishable from one that never paired.
+    client
+        .delete(format!("{main}/mobile/devices/{device_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let revoked = hello(key_id.clone()).await;
+    assert_eq!(shape(&revoked), shape(&known));
+    assert!(!proves_key(&revoked, &key_id));
+}
+
 #[tokio::test]
 async fn mobile_router_accepts_lan_and_tailscale_hosts_only() {
     let base = spawn_mobile(control_mobile_test_state()).await;

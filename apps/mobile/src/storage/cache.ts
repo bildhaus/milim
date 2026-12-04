@@ -70,6 +70,17 @@ function initialize(): Promise<void> {
   return ready;
 }
 
+/**
+ * Random bytes from SQLite's generator, which is seeded from the operating
+ * system. Host verification uses it where the JavaScript runtime has no
+ * `crypto.getRandomValues`.
+ */
+export async function randomHex(byteLength = 32): Promise<string> {
+  await initialize();
+  const result = await db.execute('SELECT lower(hex(randomblob(?))) AS value', [byteLength]);
+  return String(result.rows[0]?.value ?? '');
+}
+
 export async function listHosts(): Promise<SavedHost[]> {
   await initialize();
   const result = await db.execute('SELECT metadata_json FROM hosts ORDER BY last_used_at DESC');

@@ -699,6 +699,122 @@ fn write_mobile_companion_persistence(
     }
 }
 
+/// Domain-separation labels for the `POST /mobile/hello` host-verification
+/// handshake. The phone derives the same values, so changing either breaks
+/// every existing pairing.
+const HELLO_KEY_ID_LABEL: &str = "milim-hello-key-id-v1";
+const HELLO_PROOF_LABEL: &str = "milim-hello-v1";
+const HELLO_KEY_ID_HEX_CHARS: usize = 64;
+const HELLO_MIN_NONCE_HEX_CHARS: usize = 32;
+const HELLO_MAX_NONCE_HEX_CHARS: usize = 128;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MobileHelloRequest {
+    pub key_id: String,
+    pub client_nonce: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MobileHelloResponse {
+    pub host_id: String,
+    pub server_nonce: String,
+    pub proof: String,
+}
+
+impl MobileCompanionBridge {
+    /// Prove to a paired phone that this desktop holds its device key, before
+    /// the phone sends that key anywhere.
+    ///
+    /// The phone names its key by `key_id` and supplies a fresh nonce; the
+    /// proof is an HMAC under the device key over the host ID and both nonces.
+    /// An unknown or revoked key ID, or a disabled companion, is answered with
+    /// a proof under a throwaway random key, so the response has the same
+    /// shape and cost either way and cannot be used to enumerate devices.
+    pub fn hello(
+        &self,
+        host_id: &str,
+        req: &MobileHelloRequest,
+    ) -> Result<MobileHelloResponse, String> {
+        if req.key_id.len() != HELLO_KEY_ID_HEX_CHARS || !is_lower_hex(&req.key_id) {
+            return Err("key_id must be 64 lowercase hex characters".to_string());
+        }
+        if !(HELLO_MIN_NONCE_HEX_CHARS..=HELLO_MAX_NONCE_HEX_CHARS)
+            .contains(&req.client_nonce.len())
+            || !is_lower_hex(&req.client_nonce)
+        {
+            return Err("client_nonce must be 32 to 128 lowercase hex characters".to_string());
+        }
+        let server_nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let mut key = secret_key("decoy");
+        {
+            let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+            // Every device is examined on every request: no early exit.
+            for device in &inner.devices {
+                let matches = constant_time_eq(&hello_key_id(&device.key), &req.key_id);
+                if matches && inner.enabled {
+                    key.clone_from(&device.key);
+                }
+            }
+        }
+        Ok(MobileHelloResponse {
+            proof: hello_proof(&key, host_id, &req.key_id, &req.client_nonce, &server_nonce),
+            host_id: host_id.to_string(),
+            server_nonce,
+        })
+    }
+}
+
+/// Public identifier of a device key: it selects the key without revealing it.
+fn hello_key_id(device_key: &str) -> String {
+    lower_hex(&hmac_sha256(
+        device_key.as_bytes(),
+        HELLO_KEY_ID_LABEL.as_bytes(),
+    ))
+}
+
+fn hello_proof(
+    device_key: &str,
+    host_id: &str,
+    key_id: &str,
+    client_nonce: &str,
+    server_nonce: &str,
+) -> String {
+    // The key ID and nonces are hex, so newline-joined fields are unambiguous.
+    let message =
+        format!("{HELLO_PROOF_LABEL}\n{host_id}\n{key_id}\n{client_nonce}\n{server_nonce}");
+    lower_hex(&hmac_sha256(device_key.as_bytes(), message.as_bytes()))
+}
+
+/// HMAC-SHA256 (RFC 2104) over the workspace `sha2` dependency.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK_BYTES: usize = 64;
+    let mut block = [0u8; BLOCK_BYTES];
+    if key.len() > BLOCK_BYTES {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|byte| byte ^ 0x36));
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(block.map(|byte| byte ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,5 +1147,176 @@ mod tests {
                 6 + PAIRING_REQUEST_TTL_SECS,
             )
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod hello_tests {
+    use super::*;
+
+    fn paired_bridge() -> (MobileCompanionBridge, MobilePairResponse) {
+        let bridge = MobileCompanionBridge::default();
+        bridge.set_enabled(true, 10);
+        let pairing = bridge.start_pairing(10).unwrap();
+        let secret = pairing.path.split("secret=").nth(1).unwrap().to_string();
+        let paired = bridge
+            .pair_device(
+                MobilePairRequest {
+                    pair_id: pairing.id,
+                    secret,
+                    device_name: Some("Phone".to_string()),
+                },
+                11,
+                None,
+            )
+            .unwrap();
+        (bridge, paired)
+    }
+
+    fn request(key_id: &str) -> MobileHelloRequest {
+        MobileHelloRequest {
+            key_id: key_id.to_string(),
+            client_nonce: "ab".repeat(32),
+        }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_vectors() {
+        // Test case 1.
+        assert_eq!(
+            lower_hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test case 2: a key shorter than the block.
+        assert_eq!(
+            lower_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test case 3.
+        assert_eq!(
+            lower_hex(&hmac_sha256(&[0xaa; 20], &[0xdd; 50])),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test case 6: a key longer than the block is hashed first.
+        assert_eq!(
+            lower_hex(&hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn hello_wire_values_match_the_mobile_fixture() {
+        // apps/mobile/__tests__/host-verification.test.ts asserts the same
+        // values, so the two implementations cannot drift apart silently.
+        let key = "mobile-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let key_id = hello_key_id(key);
+        assert_eq!(
+            key_id,
+            "5dca0a11e97733af6f0993d068832e62dda7330cc810f53a840c3a99d2b0352a"
+        );
+        assert_eq!(
+            hello_proof(
+                key,
+                "host-fixture",
+                &key_id,
+                &"11".repeat(32),
+                &"22".repeat(32)
+            ),
+            "924a6589d89f1b2958f90ad67cb3ef5fe8820b615c847ea48b8a142e1c6f003b"
+        );
+    }
+
+    #[test]
+    fn hello_proves_possession_of_a_paired_device_key() {
+        let (bridge, paired) = paired_bridge();
+        let key_id = hello_key_id(&paired.device_key);
+        let hello = bridge.hello("host-a", &request(&key_id)).unwrap();
+        assert_eq!(hello.host_id, "host-a");
+        assert_eq!(hello.server_nonce.len(), 64);
+        assert!(is_lower_hex(&hello.server_nonce));
+        assert_eq!(
+            hello.proof,
+            hello_proof(
+                &paired.device_key,
+                "host-a",
+                &key_id,
+                &"ab".repeat(32),
+                &hello.server_nonce
+            )
+        );
+        let again = bridge.hello("host-a", &request(&key_id)).unwrap();
+        assert_ne!(again.server_nonce, hello.server_nonce);
+        assert_ne!(again.proof, hello.proof);
+    }
+
+    #[test]
+    fn hello_answers_unknown_revoked_and_disabled_devices_with_a_decoy() {
+        let (bridge, paired) = paired_bridge();
+        let key_id = hello_key_id(&paired.device_key);
+        let valid = |hello: &MobileHelloResponse| {
+            hello.proof
+                == hello_proof(
+                    &paired.device_key,
+                    "host-a",
+                    &key_id,
+                    &"ab".repeat(32),
+                    &hello.server_nonce,
+                )
+        };
+        let well_formed = |hello: &MobileHelloResponse| {
+            hello.host_id == "host-a"
+                && hello.server_nonce.len() == 64
+                && hello.proof.len() == 64
+                && is_lower_hex(&hello.proof)
+        };
+
+        let unknown = bridge.hello("host-a", &request(&"0".repeat(64))).unwrap();
+        assert!(well_formed(&unknown));
+
+        bridge.set_enabled(false, 12);
+        let disabled = bridge.hello("host-a", &request(&key_id)).unwrap();
+        assert!(well_formed(&disabled));
+        assert!(!valid(&disabled));
+
+        bridge.set_enabled(true, 13);
+        assert!(valid(&bridge.hello("host-a", &request(&key_id)).unwrap()));
+        bridge.revoke_device(&paired.device_id, 14);
+        let revoked = bridge.hello("host-a", &request(&key_id)).unwrap();
+        assert!(well_formed(&revoked));
+        assert!(!valid(&revoked));
+    }
+
+    #[test]
+    fn hello_rejects_malformed_identifiers_and_nonces() {
+        let (bridge, paired) = paired_bridge();
+        let key_id = hello_key_id(&paired.device_key);
+        let long_key_id = "a".repeat(65);
+        let upper_key_id = "A".repeat(64);
+        for bad_key_id in ["", "abc", long_key_id.as_str(), upper_key_id.as_str()] {
+            assert!(
+                bridge.hello("host-a", &request(bad_key_id)).is_err(),
+                "{bad_key_id:?}"
+            );
+        }
+        let short_nonce = "a".repeat(31);
+        let long_nonce = "a".repeat(129);
+        let upper_nonce = "Z".repeat(64);
+        let newline_nonce = format!("{}\n{}", "a".repeat(32), "b".repeat(32));
+        for bad_nonce in [
+            "",
+            short_nonce.as_str(),
+            long_nonce.as_str(),
+            upper_nonce.as_str(),
+            newline_nonce.as_str(),
+        ] {
+            let req = MobileHelloRequest {
+                key_id: key_id.clone(),
+                client_nonce: bad_nonce.to_string(),
+            };
+            assert!(bridge.hello("host-a", &req).is_err(), "{bad_nonce:?}");
+        }
     }
 }

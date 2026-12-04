@@ -98,6 +98,7 @@ pub fn build_router_with_host_policy(state: AppState, host_policy: HostPolicy) -
         .route("/mobile/enabled", post(routes::mobile_companion_enabled))
         .route("/mobile/pairing", post(routes::mobile_companion_pairing))
         .route("/mobile/pair", post(routes::mobile_companion_pair))
+        .route("/mobile/hello", post(routes::mobile_companion_hello))
         .route(
             "/mobile/pair-requests",
             post(routes::mobile_companion_pairing_request_create),
@@ -546,6 +547,7 @@ pub fn build_mobile_companion_router(state: AppState) -> Router {
         .route("/mobile", get(routes::mobile_companion_probe))
         .route("/mobile/", get(routes::mobile_companion_probe))
         .route("/mobile/pair", post(routes::mobile_companion_pair))
+        .route("/mobile/hello", post(routes::mobile_companion_hello))
         .route(
             "/mobile/pair-requests",
             post(routes::mobile_companion_pairing_request_create),

@@ -244,3 +244,24 @@ pub(crate) async fn mobile_companion_device_revoke(
     let bridge = mobile_bridge(&st)?;
     Ok(Json(bridge.revoke_device(&id, now_unix())).into_response())
 }
+
+/// `POST /mobile/hello` - unauthenticated host verification. A paired phone
+/// asks the desktop to prove it holds the phone's device key before the phone
+/// sends that key as a bearer credential. Unknown and revoked devices get an
+/// indistinguishable decoy proof, so this neither authenticates the caller nor
+/// reveals which devices are paired.
+pub(crate) async fn mobile_companion_hello(
+    State(st): State<AppState>,
+    Json(req): Json<crate::companion::MobileHelloRequest>,
+) -> Result<Response, ApiError> {
+    let bridge = mobile_bridge(&st)?;
+    let control = st.control.as_ref().ok_or_else(|| {
+        ApiError(Error::InvalidRequest(
+            "canonical control runtime is not available".to_string(),
+        ))
+    })?;
+    let hello = bridge
+        .hello(&control.host().host_id, &req)
+        .map_err(|message| ApiError(Error::InvalidRequest(message)))?;
+    Ok(Json(hello).into_response())
+}
