@@ -945,7 +945,9 @@ pub(crate) async fn privacy_mode_set(
     Json(req): Json<PrivacyModeSet>,
 ) -> Result<Response, ApiError> {
     authorize(&st, &headers, peer_addr(peer))?;
-    let mode = crate::privacy::PrivacyMode::parse(&req.mode);
+    // An unknown mode is an error: falling back would leave the gate off for
+    // a client that asked for protection.
+    let mode: crate::privacy::PrivacyMode = req.mode.parse()?;
     st.privacy.set(mode);
     Ok(Json(json!({ "mode": mode.as_str() })).into_response())
 }

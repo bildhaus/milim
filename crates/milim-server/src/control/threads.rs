@@ -45,12 +45,21 @@ impl RunManager {
             .filter(|value| !value.is_empty())
             .unwrap_or("New chat");
         let now = now_ms();
+        let mut requested_settings = command.payload.get("settings").cloned();
+        // Reject an unknown privacy mode here instead of storing it: a typo
+        // must not create a thread whose gate is silently off.
+        if let Some(privacy) = requested_settings
+            .as_mut()
+            .and_then(|settings| settings.get_mut("privacy"))
+        {
+            *privacy = Value::String(supported_privacy_mode(privacy)?.to_string());
+        }
         let mut session = json!({
             "id": id,
             "title": title,
             "createdAt": now,
             "updatedAt": now,
-            "settings": command.payload.get("settings").cloned().unwrap_or_else(|| json!({}))
+            "settings": requested_settings.clone().unwrap_or_else(|| json!({}))
         });
         let cloning = command.payload.get("source_thread_id").is_some();
         if cloning {
@@ -121,7 +130,7 @@ impl RunManager {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            if let Some(overrides) = command.payload.get("settings") {
+            if let Some(overrides) = requested_settings.as_ref() {
                 let overrides = overrides
                     .as_object()
                     .ok_or_else(|| Error::InvalidRequest("settings must be an object".into()))?;
@@ -407,15 +416,10 @@ impl RunManager {
                     settings.insert("folder".into(), workspace);
                 }
                 if let Some(value) = payload.get("privacy") {
-                    let value = value.as_str().ok_or_else(|| {
-                        Error::InvalidRequest("privacy must be a supported string".into())
-                    })?;
-                    if !matches!(value, "off" | "redact" | "block") {
-                        return Err(Error::InvalidRequest(format!(
-                            "unsupported privacy mode: {value}"
-                        )));
-                    }
-                    settings.insert("privacy".into(), Value::String(value.to_string()));
+                    settings.insert(
+                        "privacy".into(),
+                        Value::String(supported_privacy_mode(value)?.to_string()),
+                    );
                 }
                 if let Some(value) = payload.get("tool_approval") {
                     let value = value.as_str().ok_or_else(|| {
@@ -679,4 +683,124 @@ fn settings_object(object: &mut Map<String, Value>) -> Result<&mut Map<String, V
         .get_mut("settings")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| Error::Other("stored thread settings are not an object".into()))
+}
+
+/// The canonical name of a client-supplied `privacy` setting, or an error
+/// when it is not a string naming a supported mode.
+fn supported_privacy_mode(value: &Value) -> Result<&'static str> {
+    let mode = value
+        .as_str()
+        .ok_or_else(|| Error::InvalidRequest("privacy must be off, redact, or block".into()))?;
+    Ok(mode.parse::<crate::privacy::PrivacyMode>()?.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milim_control_contract::{ControlCommandKindV1, ControlCommandStatusV1, ControlCommandV1};
+    use milim_core::config::ServerConfiguration;
+    use milim_inference::test_backend::TestBackend;
+    use milim_storage::{Database, UserDataStore};
+    use serde_json::{json, Value};
+
+    use super::super::RunManager;
+    use crate::AppState;
+
+    fn manager_and_state() -> (Arc<RunManager>, AppState) {
+        let store = Arc::new(UserDataStore::new(Database::open_in_memory().unwrap()).unwrap());
+        let manager = RunManager::new(store, "Fixture desktop").unwrap();
+        let state = AppState::new(Arc::new(TestBackend::new()), ServerConfiguration::default())
+            .with_control(manager.clone());
+        (manager, state)
+    }
+
+    fn command(
+        command_id: &str,
+        kind: ControlCommandKindV1,
+        thread_id: Option<&str>,
+        payload: Value,
+    ) -> ControlCommandV1 {
+        ControlCommandV1 {
+            command_id: command_id.into(),
+            kind,
+            thread_id: thread_id.map(str::to_string),
+            expected_revision: None,
+            payload,
+            confirmation_token: None,
+        }
+    }
+
+    fn stored_privacy(manager: &RunManager, thread_id: &str) -> Value {
+        let thread = manager.store.control_thread(thread_id).unwrap().unwrap();
+        let session: Value = serde_json::from_str(&thread.session_json).unwrap();
+        session["settings"]["privacy"].clone()
+    }
+
+    #[tokio::test]
+    async fn thread_create_rejects_an_unknown_privacy_mode_and_stores_the_canonical_one() {
+        let (manager, state) = manager_and_state();
+        for (index, invalid) in [json!("strict"), json!(""), json!(true)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("invalid-{index}");
+            let rejected = manager
+                .command(
+                    state.clone(),
+                    None,
+                    command(
+                        &format!("create-{id}"),
+                        ControlCommandKindV1::ThreadCreate,
+                        None,
+                        json!({"id": id, "settings": {"model": "m", "privacy": invalid}}),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rejected.status, ControlCommandStatusV1::Failed);
+            let message = rejected.message.unwrap_or_default();
+            assert!(message.contains("privacy"), "{message}");
+            assert!(manager.store.control_thread(&id).unwrap().is_none());
+        }
+
+        let created = manager
+            .command(
+                state.clone(),
+                None,
+                command(
+                    "create-redact",
+                    ControlCommandKindV1::ThreadCreate,
+                    None,
+                    json!({"id": "redact", "settings": {"model": "m", "privacy": "Redact"}}),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status, ControlCommandStatusV1::Applied);
+        assert_eq!(stored_privacy(&manager, "redact"), "redact");
+
+        // A branch applies the same validation to its setting overrides.
+        let rejected = manager
+            .command(
+                state.clone(),
+                None,
+                command(
+                    "branch-invalid",
+                    ControlCommandKindV1::ThreadCreate,
+                    None,
+                    json!({
+                        "id": "branch",
+                        "source_thread_id": "redact",
+                        "settings": {"privacy": "none"}
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, ControlCommandStatusV1::Failed);
+        let message = rejected.message.unwrap_or_default();
+        assert!(message.contains("unsupported privacy mode"), "{message}");
+        assert!(manager.store.control_thread("branch").unwrap().is_none());
+    }
 }

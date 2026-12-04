@@ -3,9 +3,11 @@
 //! The standalone `POST /privacy/scan` endpoint is on-demand only. This module
 //! is the enforcement half: a runtime-settable gate that the [`ProviderRouter`]
 //! consults *before* sending a request to a remote provider (local backends are
-//! never scanned). In `Block` mode it fails closed — a request carrying PII is
-//! refused. In `Redact` mode PII is replaced with reversible `[KIND_N]`
-//! placeholders on the way out and restored in the streamed reply.
+//! never scanned). In `Block` mode it fails closed — a request carrying a
+//! credential or PII is refused. In `Redact` mode detections are replaced with
+//! reversible `[KIND_N]` placeholders on the way out and restored in the
+//! streamed reply. The detectors live in `milim-privacy` and are the same set
+//! the run ledger scrubs credentials with.
 //!
 //! [`ProviderRouter`]: crate::providers::ProviderRouter
 
@@ -21,6 +23,8 @@ use milim_core::{Error, Result};
 use milim_inference::{
     CompletionRequest, DeltaEvent, EventStream, ModelService, SharedService, StreamEvent,
 };
+/// Mask credentials in text bound for a log, with the gate's own detectors.
+pub use milim_privacy::scrub_credentials;
 use milim_privacy::{Detection, Redactor};
 
 /// What the gate does to outbound requests bound for a remote provider.
@@ -29,18 +33,51 @@ use milim_privacy::{Detection, Redactor};
 pub enum PrivacyMode {
     /// No scanning — send verbatim (default).
     Off = 0,
-    /// Replace PII with reversible placeholders; un-redact the reply.
+    /// Replace credentials and PII with reversible placeholders; un-redact
+    /// the reply.
     Redact = 1,
-    /// Refuse the request if it contains any PII (fail-closed).
+    /// Refuse the request if it contains a credential or PII (fail-closed).
     Block = 2,
 }
 
+impl std::str::FromStr for PrivacyMode {
+    type Err = Error;
+
+    /// Parse a mode a client supplied: `off`, `redact`, or `block`, in any
+    /// letter case. Anything else is an error rather than a silent `Off`.
+    fn from_str(s: &str) -> Result<Self> {
+        let mode = s.trim();
+        if mode.eq_ignore_ascii_case("off") {
+            Ok(Self::Off)
+        } else if mode.eq_ignore_ascii_case("redact") {
+            Ok(Self::Redact)
+        } else if mode.eq_ignore_ascii_case("block") {
+            Ok(Self::Block)
+        } else {
+            Err(Error::InvalidRequest(format!(
+                "unsupported privacy mode: {s:?} (expected off, redact, or block)"
+            )))
+        }
+    }
+}
+
 impl PrivacyMode {
+    /// Read back a stored mode (thread settings, a frozen run config, a
+    /// ledger event). A value that does not parse fails closed to `Block`,
+    /// the most restrictive mode, so corrupt or foreign state can never turn
+    /// the gate off. Validate client input with [`str::parse`] instead.
     pub fn parse(s: &str) -> Self {
-        match s {
-            "redact" => Self::Redact,
-            "block" => Self::Block,
-            _ => Self::Off,
+        s.parse().unwrap_or(Self::Block)
+    }
+
+    /// The mode stored under a thread's `privacy` setting. A missing setting
+    /// is the `Off` default; a present value that is not a known mode string
+    /// fails closed to `Block`.
+    pub fn from_setting(value: Option<&serde_json::Value>) -> Self {
+        match value {
+            None | Some(serde_json::Value::Null) => Self::Off,
+            Some(serde_json::Value::String(mode)) => Self::parse(mode),
+            Some(_) => Self::Block,
         }
     }
 
@@ -219,15 +256,59 @@ impl ModelService for ScopedPrivacyService {
     }
 }
 
+/// How the gate rewrites one string. Scanning and redaction also treat a
+/// literal stored under a credential-named JSON key (`{"password": "..."}`)
+/// as one whole credential.
+trait TextTransform {
+    fn text(&mut self, text: &str) -> String;
+
+    /// A string value stored under `key` in a JSON object.
+    fn field(&mut self, _key: &str, value: &str) -> String {
+        self.text(value)
+    }
+}
+
+/// Restores `[KIND_N]` placeholders to their originals.
+struct RestoreTransform<'a>(&'a BTreeMap<String, String>);
+
+impl TextTransform for RestoreTransform<'_> {
+    fn text(&mut self, text: &str) -> String {
+        milim_privacy::unredact(text, self.0)
+    }
+}
+
+struct ScanTransform<'a>(&'a mut Vec<Detection>);
+
+impl TextTransform for ScanTransform<'_> {
+    fn text(&mut self, text: &str) -> String {
+        self.0.extend(milim_privacy::scan(text));
+        text.to_string()
+    }
+
+    fn field(&mut self, key: &str, value: &str) -> String {
+        self.0.extend(milim_privacy::scan_field(key, value));
+        value.to_string()
+    }
+}
+
+struct RedactTransform<'a>(&'a mut Redactor);
+
+impl TextTransform for RedactTransform<'_> {
+    fn text(&mut self, text: &str) -> String {
+        self.0.redact(text)
+    }
+
+    fn field(&mut self, key: &str, value: &str) -> String {
+        self.0.redact_field(key, value)
+    }
+}
+
 /// Scan the same text fields that Redact transforms, including structured tool
 /// arguments and schema descriptions. Routing/model identifiers remain intact.
 pub fn scan_request(req: &CompletionRequest) -> Vec<Detection> {
     let mut detections = Vec::new();
     let mut request = req.clone();
-    transform_request_text(&mut request, &mut |text| {
-        detections.extend(milim_privacy::scan(text));
-        text.to_string()
-    });
+    transform_request_text(&mut request, &mut ScanTransform(&mut detections));
     detections
 }
 
@@ -283,13 +364,13 @@ pub fn gate_outbound_tool_text(mode: PrivacyMode, text: &str, what: &str) -> Res
 /// Redact all outbound text with one reversible map per request.
 pub fn redact_request(req: &mut CompletionRequest) -> BTreeMap<String, String> {
     let mut redactor = Redactor::new();
-    transform_request_text(req, &mut |text| redactor.redact(text));
+    transform_request_text(req, &mut RedactTransform(&mut redactor));
     redactor.into_map()
 }
 
-fn transform_json_text(value: &mut serde_json::Value, transform: &mut impl FnMut(&str) -> String) {
+fn transform_json_text(value: &mut serde_json::Value, transform: &mut impl TextTransform) {
     match value {
-        serde_json::Value::String(text) => *text = transform(text),
+        serde_json::Value::String(text) => *text = transform.text(text),
         serde_json::Value::Array(values) => {
             for value in values {
                 transform_json_text(value, transform);
@@ -302,9 +383,12 @@ fn transform_json_text(value: &mut serde_json::Value, transform: &mut impl FnMut
             *values = std::mem::take(values)
                 .into_iter()
                 .map(|(key, mut value)| {
-                    let key = transform(&key);
-                    transform_json_text(&mut value, transform);
-                    (key, value)
+                    let transformed_key = transform.text(&key);
+                    match &mut value {
+                        serde_json::Value::String(text) => *text = transform.field(&key, text),
+                        other => transform_json_text(other, transform),
+                    }
+                    (transformed_key, value)
                 })
                 .collect();
         }
@@ -312,21 +396,21 @@ fn transform_json_text(value: &mut serde_json::Value, transform: &mut impl FnMut
     }
 }
 
-fn transform_request_text(req: &mut CompletionRequest, transform: &mut impl FnMut(&str) -> String) {
+fn transform_request_text(req: &mut CompletionRequest, transform: &mut impl TextTransform) {
     for message in &mut req.messages {
         match message.content.as_mut() {
-            Some(Content::Text(text)) => *text = transform(text),
+            Some(Content::Text(text)) => *text = transform.text(text),
             Some(Content::Parts(parts)) => {
                 for part in parts {
                     if let ContentPart::Text { text } = part {
-                        *text = transform(text);
+                        *text = transform.text(text);
                     }
                 }
             }
             None => {}
         }
         if let Some(text) = message.reasoning_content.as_mut() {
-            *text = transform(text);
+            *text = transform.text(text);
         }
         if let Some(calls) = message.tool_calls.as_mut() {
             for call in calls {
@@ -337,14 +421,14 @@ fn transform_request_text(req: &mut CompletionRequest, transform: &mut impl FnMu
                 } else {
                     // Preserve an upstream malformed payload for its normal validation,
                     // while still preventing raw detected text from crossing the gate.
-                    *arguments = transform(arguments);
+                    *arguments = transform.text(arguments);
                 }
             }
         }
     }
     for tool in &mut req.tools {
         if let Some(text) = tool.function.description.as_mut() {
-            *text = transform(text);
+            *text = transform.text(text);
         }
         if let Some(value) = tool.function.parameters.as_mut() {
             transform_json_text(value, transform);
@@ -357,10 +441,10 @@ fn transform_request_text(req: &mut CompletionRequest, transform: &mut impl FnMu
         transform_json_text(value, transform);
     }
     for text in [&mut req.prompt, &mut req.suffix].into_iter().flatten() {
-        *text = transform(text);
+        *text = transform.text(text);
     }
     for text in &mut req.sampling.stop {
-        *text = transform(text);
+        *text = transform.text(text);
     }
 }
 
@@ -403,7 +487,7 @@ pub fn unredact_stream(inner: EventStream, map: BTreeMap<String, String>) -> Eve
                                 return;
                             }
                         };
-                        transform_json_text(&mut value, &mut |text| milim_privacy::unredact(text, &map));
+                        transform_json_text(&mut value, &mut RestoreTransform(&map));
                         tool_calls.push(DeltaToolCall {
                             index, id: None, kind: None,
                             function: DeltaFunction { name: None, arguments: Some(value.to_string()) },
@@ -485,6 +569,246 @@ mod tests {
         out.push_str(&u.push("] now"));
         out.push_str(&u.flush());
         assert_eq!(out, "contact a@b.com now");
+    }
+
+    #[test]
+    fn client_modes_parse_case_insensitively_and_reject_unknown_values() {
+        for (raw, mode) in [
+            ("off", PrivacyMode::Off),
+            ("Redact", PrivacyMode::Redact),
+            ("BLOCK", PrivacyMode::Block),
+            (" block ", PrivacyMode::Block),
+        ] {
+            assert_eq!(raw.parse::<PrivacyMode>().unwrap(), mode, "{raw}");
+        }
+        for raw in ["", "strict", "on", "redacted", "0"] {
+            let error = raw.parse::<PrivacyMode>().unwrap_err().to_string();
+            assert!(error.contains("unsupported privacy mode"), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn stored_modes_fail_closed_to_block() {
+        use serde_json::json;
+        assert_eq!(PrivacyMode::parse("off"), PrivacyMode::Off);
+        assert_eq!(PrivacyMode::parse("Redact"), PrivacyMode::Redact);
+        for raw in ["", "strict", "none", "disabled"] {
+            assert_eq!(PrivacyMode::parse(raw), PrivacyMode::Block, "{raw}");
+        }
+        assert_eq!(PrivacyMode::from_setting(None), PrivacyMode::Off);
+        assert_eq!(
+            PrivacyMode::from_setting(Some(&json!(null))),
+            PrivacyMode::Off
+        );
+        assert_eq!(
+            PrivacyMode::from_setting(Some(&json!("redact"))),
+            PrivacyMode::Redact
+        );
+        for value in [json!("strict"), json!(true), json!(2), json!({})] {
+            assert_eq!(
+                PrivacyMode::from_setting(Some(&value)),
+                PrivacyMode::Block,
+                "{value}"
+            );
+        }
+    }
+
+    fn text_request(messages: Vec<ChatMessage>) -> CompletionRequest {
+        CompletionRequest {
+            model: "gpt".into(),
+            messages,
+            tools: vec![],
+            tool_choice: None,
+            response_format: None,
+            prompt: None,
+            suffix: None,
+            sampling: Default::default(),
+            reasoning_effort: None,
+        }
+    }
+
+    fn project_key() -> String {
+        ["sk-", "proj-Q7pX2mV9kL4sT8wR1yN6bC3dF5gH0jZaW2eR"].concat()
+    }
+
+    const PEM_KEY: &str =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\nAAAABG5vbmUA\n-----END OPENSSH PRIVATE KEY-----";
+
+    #[test]
+    fn block_mode_detects_the_credentials_the_ledger_scrubs() {
+        // A `.env` file and a private key read by tools, as tool results.
+        let mut env_result = ChatMessage::text(
+            "tool",
+            format!("NODE_ENV=production\nOPENAI_API_KEY={}\n", project_key()),
+        );
+        env_result.tool_call_id = Some("call-1".into());
+        let mut key_result = ChatMessage::text("tool", PEM_KEY);
+        key_result.tool_call_id = Some("call-2".into());
+        let request = text_request(vec![
+            ChatMessage::text("user", "deploy it"),
+            env_result,
+            key_result,
+        ]);
+        let detections = scan_request(&request);
+        assert_eq!(kinds_summary(&detections), "api_key, private_key");
+        // Whatever the ledger would mask, the gate reports.
+        for message in &request.messages {
+            let text = message.text_content();
+            assert_eq!(
+                milim_privacy::scrub_credentials(&text) != text,
+                milim_privacy::scan(&text)
+                    .iter()
+                    .any(|detection| detection.kind.is_credential()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_mode_leaves_ordinary_coding_requests_alone() {
+        use milim_core::api::openai::{Tool, ToolFunction};
+        let mut request = text_request(vec![
+            ChatMessage::text(
+                "system",
+                "Today is 2026-12-03. Workspace: /Users/dev/project. Docs: https://docs.example.com/guide",
+            ),
+            ChatMessage::text(
+                "user",
+                "Bump serde to 1.0.219, see https://github.com/serde-rs/serde/releases/tag/v1.0.219",
+            ),
+            ChatMessage::text(
+                "tool",
+                "commit 9aafceb1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7\nDate: 1733221530\nid 123e4567-e89b-12d3-a456-426614174000\nlistening on http://127.0.0.1:7377",
+            ),
+        ]);
+        request.tools = vec![Tool {
+            kind: "function".into(),
+            function: ToolFunction {
+                name: "http_fetch".into(),
+                description: Some(
+                    "Fetch a URL such as https://example.com/api/v1/items?page=2. Times out after 30000 ms.".into(),
+                ),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Absolute http(s) URL, e.g. http://localhost:3000/health"},
+                        "password": {"type": "string", "description": "Optional basic-auth password"}
+                    }
+                })),
+            },
+        }];
+        let detections = scan_request(&request);
+        assert!(detections.is_empty(), "{detections:?}");
+    }
+
+    #[test]
+    fn credential_named_json_fields_are_gated_whatever_the_value_looks_like() {
+        use milim_core::api::openai::{FunctionCall, ToolCall};
+        let mut message = ChatMessage::text("assistant", "");
+        message.tool_calls = Some(vec![ToolCall {
+            id: Some("call-1".into()),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "login".into(),
+                arguments: r#"{"user":"app","password":"hunter2","api_key":"$API_KEY"}"#.into(),
+            },
+        }]);
+        let mut request = text_request(vec![message]);
+        let detections = scan_request(&request);
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].value, "hunter2");
+        assert_eq!(kinds_summary(&detections), "secret");
+
+        let map = redact_request(&mut request);
+        assert!(scan_request(&request).is_empty());
+        let arguments: serde_json::Value = serde_json::from_str(
+            &request.messages[0].tool_calls.as_ref().unwrap()[0]
+                .function
+                .arguments,
+        )
+        .unwrap();
+        assert_eq!(arguments["password"], "[SECRET_1]");
+        assert_eq!(arguments["user"], "app");
+        assert_eq!(arguments["api_key"], "$API_KEY");
+        assert_eq!(map["[SECRET_1]"], "hunter2");
+    }
+
+    #[tokio::test]
+    async fn redacted_credentials_round_trip_through_a_streamed_reply() {
+        let key = project_key();
+        let mut request = text_request(vec![ChatMessage::text(
+            "user",
+            format!("OPENAI_API_KEY={key}\npassword: s3cr3t-value-2024\n{PEM_KEY}\nAuthorization: Bearer abcd1234efgh5678ijkl"),
+        )]);
+        let map = redact_request(&mut request);
+        assert_eq!(
+            request.messages[0].text_content(),
+            "OPENAI_API_KEY=[API_KEY_1]\npassword: [SECRET_1]\n[PRIVATE_KEY_1]\nAuthorization: Bearer [AUTH_TOKEN_1]"
+        );
+        assert!(scan_request(&request).is_empty());
+
+        // The model echoes every placeholder: in content split mid-placeholder,
+        // in reasoning, and in tool-call arguments split across fragments.
+        let content = |text: &str| {
+            Ok(StreamEvent::Delta(DeltaEvent {
+                content: Some(text.into()),
+                ..Default::default()
+            }))
+        };
+        let arguments = |text: &str| {
+            Ok(StreamEvent::Delta(DeltaEvent {
+                tool_calls: vec![DeltaToolCall {
+                    index: 0,
+                    id: None,
+                    kind: None,
+                    function: DeltaFunction {
+                        name: None,
+                        arguments: Some(text.into()),
+                    },
+                }],
+                ..Default::default()
+            }))
+        };
+        let events = vec![
+            content("key [API_"),
+            content("KEY_1] pem [PRIVATE_KE"),
+            content("Y_1] pw [SECRET_1] auth [AUTH_TOK"),
+            Ok(StreamEvent::Delta(DeltaEvent {
+                reasoning: Some("use [API_KEY_1]".into()),
+                ..Default::default()
+            })),
+            arguments(r#"{"content":"[PRIVATE_"#),
+            arguments(r#"KEY_1]","api_key":"[API_KEY"#),
+            arguments(r#"_1]"}"#),
+            content("EN_1] done"),
+            Ok(StreamEvent::Done {
+                finish_reason: "tool_calls".into(),
+                usage: Default::default(),
+            }),
+        ];
+        let output = unredact_stream(Box::pin(futures::stream::iter(events)), map)
+            .collect::<Vec<_>>()
+            .await;
+        let (mut text, mut reasoning, mut call) = (String::new(), String::new(), None);
+        for event in output {
+            if let StreamEvent::Delta(delta) = event.unwrap() {
+                text.push_str(delta.content.as_deref().unwrap_or_default());
+                reasoning.push_str(delta.reasoning.as_deref().unwrap_or_default());
+                for tool_call in delta.tool_calls {
+                    if let Some(arguments) = tool_call.function.arguments {
+                        call = Some(serde_json::from_str::<serde_json::Value>(&arguments).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            text,
+            format!("key {key} pem {PEM_KEY} pw s3cr3t-value-2024 auth abcd1234efgh5678ijkl done")
+        );
+        assert_eq!(reasoning, format!("use {key}"));
+        let call = call.expect("restored tool-call arguments");
+        assert_eq!(call["content"], PEM_KEY);
+        assert_eq!(call["api_key"], key);
     }
 
     #[test]
@@ -693,10 +1017,10 @@ mod tests {
         let original = serde_json::json!({"person@example.com": {"email": "person@example.com"}});
         let mut value = original.clone();
         let mut redactor = Redactor::new();
-        transform_json_text(&mut value, &mut |text| redactor.redact(text));
+        transform_json_text(&mut value, &mut RedactTransform(&mut redactor));
         assert!(!value.to_string().contains("example.com"));
         let map = redactor.into_map();
-        transform_json_text(&mut value, &mut |text| milim_privacy::unredact(text, &map));
+        transform_json_text(&mut value, &mut RestoreTransform(&map));
         assert_eq!(value, original);
     }
     fn private_tool_fragment(arguments: Option<&str>) -> Result<StreamEvent> {
