@@ -57,7 +57,6 @@ pub(crate) fn stream_idle_timeout(model: &str, effort: Option<ReasoningEffort>) 
 /// Model families that reason unless told not to.
 fn reasons_by_default(id: &str) -> bool {
     crate::remote::looks_reasoning_model(id)
-        || crate::openai_responses::is_openai_reasoning_model(id)
         || crate::anthropic::claude_thinks_by_default(id)
         || id.contains("gemini-2.5")
         || id.contains("gemini-3")
