@@ -22,7 +22,7 @@ use reqwest::header::{
 };
 use reqwest::{StatusCode, Url};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
@@ -34,6 +34,12 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const LEGACY_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bytes of a stdio server's most recent stderr output kept for errors.
+const STDERR_TAIL_BYTES: usize = 4 * 1024;
+/// Characters of that output added to a connection error.
+const STDERR_ERROR_CHARS: usize = 1_000;
+/// How long a closing connection waits for the rest of stderr.
+const STDERR_DRAIN: Duration = Duration::from_millis(300);
 
 /// Shared request/response state for one live connection.
 pub(crate) struct Link {
@@ -184,10 +190,13 @@ pub(crate) struct StdioTransport {
 }
 
 impl StdioTransport {
+    /// `secrets` are values (configured secret environment variables) that
+    /// must not appear in an error built from the server's stderr.
     pub(crate) fn start(
         mut child: Child,
         tree: ProcessTreeGuard,
         link: &Arc<Link>,
+        secrets: Vec<String>,
     ) -> Result<Self> {
         let stdin = child
             .stdin
@@ -198,7 +207,16 @@ impl StdioTransport {
             .take()
             .ok_or_else(|| Error::Other("MCP child has no stdout".into()))?;
         let stdin = Arc::new(Mutex::new(stdin));
-        tokio::spawn(read_stdio(stdout, link.clone(), stdin.clone()));
+        // Always drained, so a chatty server never blocks on a full pipe.
+        let stderr = child.stderr.take().map(|stderr| {
+            let tail = Arc::new(StdMutex::new(Vec::new()));
+            StderrTail {
+                reader: tokio::spawn(drain_stderr(stderr, tail.clone())),
+                tail,
+                secrets,
+            }
+        });
+        tokio::spawn(read_stdio(stdout, link.clone(), stdin.clone(), stderr));
         Ok(Self {
             stdin,
             _tree: tree,
@@ -211,7 +229,70 @@ impl StdioTransport {
     }
 }
 
-async fn read_stdio(stdout: ChildStdout, link: Arc<Link>, stdin: Arc<Mutex<ChildStdin>>) {
+/// The end of a stdio server's stderr, kept so a server that fails to start
+/// reports why instead of only "process exited".
+struct StderrTail {
+    tail: Arc<StdMutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+    secrets: Vec<String>,
+}
+
+impl StderrTail {
+    /// `reason` followed by the server's last stderr output, if it wrote any.
+    async fn explain(mut self, reason: String) -> String {
+        // stdout usually closes just before the last stderr bytes arrive.
+        let _ = tokio::time::timeout(STDERR_DRAIN, &mut self.reader).await;
+        let tail = self.tail.lock().expect("mcp stderr poisoned").clone();
+        match stderr_excerpt(&tail, &self.secrets) {
+            Some(excerpt) => format!("{reason}. Last stderr output:\n{excerpt}"),
+            None => reason,
+        }
+    }
+}
+
+/// Read `stderr` to its end, keeping only the last [`STDERR_TAIL_BYTES`].
+async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, tail: Arc<StdMutex<Vec<u8>>>) {
+    let mut buffer = [0_u8; 4096];
+    while let Ok(count) = stderr.read(&mut buffer).await {
+        if count == 0 {
+            break;
+        }
+        let mut tail = tail.lock().expect("mcp stderr poisoned");
+        tail.extend_from_slice(&buffer[..count]);
+        let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+        tail.drain(..excess);
+    }
+}
+
+/// The last [`STDERR_ERROR_CHARS`] of captured stderr as printable text, with
+/// `secrets` masked. `None` when there is nothing to show.
+fn stderr_excerpt(tail: &[u8], secrets: &[String]) -> Option<String> {
+    let mut text = String::from_utf8_lossy(tail).into_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret.as_str(), "[redacted]");
+    }
+    let text = text
+        .lines()
+        .map(|line| {
+            line.chars()
+                .filter(|c| !c.is_control() || *c == '\t')
+                .collect::<String>()
+        })
+        .map(|line| line.trim_end().to_string())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let skip = text.chars().count().saturating_sub(STDERR_ERROR_CHARS);
+    let text: String = text.chars().skip(skip).collect();
+    (!text.is_empty()).then(|| if skip > 0 { format!("…{text}") } else { text })
+}
+
+async fn read_stdio(
+    stdout: ChildStdout,
+    link: Arc<Link>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stderr: Option<StderrTail>,
+) {
     let mut reader = BufReader::new(stdout);
     let reason = loop {
         let mut line = Vec::new();
@@ -238,6 +319,10 @@ async fn read_stdio(stdout: ChildStdout, link: Arc<Link>, stdin: Arc<Mutex<Child
             let _ = write_json(&stdin, &reply).await;
         }
     };
+    let reason = match stderr {
+        Some(stderr) => stderr.explain(reason).await,
+        None => reason,
+    };
     link.close(reason);
 }
 
@@ -252,6 +337,38 @@ async fn write_json(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<()>
         .await
         .map_err(|e| Error::Other(format!("MCP flush failed: {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod stdio_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stderr_is_drained_to_a_bounded_tail() {
+        let tail = Arc::new(StdMutex::new(Vec::new()));
+        let mut output = vec![b'a'; 3 * STDERR_TAIL_BYTES];
+        output.extend_from_slice(b"\nError: missing API key\n");
+        drain_stderr(output.as_slice(), tail.clone()).await;
+        let tail = tail.lock().unwrap().clone();
+        assert_eq!(tail.len(), STDERR_TAIL_BYTES);
+        let excerpt = stderr_excerpt(&tail, &[]).unwrap();
+        assert!(excerpt.ends_with("\nError: missing API key"), "{excerpt}");
+        assert_eq!(excerpt.chars().count(), STDERR_ERROR_CHARS + 1);
+        assert!(excerpt.starts_with('…'));
+    }
+
+    #[test]
+    fn stderr_excerpts_mask_secrets_and_drop_control_characters() {
+        let excerpt = stderr_excerpt(
+            b"\x1b[31mauth failed\x1b[0m for tok-12345\r\n\n  at start()\n",
+            &["tok-12345".to_string(), String::new()],
+        );
+        assert_eq!(
+            excerpt.as_deref(),
+            Some("[31mauth failed[0m for [redacted]\n  at start()")
+        );
+        assert_eq!(stderr_excerpt(b" \n\t\n", &[]), None);
+    }
 }
 
 // ----- Streamable HTTP -----
