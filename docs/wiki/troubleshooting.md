@@ -33,6 +33,7 @@ Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim
 | Run fails with "no longer fits this model's context window" | milim already compacted older context and retried once. Run `/compact`, start a fresh chat for the next task, or switch to a model with a larger context window. |
 | Codex, Claude, OpenCode, or Pi CLI not found | Launches from the Dock, Finder, or a desktop entry now also read your login shell's `PATH` (so nvm and fnm installs are found). Otherwise install with the command shown on that runtime's Providers page, or use **Locate binary...** to choose the executable. |
 | An approval no longer asks | A previous **Allow for this chat** rule matched. Remove it under Session controls > Tool approval, or clear all rules there. |
+| A read-only shell command asks anyway | It uses `$` expansion, an absolute path outside the workspace, `~`, `..`, or `git -C`, or the chat has exported environment variables; see [`shell`](desktop). Approve it, or rewrite it with paths relative to the workspace. |
 | Workspace tools are missing | Select a folder. Host filesystem, shell, and Git tools are removed until a workspace exists. |
 | Guarded approval cannot run shell | Switch to Open approval or use the Docker sandbox when command execution is appropriate. |
 | Sandbox run fails | Start Docker, check `MILIM_DOCKER_BIN`, and verify the daemon can run containers. |
