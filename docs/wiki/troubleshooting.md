@@ -11,7 +11,7 @@ updated: 2026-09-27
 
 Start with the current base URL and selected model. Most local issues are either a missing provider, a workspace folder that was never selected, or an optional runtime that is not running yet.
 
-Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim/logs`). milim retains `desktop.log` and one 5 MiB previous log, never uploads them automatically, and exposes the folder from **Settings → About & updates → Diagnostics** and the recovery screen.
+Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim/logs`). milim retains `desktop.log` and one 5 MiB previous log, never uploads them automatically, and exposes the folder from **Settings → About & updates → Diagnostics** and the recovery screen. The log records the desktop app's own events from info level up, warnings and errors from the embedded server and its libraries, and the message and location of a crash; credentials that appear in an error message are masked before the line is written.
 
 ## Diagnostic order
 
@@ -42,9 +42,11 @@ Desktop diagnostics are local-only under `<MILIM_HOME>/logs` (normally `~/.milim
 | URL preview controls stay disabled | Wait for the native child webview's real page-load-ready event. Only public HTTPS and loopback HTTP URLs are accepted; creation, navigation, and load errors appear in the inspector. |
 | Computer use is unavailable | Build with the `computer-use` feature and enable the `/computer` gate. |
 | MCP tools disappeared | Open **Tools → MCP Servers** (or search the command palette for "MCP") and check each server's status. Imported servers stay disabled and secret-looking env values become required placeholders; fill them and use Test connection before enabling. A **Reconnecting** server withholds its tools until it comes back; **Sign-in required** means an HTTP server needs **Sign in**. Tools that a server marks read-only still need approval, and Guarded mode hides them, unless that server's read-only hints are trusted. |
-| Privacy block error | The server detected PII before a remote send. Use Redact, Off, or a local runtime. |
+| Privacy block error | The server detected a credential or PII before a remote send; the error names the kinds found. Use Redact, Off, or a local runtime. |
 | Desktop port is busy | The embedded server falls back to a free loopback port and the UI asks Tauri for the actual API base URL. |
 | milim shows "milim could not start" | Startup could not open the local database, bind its loopback servers, or initialize the chat runtime. The alert names the failure; details are in the diagnostics log. Fix the reported cause, then relaunch. |
+| A database "was written by a newer version of milim" | An older milim was started on data that a newer one already upgraded (for example after rolling back an update). milim refuses to open it rather than risk damaging it; the message names the schema version found and the newest one this build supports. Install the newer version again, or restore a backup made with the older one. |
+| Request rejected with "request Origin is not allowed for this listener" | A browser page on another site called the local server. Serve the page from `localhost`, or add its origin to `allowedOrigins` in the server config. |
 | Desktop recovery screen appears | Open the local logs for the recorded failure, then restart milim from the same screen. Saved chats and settings remain on device. |
 
 ## Next reading path
