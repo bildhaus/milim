@@ -58,8 +58,10 @@ pub(crate) fn stream_idle_timeout(model: &str, effort: Option<ReasoningEffort>) 
 fn reasons_by_default(id: &str) -> bool {
     crate::remote::looks_reasoning_model(id)
         || crate::openai_responses::is_openai_reasoning_model(id)
+        || crate::anthropic::claude_thinks_by_default(id)
         || id.contains("gemini-2.5")
         || id.contains("gemini-3")
+        || id.contains("gemini-4")
         || id.contains("thinking")
         || id.contains("qwq")
 }
@@ -181,6 +183,35 @@ mod tests {
         );
         assert_eq!(stream_idle_timeout("gpt-5", None), REASONING_IDLE);
         assert_eq!(stream_idle_timeout("gemini-3-flash", None), REASONING_IDLE);
+        assert_eq!(stream_idle_timeout("gemini-4-neon", None), REASONING_IDLE);
+        // Claude models with adaptive thinking reason unless told not to,
+        // through the Anthropic adapter and through OpenRouter alike.
+        for model in [
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "anthropic/claude-sonnet-4.6",
+        ] {
+            assert_eq!(stream_idle_timeout(model, None), REASONING_IDLE, "{model}");
+            assert_eq!(
+                stream_idle_timeout(model, Some(ReasoningEffort::Max)),
+                DEEP_REASONING_IDLE,
+                "{model}"
+            );
+        }
+        assert_eq!(
+            stream_idle_timeout("claude-sonnet-5-5", Some(ReasoningEffort::None)),
+            STANDARD_IDLE
+        );
+        // Manual-thinking and pre-thinking Claude models answer directly
+        // unless a level is chosen.
+        assert_eq!(stream_idle_timeout("claude-haiku-4-5", None), STANDARD_IDLE);
+        assert_eq!(
+            stream_idle_timeout("claude-3-5-sonnet-20241022", None),
+            STANDARD_IDLE
+        );
         assert_eq!(
             stream_idle_timeout("gpt-5", Some(ReasoningEffort::None)),
             STANDARD_IDLE
