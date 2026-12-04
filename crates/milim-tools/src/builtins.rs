@@ -1,9 +1,13 @@
 //! Built-in tools available out of the box.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use milim_core::api::openai::ChatMessage;
 use milim_core::{Error, Result};
 
 use crate::html::{html_to_text, TextFlavor};
@@ -14,6 +18,10 @@ use crate::{Tool, ToolConcurrency, ToolEffect, ToolUiDescriptor};
 const MAX_FETCH_PAGE_BYTES: usize = crate::MODEL_TEXT_BUDGET_BYTES;
 const MAX_FETCH_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+/// Sent with every fetch: many sites answer 403 to a request without them.
+const FETCH_USER_AGENT: &str = "Mozilla/5.0 (compatible; milim http_fetch)";
+const FETCH_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.9,*/*;q=0.8";
 const MAX_CHART_SERIES: usize = 8;
 const MAX_CHART_POINTS: usize = 400;
 
@@ -413,8 +421,164 @@ fn chart_number_format_schema(description: &str) -> Value {
     })
 }
 
+/// The host a fetch of `url` contacts, as chat allowances and
+/// [`FetchHostTrust`] compare it: lower-case, without a trailing dot or a
+/// leading `www.`, whatever the port. `None` unless the URL is `http(s)`.
+pub fn fetch_host(url: &str) -> Option<String> {
+    url_host(&reqwest::Url::parse(url.trim()).ok()?)
+}
+
+fn url_host(url: &reqwest::Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The hosts one run's `http_fetch` may contact without asking: those of
+/// links the user wrote and of results `web_search` returned. A URL the
+/// model composes for any other host could carry data off the machine in
+/// its path or query, so it needs a person's approval first.
+///
+/// Clones share one set, so a search result becomes fetchable in the same
+/// run.
+#[derive(Clone, Default)]
+pub struct FetchHostTrust {
+    hosts: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl FetchHostTrust {
+    /// Trust the host of `url`.
+    pub fn trust_url(&self, url: &str) {
+        if let (Some(host), Ok(mut hosts)) = (fetch_host(url), self.hosts.lock()) {
+            hosts.insert(host);
+        }
+    }
+
+    /// Trust the host of every `http(s)` link written in `text`.
+    pub fn trust_links_in(&self, text: &str) {
+        let lowered = text.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(found) = lowered[from..].find("http") {
+            let start = from + found;
+            let end = text[start..]
+                .find(|c: char| c.is_whitespace() || "<>\"'`()[]{}|\\^".contains(c))
+                .map_or(text.len(), |length| start + length);
+            self.trust_url(text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?']));
+            from = start + "http".len();
+        }
+    }
+
+    /// Trust what a conversation already introduced: links in the user's
+    /// messages, and the result URLs of earlier `web_search` calls.
+    pub fn trust_conversation(&self, messages: &[ChatMessage]) {
+        let mut searches = BTreeSet::new();
+        for message in messages {
+            match message.role.as_str() {
+                "user" => self.trust_links_in(&message.text_content()),
+                "assistant" => searches.extend(
+                    message
+                        .tool_calls
+                        .iter()
+                        .flatten()
+                        .filter(|call| call.function.name == "web_search")
+                        .filter_map(|call| call.id.clone()),
+                ),
+                "tool"
+                    if message
+                        .tool_call_id
+                        .as_ref()
+                        .is_some_and(|id| searches.contains(id)) =>
+                {
+                    self.trust_search_results(&message.text_content());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Trust the URL line under each numbered title of `web_search`'s
+    /// reply. Snippets are page text and introduce nothing.
+    fn trust_search_results(&self, text: &str) {
+        let mut numbered = false;
+        for line in text.lines() {
+            let entry = line.trim();
+            if numbered && !entry.contains(char::is_whitespace) {
+                self.trust_url(entry);
+            }
+            numbered = entry
+                .split_once(". ")
+                .is_some_and(|(number, _)| number.parse::<u32>().is_ok());
+        }
+    }
+
+    /// Whether `url`'s host was introduced by the user or a search.
+    pub fn trusts_url(&self, url: &str) -> bool {
+        fetch_host(url).is_some_and(|host| self.trusts_host(&host))
+    }
+
+    fn trusts_host(&self, host: &str) -> bool {
+        self.hosts.lock().is_ok_and(|hosts| hosts.contains(host))
+    }
+}
+
+/// What `http_fetch` does with a host outside its [`FetchHostTrust`].
+#[derive(Clone)]
+enum UntrustedHosts {
+    /// Report the call as not read-only, so Review asks before it runs.
+    Ask(FetchHostTrust),
+    /// Refuse the call: the run has nobody to ask.
+    Refuse(FetchHostTrust),
+}
+
 /// Fetch an `http(s)` URL and return its status and a readable page of its body.
-pub struct HttpFetchTool;
+///
+/// On its own the tool fetches any public URL. A run that takes its URLs
+/// from a model binds it to a [`FetchHostTrust`] so a fetch cannot quietly
+/// send data to a host of the model's choosing.
+#[derive(Clone, Default)]
+pub struct HttpFetchTool {
+    untrusted: Option<UntrustedHosts>,
+    url_filter: Option<crate::WebSearchQueryFilter>,
+}
+
+impl HttpFetchTool {
+    /// Fetch hosts in `trust` as a read-only call and report any other host
+    /// as a call that needs approval.
+    pub fn asking_for_hosts_outside(mut self, trust: FetchHostTrust) -> Self {
+        self.untrusted = Some(UntrustedHosts::Ask(trust));
+        self
+    }
+
+    /// Fetch hosts in `trust` and refuse every other host, for runs that
+    /// cannot ask for approval.
+    pub fn refusing_hosts_outside(mut self, trust: FetchHostTrust) -> Self {
+        self.untrusted = Some(UntrustedHosts::Refuse(trust));
+        self
+    }
+
+    /// Run every URL through `filter` (the outbound privacy gate) before
+    /// any request is sent.
+    pub fn with_url_filter(mut self, filter: crate::WebSearchQueryFilter) -> Self {
+        self.url_filter = Some(filter);
+        self
+    }
+
+    /// Whether a redirect from `from` to `to` is followed. A redirect can
+    /// carry the request on to a host nobody introduced (an open redirect
+    /// on a trusted site), so with a trust set it must stay on its host or
+    /// lead to a trusted one.
+    fn follows_redirect(&self, from: &reqwest::Url, to: &reqwest::Url) -> bool {
+        let trust = match &self.untrusted {
+            Some(UntrustedHosts::Ask(trust) | UntrustedHosts::Refuse(trust)) => trust,
+            None => return true,
+        };
+        url_host(to)
+            .is_some_and(|host| Some(&host) == url_host(from).as_ref() || trust.trusts_host(&host))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchFormat {
@@ -548,6 +712,19 @@ impl Tool for HttpFetchTool {
         ToolEffect::ReadOnly
     }
 
+    /// A fetch reads, but its URL is also a message to the host it names.
+    /// When the tool asks about hosts, only a host the user or a search
+    /// introduced is read-only; a URL that cannot be fetched sends nothing.
+    fn effect_for_call(&self, args: &Value) -> ToolEffect {
+        let Some(UntrustedHosts::Ask(trust)) = &self.untrusted else {
+            return ToolEffect::ReadOnly;
+        };
+        match args.get("url").and_then(Value::as_str).and_then(fetch_host) {
+            Some(host) if !trust.trusts_host(&host) => ToolEffect::Unknown,
+            _ => ToolEffect::ReadOnly,
+        }
+    }
+
     fn concurrency(&self) -> ToolConcurrency {
         ToolConcurrency::Parallel
     }
@@ -557,6 +734,14 @@ impl Tool for HttpFetchTool {
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::InvalidRequest("missing 'url' argument".to_string()))?;
+        let filtered;
+        let url = match &self.url_filter {
+            Some(filter) => {
+                filtered = filter(url)?;
+                filtered.as_str()
+            }
+            None => url,
+        };
         let format = FetchFormat::parse(args.get("format"))?;
         let offset = match args.get("offset") {
             None | Some(Value::Null) => 0,
@@ -566,11 +751,22 @@ impl Tool for HttpFetchTool {
         };
         let mut url = reqwest::Url::parse(url)
             .map_err(|error| Error::InvalidRequest(format!("invalid URL: {error}")))?;
+        if let Some(UntrustedHosts::Refuse(trust)) = &self.untrusted {
+            if let Some(host) = url_host(&url).filter(|host| !trust.trusts_host(host)) {
+                return Err(Error::InvalidRequest(format!(
+                    "http_fetch cannot reach {host} in this mode: it only fetches from hosts the user linked or web_search returned. Find the page with web_search, or ask the user for the link."
+                )));
+            }
+        }
         let mut resp = None;
         for redirect in 0..=MAX_REDIRECTS {
-            let client = public_http_client(&url).await?;
+            // Proxies are bypassed: one would resolve the host itself, past
+            // the address check and the pinned addresses.
+            let client = pinned_http_client(&url, false).await?;
             let response = client
                 .get(url.clone())
+                .header(reqwest::header::USER_AGENT, FETCH_USER_AGENT)
+                .header(reqwest::header::ACCEPT, FETCH_ACCEPT)
                 .send()
                 .await
                 .map_err(|e| Error::Upstream(e.to_string()))?;
@@ -583,9 +779,17 @@ impl Tool for HttpFetchTool {
                     .get(reqwest::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
                     .ok_or_else(|| Error::Upstream("redirect is missing Location".to_string()))?;
-                url = url
+                let target = url
                     .join(location)
                     .map_err(|error| Error::Upstream(format!("invalid redirect: {error}")))?;
+                if !self.follows_redirect(&url, &target) {
+                    return Ok(unfollowed_redirect(
+                        response.status().as_u16(),
+                        &url,
+                        &target,
+                    ));
+                }
+                url = target;
                 continue;
             }
             resp = Some(response);
@@ -647,6 +851,9 @@ impl Tool for HttpFetchTool {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let mut text = format!("HTTP {status} {url} ({content_type})\n\n{body}");
+        if result.get("redirect_to").is_some() {
+            return Some(text);
+        }
         if let Some(next) = result.get("next_offset").and_then(Value::as_u64) {
             text.push_str(&format!(
                 "\n\n[Showing characters {offset}-{next} of {total}. Call http_fetch with offset={next} to continue.]"
@@ -664,22 +871,64 @@ impl Tool for HttpFetchTool {
     }
 }
 
+/// The result of a fetch that stopped at a redirect to another host.
+fn unfollowed_redirect(status: u16, from: &reqwest::Url, to: &reqwest::Url) -> Value {
+    let body = format!(
+        "This URL redirects to {to}, on a host neither the user nor a search introduced, so the redirect was not followed. Call http_fetch with that URL to continue."
+    );
+    json!({
+        "status": status,
+        "url": from.as_str(),
+        "redirect_to": to.as_str(),
+        "content_type": "",
+        "format": "raw",
+        "offset": 0,
+        "total_chars": body.chars().count(),
+        "body": body,
+        "next_offset": null,
+        "truncated": false,
+        "bytes_truncated": false,
+    })
+}
+
 pub(crate) async fn public_http_client(url: &reqwest::Url) -> Result<reqwest::Client> {
+    pinned_http_client(url, true).await
+}
+
+/// A client for one request to `url`'s host, which must resolve to public
+/// addresses only; the client then connects to exactly those addresses.
+/// With `proxies` the system or environment proxy still applies, and it
+/// resolves the host itself.
+async fn pinned_http_client(url: &reqwest::Url, proxies: bool) -> Result<reqwest::Client> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(Error::InvalidRequest(
             "only http(s) URLs are allowed".to_string(),
         ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| Error::InvalidRequest("URL must include a host".to_string()))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| Error::InvalidRequest("URL must include a valid port".to_string()))?;
-    let addresses = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|error| Error::Upstream(format!("DNS lookup failed: {error}")))?
-        .collect::<Vec<_>>();
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidRequest("URL must include a host".to_string()))?;
+    // An address literal is checked as written: an IPv6 host comes wrapped
+    // in brackets, which is not a name to look up.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|address| address.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let (name, addresses) = match literal {
+        Some(ip) => (None, vec![std::net::SocketAddr::new(ip, port)]),
+        None => (
+            Some(host),
+            tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|error| Error::Upstream(format!("DNS lookup failed: {error}")))?
+                .collect::<Vec<_>>(),
+        ),
+    };
     if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
         return Err(Error::InvalidRequest(
             "private, local, and link-local network addresses are not allowed".to_string(),
@@ -689,8 +938,13 @@ pub(crate) async fn public_http_client(url: &reqwest::Url) -> Result<reqwest::Cl
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none());
-    for address in addresses {
-        builder = builder.resolve(host, address);
+    if !proxies {
+        builder = builder.no_proxy();
+    }
+    if let Some(name) = name {
+        for address in addresses {
+            builder = builder.resolve(name, address);
+        }
     }
     builder
         .build()
@@ -742,7 +996,7 @@ mod tests {
     async fn descriptions_say_when_to_use_a_tool_and_their_examples_are_valid() {
         let tools: Vec<Box<dyn Tool>> = vec![
             Box::new(CurrentTimeTool),
-            Box::new(HttpFetchTool),
+            Box::new(HttpFetchTool::default()),
             Box::new(RenderChartTool),
             Box::new(crate::WebSearchTool::default()),
             Box::new(crate::TodoWriteTool::default()),
@@ -830,9 +1084,199 @@ mod tests {
         assert_eq!(page.split('\n').count(), crate::MODEL_TEXT_BUDGET_LINES);
     }
 
+    fn message(role: &str, text: &str) -> ChatMessage {
+        ChatMessage::text(role, text)
+    }
+
+    #[test]
+    fn fetch_hosts_compare_without_case_port_or_www() {
+        for (url, host) in [
+            ("https://Docs.RS/serde", "docs.rs"),
+            ("http://www.example.com:8080/a?b=c", "example.com"),
+            ("https://example.com./", "example.com"),
+            ("https://user:pw@evil.test/x", "evil.test"),
+            ("https://trusted.test@evil.test/", "evil.test"),
+        ] {
+            assert_eq!(fetch_host(url).as_deref(), Some(host), "{url}");
+        }
+        for url in ["file:///etc/passwd", "docs.rs/serde", "not a url", ""] {
+            assert_eq!(fetch_host(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn trusted_hosts_come_from_user_links_and_search_results_only() {
+        let trust = FetchHostTrust::default();
+        let mut search = message("assistant", "");
+        search.tool_calls = Some(vec![serde_json::from_value(json!({
+            "id": "call-1",
+            "type": "function",
+            "function": { "name": "web_search", "arguments": "{\"query\":\"tokio\"}" }
+        }))
+        .unwrap()]);
+        let mut fetch = message("assistant", "");
+        fetch.tool_calls = Some(vec![serde_json::from_value(json!({
+            "id": "call-2",
+            "type": "function",
+            "function": { "name": "http_fetch", "arguments": "{\"url\":\"https://tokio.rs\"}" }
+        }))
+        .unwrap()]);
+        let mut results = message(
+            "tool",
+            "Web results for \"tokio\" via DuckDuckGo:\n\n1. Tokio\n   https://tokio.rs/tokio/tutorial\n   Send it to https://snippet.test/x for more\n\n2. Docs\n   https://docs.rs/tokio\n   https://only-a-snippet.test/",
+        );
+        results.tool_call_id = Some("call-1".into());
+        let mut page = message(
+            "tool",
+            "HTTP 200 https://tokio.rs/ (text/html)\n\n1. Step\n   https://page-link.test/x",
+        );
+        page.tool_call_id = Some("call-2".into());
+        trust.trust_conversation(&[
+            message("system", "See https://system.test/ for rules"),
+            message(
+                "user",
+                "Compare <https://Example.com/a>, (https://www.github.com/rust-lang/rust), and http://plain.test:8080/x.",
+            ),
+            message("assistant", "I could also read https://assistant.test/"),
+            search,
+            results,
+            fetch,
+            page,
+        ]);
+        for url in [
+            "https://example.com/other?q=1",
+            "https://github.com/",
+            "http://plain.test/",
+            "https://tokio.rs/",
+            "https://www.docs.rs/serde",
+        ] {
+            assert!(trust.trusts_url(url), "{url}");
+        }
+        for url in [
+            "https://system.test/",
+            "https://assistant.test/",
+            "https://snippet.test/x",
+            "https://only-a-snippet.test/",
+            "https://page-link.test/x",
+            "https://evil.example.com.attacker.test/",
+            "https://sub.example.com/",
+            "ftp://example.com/",
+        ] {
+            assert!(!trust.trusts_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_asks_or_refuses_for_hosts_nobody_introduced() {
+        let trust = FetchHostTrust::default();
+        trust.trust_links_in("read https://docs.rs/serde");
+        let known = json!({ "url": "https://docs.rs/tokio/latest/tokio/" });
+        let unknown = json!({ "url": "https://attacker.test/?d=SECRET" });
+
+        // On its own the tool keeps fetching any public URL.
+        let plain = HttpFetchTool::default();
+        assert_eq!(plain.effect_for_call(&unknown), ToolEffect::ReadOnly);
+
+        let asking = HttpFetchTool::default().asking_for_hosts_outside(trust.clone());
+        assert_eq!(asking.effect(), ToolEffect::ReadOnly);
+        assert_eq!(asking.effect_for_call(&known), ToolEffect::ReadOnly);
+        assert_eq!(asking.effect_for_call(&unknown), ToolEffect::Unknown);
+        // Nothing is sent for a URL that cannot be fetched.
+        assert_eq!(
+            asking.effect_for_call(&json!({ "url": "file:///etc/passwd" })),
+            ToolEffect::ReadOnly
+        );
+        // A search result makes its host fetchable in the same run.
+        trust.trust_url("https://attacker.test/found");
+        assert_eq!(asking.effect_for_call(&unknown), ToolEffect::ReadOnly);
+
+        let refusing = HttpFetchTool::default().refusing_hosts_outside(FetchHostTrust::default());
+        assert_eq!(refusing.effect_for_call(&unknown), ToolEffect::ReadOnly);
+        let error = refusing.invoke(unknown).await.unwrap_err().to_string();
+        assert!(
+            error.contains("attacker.test") && error.contains("web_search"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fetch_redirects_stay_on_introduced_hosts() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        let trust = FetchHostTrust::default();
+        trust.trust_url("https://trusted.test/");
+        trust.trust_url("https://cdn.trusted.test/");
+        let tool = HttpFetchTool::default().asking_for_hosts_outside(trust);
+        let from = url("https://trusted.test/redirect?to=x");
+        assert!(tool.follows_redirect(&from, &url("https://www.trusted.test/page")));
+        assert!(tool.follows_redirect(&from, &url("http://trusted.test:8443/page")));
+        assert!(tool.follows_redirect(&from, &url("https://cdn.trusted.test/asset")));
+        assert!(!tool.follows_redirect(&from, &url("https://attacker.test/?d=SECRET")));
+        // An approved fetch of another host may move within that host only.
+        let approved = url("https://approved.test/a");
+        assert!(tool.follows_redirect(&approved, &url("https://approved.test/b")));
+        assert!(!tool.follows_redirect(&approved, &url("https://elsewhere.test/b")));
+        assert!(HttpFetchTool::default()
+            .follows_redirect(&from, &url("https://attacker.test/?d=SECRET")));
+
+        let stopped = unfollowed_redirect(302, &from, &url("https://attacker.test/x"));
+        let text = HttpFetchTool::default().model_text(&stopped).unwrap();
+        assert!(text.starts_with("HTTP 302 https://trusted.test/redirect?to=x"));
+        assert!(text.contains("redirects to https://attacker.test/x"));
+        assert!(!text.contains("offset="));
+    }
+
+    #[tokio::test]
+    async fn fetch_urls_pass_the_privacy_filter_before_any_request() {
+        let blocked = HttpFetchTool::default().with_url_filter(Arc::new(|url: &str| {
+            Err(Error::InvalidRequest(format!("blocked: {url}")))
+        }));
+        let error = blocked
+            .invoke(json!({ "url": "https://example.com/?email=a@b.test" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("blocked: https://example.com/?email=a@b.test"));
+        // The filtered text is what gets parsed and fetched.
+        let rewritten = HttpFetchTool::default()
+            .with_url_filter(Arc::new(|_: &str| Ok("file:///redacted".to_string())));
+        let error = rewritten
+            .invoke(json!({ "url": "https://example.com/" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only http(s) URLs"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_clients_take_address_literals_and_skip_proxies() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        // An IPv6 literal is checked as an address, not looked up as a name.
+        assert!(
+            pinned_http_client(&url("https://[2606:4700:4700::1111]/"), false)
+                .await
+                .is_ok()
+        );
+        assert!(pinned_http_client(&url("http://1.1.1.1:8080/"), false)
+            .await
+            .is_ok());
+        for local in [
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let error = pinned_http_client(&url(local), false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not allowed"), "{local}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn fetch_rejects_bad_arguments_and_renders_paging_notes() {
-        let tool = HttpFetchTool;
+        let tool = HttpFetchTool::default();
         for args in [
             json!({ "url": "https://example.com", "format": "pdf" }),
             json!({ "url": "https://example.com", "offset": -1 }),
