@@ -22,7 +22,8 @@ use milim_core::api::openai::{
 use milim_core::{Error, Result};
 use milim_inference::anthropic::AnthropicBackend;
 use milim_inference::gemini::GeminiBackend;
-use milim_inference::remote::RemoteBackend;
+use milim_inference::pricing::{first_party_pricing, FirstParty};
+use milim_inference::remote::{looks_reasoning_model, RemoteBackend};
 use milim_inference::{CompletionRequest, EventStream, ModelService, SharedService, StreamEvent};
 use milim_storage::{create_private_file, EncryptedStore};
 use milim_tools::atomic_write;
@@ -325,11 +326,10 @@ impl ProviderRegistry {
         if cfg.kind.is_chat() {
             match backend.list_models().await {
                 Ok(ms) => {
-                    let trust_pricing = is_openrouter_provider(&cfg);
                     cfg.model_context = collect_model_context(&ms);
                     cfg.model_reasoning = collect_model_reasoning(&ms, &cfg);
                     cfg.model_capabilities = collect_model_capabilities(&ms);
-                    cfg.pricing = collect_pricing(&ms, trust_pricing);
+                    cfg.pricing = collect_pricing(&ms, &cfg);
                     cfg.models = ms.into_iter().map(|m| m.id).collect();
                     cfg.last_error = None;
                 }
@@ -392,7 +392,7 @@ impl ProviderRegistry {
                         rt.cfg.model_context = collect_model_context(&models);
                         rt.cfg.model_reasoning = collect_model_reasoning(&models, &cfg);
                         rt.cfg.model_capabilities = collect_model_capabilities(&models);
-                        rt.cfg.pricing = collect_pricing(&models, is_openrouter_provider(&cfg));
+                        rt.cfg.pricing = collect_pricing(&models, &cfg);
                         rt.cfg.models = models.into_iter().map(|model| model.id).collect();
                         rt.cfg.last_error = None;
                     }
@@ -642,18 +642,49 @@ fn is_openrouter_provider(provider: &Provider) -> bool {
                 .contains("openrouter.ai/"))
 }
 
-fn collect_pricing(models: &[Model], trusted: bool) -> BTreeMap<String, ModelPricing> {
-    if !trusted {
-        return BTreeMap::new();
+/// The vendor whose own API a provider talks to, judged by its base URL
+/// host. A proxy or compatible endpoint that serves the same model ids may
+/// charge something else, so it is not first-party.
+fn first_party(provider: &Provider) -> Option<FirstParty> {
+    let base = provider.base_url.trim().to_ascii_lowercase();
+    let authority = base
+        .split_once("://")
+        .map_or(base.as_str(), |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    match (provider.kind, host) {
+        (ProviderKind::Anthropic, "api.anthropic.com") => Some(FirstParty::Anthropic),
+        (ProviderKind::OpenAiCompatible, "api.openai.com") => Some(FirstParty::OpenAi),
+        (ProviderKind::Gemini, "generativelanguage.googleapis.com") => Some(FirstParty::Gemini),
+        _ => None,
     }
+}
+
+/// Per-model prices for cost estimates and cost limits: OpenRouter's own
+/// catalog prices, or milim's built-in list prices for a first-party
+/// Anthropic, OpenAI, or Gemini endpoint. Other providers, and models the
+/// built-in list does not know, have none.
+fn collect_pricing(models: &[Model], provider: &Provider) -> BTreeMap<String, ModelPricing> {
+    if is_openrouter_provider(provider) {
+        return models
+            .iter()
+            .filter_map(|model| {
+                model
+                    .pricing
+                    .clone()
+                    .map(|pricing| (model.id.clone(), pricing))
+            })
+            .collect();
+    }
+    let Some(vendor) = first_party(provider) else {
+        return BTreeMap::new();
+    };
     models
         .iter()
-        .filter_map(|model| {
-            model
-                .pricing
-                .clone()
-                .map(|pricing| (model.id.clone(), pricing))
-        })
+        .filter_map(|model| Some((model.id.clone(), first_party_pricing(vendor, &model.id)?)))
         .collect()
 }
 
@@ -1078,22 +1109,6 @@ fn looks_local_thinking_model(model: &str) -> bool {
         || model.contains("reason")
 }
 
-fn looks_reasoning_model(model: &str) -> bool {
-    let id = model.trim().to_ascii_lowercase();
-    id.starts_with("o1")
-        || id.starts_with("o3")
-        || id.starts_with("o4")
-        || id.contains("/o1")
-        || id.contains("/o3")
-        || id.contains("/o4")
-        || id.contains("gpt-5")
-        || id.contains("gpt-oss")
-        || id.contains("deepseek-r")
-        || id.contains("deepseek-v3.1")
-        || id.contains("qwen3")
-        || id.contains("reason")
-}
-
 /// Routes generation by model: a provider that serves the model, else local.
 pub struct ProviderRouter {
     inner: Arc<RwLock<Vec<Runtime>>>,
@@ -1460,6 +1475,10 @@ mod tests {
         );
         let meta = fallback_model_reasoning(&openai, "gpt-5").unwrap();
         assert!(meta.supported_efforts.contains(&ReasoningEffort::High));
+        // GPT-6 models are reasoning models too.
+        let meta = fallback_model_reasoning(&openai, "gpt-6.2-sol").unwrap();
+        assert!(meta.supported_efforts.contains(&ReasoningEffort::High));
+        assert!(fallback_model_reasoning(&openai, "gpt-4o").is_none());
 
         let anthropic = provider(
             "Anthropic",
@@ -1474,6 +1493,11 @@ mod tests {
         let meta = fallback_model_reasoning(&anthropic, "claude-sonnet-5").unwrap();
         assert_eq!(meta.mandatory, Some(false));
         assert!(meta.supported_efforts.contains(&ReasoningEffort::None));
+        // Haiku 5.5 takes effort levels; it is not a budget-thinking model.
+        let meta = fallback_model_reasoning(&anthropic, "claude-haiku-5-5").unwrap();
+        assert_eq!(meta.default_enabled, Some(true));
+        assert_eq!(meta.default_effort, Some(ReasoningEffort::Medium));
+        assert!(meta.supported_efforts.contains(&ReasoningEffort::Xhigh));
         let meta = fallback_model_reasoning(&anthropic, "claude-sonnet-4-6").unwrap();
         assert!(!meta.supported_efforts.contains(&ReasoningEffort::Xhigh));
         let meta = fallback_model_reasoning(&anthropic, "claude-sonnet-4-20250514").unwrap();
@@ -1488,6 +1512,141 @@ mod tests {
         );
         let meta = fallback_model_reasoning(&gemini, "gemini-2.5-flash").unwrap();
         assert!(meta.supported_efforts.contains(&ReasoningEffort::None));
+    }
+
+    fn listed(id: &str) -> Model {
+        Model {
+            id: id.to_string(),
+            object: "model".to_string(),
+            created: 0,
+            owned_by: "test".to_string(),
+            provider_id: None,
+            context_length: None,
+            max_prompt_tokens: None,
+            max_completion_tokens: None,
+            pricing: None,
+            reasoning: None,
+            capabilities: None,
+            architecture: None,
+        }
+    }
+
+    #[test]
+    fn first_party_providers_get_built_in_list_prices() {
+        use milim_core::api::openai::Usage;
+
+        let anthropic = provider(
+            "Anthropic",
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com/v1",
+        );
+        let models = [
+            listed("claude-sonnet-5-5"),
+            listed("claude-haiku-5-5"),
+            listed("claude-opus-9"),
+        ];
+        let pricing = collect_pricing(&models, &anthropic);
+        // A model the list does not know keeps having no price.
+        assert_eq!(
+            pricing.keys().collect::<Vec<_>>(),
+            ["claude-haiku-5-5", "claude-sonnet-5-5"]
+        );
+        let usage = Usage {
+            cache_read_tokens: Some(1_000_000),
+            cache_write_tokens: Some(1_000_000),
+            ..Usage::new(3_000_000, 1_000_000)
+        };
+        let cost = pricing["claude-sonnet-5-5"]
+            .estimate_cost_usd(&usage)
+            .unwrap();
+        assert!((cost - (2.0 + 2.5 + 0.1 + 10.0)).abs() < 1e-9, "{cost}");
+        assert_eq!(
+            pricing["claude-haiku-5-5"]
+                .long_context
+                .as_ref()
+                .unwrap()
+                .threshold_tokens,
+            100_000
+        );
+
+        let openai = provider(
+            "OpenAI",
+            ProviderKind::OpenAiCompatible,
+            "https://api.openai.com/v1",
+        );
+        let pricing = collect_pricing(&[listed("gpt-6.2-sol"), listed("gpt-9")], &openai);
+        assert_eq!(pricing.keys().collect::<Vec<_>>(), ["gpt-6.2-sol"]);
+        let gemini = provider(
+            "Gemini",
+            ProviderKind::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+        );
+        let pricing = collect_pricing(&[listed("gemini-4-neon")], &gemini);
+        assert_eq!(pricing["gemini-4-neon"].prompt.as_deref(), Some("0.000003"));
+
+        // The same model ids behind another host are not priced: a proxy or
+        // a compatible endpoint sets its own prices.
+        for (kind, base_url) in [
+            (ProviderKind::Anthropic, "https://claude.proxy.example/v1"),
+            (
+                ProviderKind::Anthropic,
+                "https://api.anthropic.com.evil.example/v1",
+            ),
+            (
+                ProviderKind::OpenAiCompatible,
+                "https://api.deepseek.com/v1",
+            ),
+            (ProviderKind::OpenAiCompatible, "http://localhost:11434/v1"),
+            (
+                ProviderKind::OpenAiCompatible,
+                "https://api.anthropic.com/v1",
+            ),
+        ] {
+            let other = provider("Other", kind, base_url);
+            assert_eq!(first_party(&other), None, "{base_url}");
+            assert!(
+                collect_pricing(
+                    &[listed("claude-sonnet-5-5"), listed("gpt-6.2-sol")],
+                    &other
+                )
+                .is_empty(),
+                "{base_url}"
+            );
+        }
+        assert_eq!(
+            first_party(&provider(
+                "Anthropic",
+                ProviderKind::Anthropic,
+                "HTTPS://API.Anthropic.com:443/v1/"
+            )),
+            Some(FirstParty::Anthropic)
+        );
+
+        // OpenRouter keeps its own catalog prices, and only those.
+        let openrouter = provider(
+            "OpenRouter",
+            ProviderKind::OpenAiCompatible,
+            "https://openrouter.ai/api/v1",
+        );
+        let mut priced = listed("anthropic/claude-sonnet-5.5");
+        priced.pricing = Some(ModelPricing {
+            prompt: Some("0.0000021".into()),
+            completion: Some("0.0000105".into()),
+            ..Default::default()
+        });
+        let pricing = collect_pricing(&[priced.clone(), listed("gpt-6.2-sol")], &openrouter);
+        assert_eq!(pricing.len(), 1);
+        assert_eq!(
+            pricing["anthropic/claude-sonnet-5.5"].prompt.as_deref(),
+            Some("0.0000021")
+        );
+        // A catalog price from an untrusted provider is still ignored.
+        let unknown = provider(
+            "Other",
+            ProviderKind::OpenAiCompatible,
+            "https://llm.example.com/v1",
+        );
+        assert!(collect_pricing(&[priced], &unknown).is_empty());
     }
 
     #[test]
