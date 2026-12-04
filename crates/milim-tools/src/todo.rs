@@ -15,6 +15,10 @@ use crate::{Tool, ToolConcurrency, ToolEffect};
 const MAX_TODOS: usize = 100;
 const MAX_TODO_CHARS: usize = 500;
 const MAX_TRACKED_LISTS: usize = 512;
+/// Longest checklist re-shown to the model as turn context, in characters.
+const MAX_NOTE_CHARS: usize = 4_000;
+/// Scope key of a tool that was given neither a run nor a thread.
+const UNSCOPED_KEY: &str = "unscoped";
 
 #[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,7 +73,7 @@ pub struct TodoWriteTool {
 impl Default for TodoWriteTool {
     fn default() -> Self {
         Self {
-            key: Arc::from("unscoped"),
+            key: Arc::from(UNSCOPED_KEY),
         }
     }
 }
@@ -108,6 +112,39 @@ fn render_checklist(todos: &[TodoItem]) -> String {
         text.push_str(&format!("\n{mark} {}", todo.content));
     }
     text
+}
+
+/// The checklist as a note for a model that no longer has its last
+/// `todo_write` result in context (a new turn, or a summary that replaced
+/// it). `None` when nothing is left to do. Completed items go first when the
+/// list is too long for [`MAX_NOTE_CHARS`], then the tail of the rest.
+fn checklist_note(todos: &[TodoItem]) -> Option<String> {
+    if todos
+        .iter()
+        .all(|todo| todo.status == TodoStatus::Completed)
+    {
+        return None;
+    }
+    let mut text = render_checklist(todos);
+    if text.chars().count() > MAX_NOTE_CHARS {
+        let open = todos
+            .iter()
+            .filter(|todo| todo.status != TodoStatus::Completed)
+            .cloned()
+            .collect::<Vec<_>>();
+        text = format!(
+            "{}\n[{} completed items not shown]",
+            render_checklist(&open),
+            todos.len() - open.len()
+        );
+    }
+    if text.chars().count() > MAX_NOTE_CHARS {
+        text = text.chars().take(MAX_NOTE_CHARS).collect::<String>()
+            + "\n[… the rest of the list is not shown]";
+    }
+    Some(format!(
+        "Your task checklist, as last written with todo_write (send a new list with todo_write when it no longer matches the work):\n{text}"
+    ))
 }
 
 #[async_trait]
@@ -167,6 +204,17 @@ impl Tool for TodoWriteTool {
         Some(Arc::new(Self {
             key: Arc::from(format!("thread:{thread_id}")),
         }))
+    }
+
+    /// The unfinished checklist, so a new turn and a context summary both
+    /// start from it. A tool without a run or thread scope shares one list
+    /// with every other such tool and reports nothing.
+    fn turn_context(&self) -> Option<String> {
+        if &*self.key == UNSCOPED_KEY {
+            return None;
+        }
+        let todos = todo_lists().lock().ok()?.lists.get(&*self.key).cloned()?;
+        checklist_note(&todos)
     }
 
     async fn invoke(&self, args: Value) -> Result<Value> {
@@ -250,6 +298,59 @@ mod tests {
 
         let cleared = later.invoke(json!({ "todos": [] })).await.unwrap();
         assert_eq!(later.model_text(&cleared).unwrap(), "Todo list cleared.");
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_checklist_is_reported_as_turn_context() {
+        let base = TodoWriteTool::default();
+        let tool = base.scoped_to_thread("thread-todo-context").unwrap();
+        assert_eq!(tool.turn_context(), None, "no list yet");
+        tool.invoke(json!({ "todos": [
+            { "content": "Read the code", "status": "completed" },
+            { "content": "Write the fix", "status": "in_progress" },
+            { "content": "Run tests", "status": "pending" }
+        ]}))
+        .await
+        .unwrap();
+        // A later run in the same thread, or a summary in this one, gets the
+        // list back without the model having to remember it.
+        let later = base.scoped_to_thread("thread-todo-context").unwrap();
+        let note = later.turn_context().unwrap();
+        assert!(note.starts_with("Your task checklist, as last written with todo_write"));
+        assert!(note.ends_with(
+            "Todo list (1/3 completed):\n[x] Read the code\n[~] Write the fix\n[ ] Run tests"
+        ));
+        assert_eq!(
+            base.scoped_to_thread("thread-todo-other")
+                .unwrap()
+                .turn_context(),
+            None,
+            "another thread has its own list"
+        );
+        assert_eq!(
+            base.turn_context(),
+            None,
+            "an unscoped tool reports nothing"
+        );
+
+        // Nothing left to do, nothing to carry.
+        tool.invoke(json!({ "todos": [{ "content": "Run tests", "status": "completed" }] }))
+            .await
+            .unwrap();
+        assert_eq!(later.turn_context(), None);
+        tool.invoke(json!({ "todos": [] })).await.unwrap();
+        assert_eq!(later.turn_context(), None);
+
+        // A long list keeps what is still open and stays bounded.
+        let mut todos = (0..60)
+            .map(|n| json!({ "content": format!("done {n} {}", "d".repeat(100)), "status": "completed" }))
+            .collect::<Vec<_>>();
+        todos.push(json!({ "content": "still open", "status": "pending" }));
+        tool.invoke(json!({ "todos": todos })).await.unwrap();
+        let note = later.turn_context().unwrap();
+        assert!(note.contains("[ ] still open"));
+        assert!(note.contains("[60 completed items not shown]"));
+        assert!(note.chars().count() < MAX_NOTE_CHARS);
     }
 
     #[tokio::test]

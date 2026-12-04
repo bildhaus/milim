@@ -239,7 +239,7 @@ Provider-backed agents have three more built-in read-only tools.
   - JSON and plain-text responses pass through unchanged.
   - Each call returns at most about 40 KB (1,000 lines) of rendered content. A longer page ends with a note naming the `offset` that continues it.
   - The public-address, redirect, 1 MiB download, and timeout limits are unchanged.
-- **`todo_write`** replaces the agent's checklist with the complete list it sends. Each item has `content` and a `status` of `pending`, `in_progress`, or `completed`; at most one item may be in progress.
+- **`todo_write`** replaces the agent's checklist with the complete list it sends. Each item has `content` and a `status` of `pending`, `in_progress`, or `completed`; at most one item may be in progress. While items are unfinished, milim shows the list to the model again at the start of each turn of the chat and after a [context summary](agents#agent-loop-behavior), so it is never lost with older context.
   - The latest list is kept in memory per chat while milim runs, so later turns in the same chat replace the same list.
   - The transcript renders each update as a checklist under the tool step.
 
