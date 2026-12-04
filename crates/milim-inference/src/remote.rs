@@ -9,8 +9,8 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use milim_core::api::openai::{
@@ -118,14 +118,16 @@ impl RemoteBackend {
     fn build_body(&self, req: &CompletionRequest, stream: bool) -> ChatCompletionRequest {
         let s = &req.sampling;
         let mut extra = serde_json::Map::new();
-        let reasoning_effort = self.reasoning_effort_for_body(req.reasoning_effort);
+        let reasoning_effort = self.reasoning_effort_for_body(&req.model, req.reasoning_effort);
         if let Some(effort) = reasoning_effort.openrouter {
             extra.insert(
                 "reasoning".to_string(),
-                if effort == ReasoningEffort::None {
-                    json!({ "effort": effort.as_str(), "exclude": true })
-                } else {
-                    json!({ "effort": effort.as_str() })
+                match effort {
+                    ReasoningEffort::None => json!({ "effort": "none", "exclude": true }),
+                    // "On" is not an effort level: OpenRouter turns reasoning
+                    // on at the model's default with `enabled`.
+                    ReasoningEffort::On => json!({ "enabled": true }),
+                    effort => json!({ "effort": effort.as_str() }),
                 },
             );
         }
@@ -194,6 +196,13 @@ impl RemoteBackend {
             if let Some(Value::Array(wire)) = body.get_mut("messages") {
                 apply_openrouter_messages(wire, &req.messages, &req.model);
             }
+            // Top-level `cache_control` is OpenRouter's automatic caching
+            // for Claude: the breakpoint lands on the last cacheable block
+            // of each request, tool results included, so every step of a
+            // tool loop reads the steps before it from cache.
+            if is_openrouter_claude(&req.model) {
+                body["cache_control"] = json!({ "type": "ephemeral" });
+            }
         }
         Ok(body)
     }
@@ -204,7 +213,11 @@ impl RemoteBackend {
         self.is_openai() && is_openai_reasoning_model(&req.model)
     }
 
-    fn reasoning_effort_for_body(&self, effort: Option<ReasoningEffort>) -> RemoteReasoningEffort {
+    fn reasoning_effort_for_body(
+        &self,
+        model: &str,
+        effort: Option<ReasoningEffort>,
+    ) -> RemoteReasoningEffort {
         let Some(effort) = effort.filter(|e| !e.is_auto()) else {
             return RemoteReasoningEffort::default();
         };
@@ -219,8 +232,77 @@ impl RemoteBackend {
         }
         RemoteReasoningEffort {
             openrouter: None,
-            openai: Some(effort),
+            openai: self.wire_effort(model, Some(effort)),
         }
+    }
+
+    /// The `reasoning_effort` (or Responses `reasoning.effort`) to send for
+    /// a requested effort: nothing for Auto and On, which are not API
+    /// values and leave the depth to the model, and otherwise the request's
+    /// value unless this endpoint rejected it for this model before.
+    fn wire_effort(&self, model: &str, effort: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
+        let mut effort =
+            effort.filter(|e| !matches!(e, ReasoningEffort::Auto | ReasoningEffort::On))?;
+        let Ok(rejected) = rejected_efforts().lock() else {
+            return Some(effort);
+        };
+        // Each step is a strictly different value; the bound guards a loop.
+        for _ in 0..8 {
+            match rejected.get(&rejected_effort_key(&self.base_url, model, effort)) {
+                Some(Some(replacement)) => effort = *replacement,
+                Some(None) => return None,
+                None => break,
+            }
+        }
+        Some(effort)
+    }
+
+    /// Recover from a 400 that rejects the reasoning effort in `body` (at
+    /// `pointer`): step down to a value the endpoint accepts, or drop the
+    /// field on a second rejection, and remember the outcome for this model.
+    /// Returns false when the 400 is about something else.
+    fn step_down_rejected_effort(
+        &self,
+        model: &str,
+        body: &mut Value,
+        pointer: &str,
+        error: &str,
+        attempts: &mut u32,
+    ) -> bool {
+        let Some(sent) = body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .and_then(effort_from_wire)
+        else {
+            return false;
+        };
+        if !openai_responses::rejects_reasoning_effort(error) {
+            return false;
+        }
+        let replacement = if *attempts == 0 {
+            openai_responses::reasoning_effort_fallback(sent, error)
+        } else {
+            None
+        };
+        *attempts += 1;
+        if let Ok(mut rejected) = rejected_efforts().lock() {
+            rejected.insert(
+                rejected_effort_key(&self.base_url, model, sent),
+                replacement,
+            );
+        }
+        let (parent, field) = pointer.rsplit_once('/').unwrap_or(("", pointer));
+        if let Some(Value::Object(parent)) = body.pointer_mut(parent) {
+            match replacement {
+                Some(effort) => {
+                    parent.insert(field.to_string(), json!(effort.as_str()));
+                }
+                None => {
+                    parent.remove(field);
+                }
+            }
+        }
+        true
     }
 
     fn is_openrouter(&self) -> bool {
@@ -511,16 +593,34 @@ impl ModelService for RemoteBackend {
         if self.should_use_openai_responses(&req) {
             return self.stream_openai_responses(req).await;
         }
-        let body = self.chat_body(&req, true)?;
+        let mut body = self.chat_body(&req, true)?;
         let idle = stall::stream_idle_timeout(&req.model, req.reasoning_effort);
-        let resp = stall::send(
-            self.auth(self.stream_client.post(self.endpoint("chat/completions")))
-                .json(&body),
-            idle,
-            &self.label,
-            "chat/completions",
-        )
-        .await?;
+        let mut effort_retries = 0;
+        // Which `reasoning_effort` values a model takes differs by model and
+        // by host; a rejected one is stepped down instead of failing the turn.
+        let resp = loop {
+            let resp = stall::send(
+                self.auth(self.stream_client.post(self.endpoint("chat/completions")))
+                    .json(&body),
+                idle,
+                &self.label,
+                "chat/completions",
+            )
+            .await?;
+            if resp.status() != reqwest::StatusCode::BAD_REQUEST {
+                break resp;
+            }
+            let failure = HttpFailure::read(resp).await;
+            if !self.step_down_rejected_effort(
+                &req.model,
+                &mut body,
+                "/reasoning_effort",
+                &failure.body,
+                &mut effort_retries,
+            ) {
+                return Err(failure.into_error(&self.label, "chat/completions"));
+            }
+        };
 
         if !resp.status().is_success() {
             return Err(crate::http_error::http_status_error(
@@ -712,14 +812,17 @@ impl RemoteBackend {
         Ok(Box::pin(stream))
     }
 
-    async fn stream_openai_responses(&self, req: CompletionRequest) -> Result<EventStream> {
+    async fn stream_openai_responses(&self, mut req: CompletionRequest) -> Result<EventStream> {
         let idle = stall::stream_idle_timeout(&req.model, req.reasoning_effort);
         let mut summaries = self
             .models_without_summaries
             .lock()
             .is_ok_and(|models| !models.contains(&req.model));
+        // Never an effort this endpoint already rejected for the model.
+        req.reasoning_effort = self.wire_effort(&req.model, req.reasoning_effort);
+        let mut effort_retries = 0;
         let resp = loop {
-            let body = openai_responses::build_body(&req, summaries, prompt_cache_key(&req))?;
+            let mut body = openai_responses::build_body(&req, summaries, prompt_cache_key(&req))?;
             let resp = stall::send(
                 self.auth(self.stream_client.post(self.endpoint("responses")))
                     .json(&body),
@@ -742,6 +845,22 @@ impl RemoteBackend {
                     models.insert(req.model.clone());
                 }
                 summaries = false;
+                continue;
+            }
+            // A reasoning effort the model does not take is stepped down.
+            if failure.status == reqwest::StatusCode::BAD_REQUEST
+                && self.step_down_rejected_effort(
+                    &req.model,
+                    &mut body,
+                    "/reasoning/effort",
+                    &failure.body,
+                    &mut effort_retries,
+                )
+            {
+                req.reasoning_effort = body
+                    .pointer("/reasoning/effort")
+                    .and_then(Value::as_str)
+                    .and_then(effort_from_wire);
                 continue;
             }
             return Err(failure.into_error(&self.label, "responses"));
@@ -1323,9 +1442,52 @@ fn is_gpt_oss_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("gpt-oss")
 }
 
-pub(crate) fn looks_reasoning_model(model: &str) -> bool {
+/// Reasoning efforts an endpoint rejected for a model, keyed by endpoint,
+/// model, and effort, with what to send instead (`None`: leave the field
+/// out). Shared by every backend in the process, so only the first request
+/// pays for the rejection.
+fn rejected_efforts() -> &'static Mutex<HashMap<String, Option<ReasoningEffort>>> {
+    static REJECTED: OnceLock<Mutex<HashMap<String, Option<ReasoningEffort>>>> = OnceLock::new();
+    REJECTED.get_or_init(Mutex::default)
+}
+
+fn rejected_effort_key(base_url: &str, model: &str, effort: ReasoningEffort) -> String {
+    format!("{base_url} {model} {}", effort.as_str())
+}
+
+/// A reasoning effort as the OpenAI wire formats spell it.
+fn effort_from_wire(value: &str) -> Option<ReasoningEffort> {
+    [
+        ReasoningEffort::None,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+        ReasoningEffort::Max,
+    ]
+    .into_iter()
+    .find(|effort| effort.as_str() == value)
+}
+
+/// Whether an OpenRouter model id names a Claude model, which caches only
+/// where a request asks it to.
+fn is_openrouter_claude(model: &str) -> bool {
+    model
+        .trim()
+        .trim_start_matches('~')
+        .to_ascii_lowercase()
+        .starts_with("anthropic/")
+}
+
+/// Whether a model id looks like one that reasons before it answers: the
+/// OpenAI reasoning families and the open reasoning models local and
+/// compatible hosts serve. The one heuristic for effort pickers, request
+/// shapes, and stall budgets.
+pub fn looks_reasoning_model(model: &str) -> bool {
     let id = model.trim().to_ascii_lowercase();
-    id.starts_with("o1")
+    is_openai_reasoning_model(&id)
+        || id.starts_with("o1")
         || id.starts_with("o3")
         || id.starts_with("o4")
         || id.contains("/o1")
@@ -2201,7 +2363,10 @@ fn merge_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
 /// OpenRouter extras on the wire messages: each assistant turn's saved
 /// `reasoning_details` (in place of its plain reasoning text), and prompt
 /// cache breakpoints on the system prompt and newest user message for
-/// Anthropic models, which cache only at explicit breakpoints.
+/// Anthropic models, which cache only where asked. These two stay put
+/// while a tool loop runs; the breakpoint that follows the loop's growing
+/// tail is the request-level `cache_control` added by
+/// [`RemoteBackend::chat_body`].
 fn apply_openrouter_messages(wire: &mut [Value], messages: &[ChatMessage], model: &str) {
     for (wire, message) in wire.iter_mut().zip(messages) {
         let Some(details) = message
@@ -2218,8 +2383,7 @@ fn apply_openrouter_messages(wire: &mut [Value], messages: &[ChatMessage], model
             wire.insert("reasoning_details".to_string(), details.clone());
         }
     }
-    let id = model.trim().trim_start_matches('~').to_ascii_lowercase();
-    if !id.starts_with("anthropic/") {
+    if !is_openrouter_claude(model) {
         return;
     }
     let leading_system = messages.iter().take_while(|m| m.role == "system").count();
@@ -3793,6 +3957,283 @@ mod tests {
         assert!(body["messages"][2].get("reasoning_details").is_none());
         assert_eq!(body["messages"][2]["reasoning_content"], "Let me look.");
         assert_eq!(body["messages"][0]["content"], "Be brief.");
+    }
+
+    fn chat_done() -> String {
+        let chunk = json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m",
+            "choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]});
+        format!("{}data: [DONE]\n\n", sse(&[chunk]))
+    }
+
+    #[test]
+    fn openrouter_claude_cache_breakpoint_follows_the_tool_loop() {
+        let openrouter = RemoteBackend::new("OpenRouter", "https://openrouter.ai/api/v1", None);
+        let mut req = empty_req();
+        req.model = "anthropic/claude-sonnet-5.5".into();
+        let tool_message = |id: &str, text: &str| milim_core::api::openai::ChatMessage {
+            tool_call_id: Some(id.into()),
+            ..milim_core::api::openai::ChatMessage::text("tool", text)
+        };
+        req.messages = vec![
+            milim_core::api::openai::ChatMessage::text("system", "Be brief."),
+            milim_core::api::openai::ChatMessage::text("user", "List files."),
+            milim_core::api::openai::ChatMessage::text("assistant", "Looking."),
+            tool_message("toolu_1", "a.txt"),
+            milim_core::api::openai::ChatMessage::text("assistant", "One more."),
+            tool_message("toolu_2", "b.txt"),
+        ];
+        let body = openrouter.chat_body(&req, true).unwrap();
+        // The request-level breakpoint is the one that advances: it lands on
+        // the last block of every request, here the newest tool result.
+        assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
+        // The system prompt and the turn's user message keep explicit ones
+        // (three of Anthropic's four breakpoints in all).
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        // Tool results stay plain strings.
+        assert_eq!(body["messages"][3]["content"], "a.txt");
+        assert_eq!(body["messages"][5]["content"], "b.txt");
+        let marked = serde_json::to_string(&body["messages"])
+            .unwrap()
+            .matches("cache_control")
+            .count();
+        assert_eq!(marked, 2);
+
+        // Latest-alias ids are Claude too.
+        req.model = "~anthropic/claude-sonnet-latest".into();
+        let body = openrouter.chat_body(&req, true).unwrap();
+        assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
+
+        // Other models cache implicitly, and other hosts get no such field.
+        req.model = "openai/gpt-5".into();
+        assert!(openrouter
+            .chat_body(&req, true)
+            .unwrap()
+            .get("cache_control")
+            .is_none());
+        req.model = "anthropic/claude-sonnet-5.5".into();
+        let other = RemoteBackend::new("proxy", "https://llm.example.com/v1", None);
+        let body = other.chat_body(&req, true).unwrap();
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(body["messages"][0]["content"], "Be brief.");
+    }
+
+    #[test]
+    fn on_is_not_sent_as_an_effort_value() {
+        let mut req = empty_req();
+        req.model = "deepseek-reasoner".into();
+        req.reasoning_effort = Some(ReasoningEffort::On);
+
+        // OpenRouter takes `enabled` for "reasoning on, depth up to you".
+        let openrouter = RemoteBackend::new("OpenRouter", "https://openrouter.ai/api/v1", None);
+        let body = openrouter.build_body(&req, true);
+        assert_eq!(body.extra["reasoning"], json!({ "enabled": true }));
+        assert!(body.reasoning_effort.is_none());
+
+        // OpenAI-compatible hosts have no "on": the field is left out.
+        for base in [
+            "https://api.deepseek.com/v1",
+            "http://on-effort.test:11434/v1",
+        ] {
+            let backend = RemoteBackend::new("compatible", base, None);
+            let body = serde_json::to_value(backend.build_body(&req, true)).unwrap();
+            assert!(body.get("reasoning_effort").is_none(), "{base}");
+            assert!(body.get("reasoning").is_none(), "{base}");
+        }
+
+        // Real effort values, `max` included, are sent as asked.
+        let backend = RemoteBackend::new("compatible", "http://max-effort.test/v1", None);
+        req.reasoning_effort = Some(ReasoningEffort::Max);
+        assert_eq!(
+            backend.build_body(&req, true).reasoning_effort,
+            Some(ReasoningEffort::Max)
+        );
+    }
+
+    #[test]
+    fn rejected_effort_fallback_prefers_the_listed_values() {
+        use ReasoningEffort::*;
+        let listed = "Unsupported value: 'reasoning_effort' does not support 'max' with this model. Supported values are: 'low', 'medium', and 'high'.";
+        assert!(openai_responses::rejects_reasoning_effort(listed));
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(Max, listed),
+            Some(High)
+        );
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(Xhigh, listed),
+            Some(High)
+        );
+        // Nothing listed below the request: the lowest listed value.
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(None, listed),
+            Some(Low)
+        );
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(Minimal, listed),
+            Some(Low)
+        );
+
+        // No list in the error: the nearest of low/medium/high below the
+        // request, else no field at all.
+        let bare = r#"{"error":{"message":"Invalid value for reasoning.effort","param":"reasoning.effort"}}"#;
+        assert!(openai_responses::rejects_reasoning_effort(bare));
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(Max, bare),
+            Some(High)
+        );
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(Minimal, bare),
+            Some(Low)
+        );
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(None, bare),
+            Option::None
+        );
+        assert_eq!(
+            openai_responses::reasoning_effort_fallback(High, bare),
+            Option::None
+        );
+
+        assert!(!openai_responses::rejects_reasoning_effort(
+            r#"{"error":{"message":"Invalid schema for function 'lookup'","param":"tools"}}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_reasoning_effort_is_stepped_down_and_remembered() {
+        let rejection = json!({"error":{
+            "message":"Unsupported value: 'reasoning_effort' does not support 'max' with this model. Supported values are: 'low', 'medium', and 'high'.",
+            "type":"invalid_request_error",
+            "param":"reasoning_effort",
+            "code":"unsupported_value"
+        }})
+        .to_string();
+        let (base, bodies) = serve(vec![
+            (400, "application/json", rejection),
+            (200, "text/event-stream", chat_done()),
+            (200, "text/event-stream", chat_done()),
+        ])
+        .await;
+        let backend = RemoteBackend::new("compatible", base, None);
+        let mut req = empty_req();
+        req.model = "deepseek-reasoner".into();
+        req.messages = vec![milim_core::api::openai::ChatMessage::text("user", "hi")];
+        req.reasoning_effort = Some(ReasoningEffort::Max);
+
+        let out = backend.complete(req.clone()).await.unwrap();
+        assert_eq!(out.message.text_content(), "ok");
+        backend.complete(req).await.unwrap();
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0]["reasoning_effort"], "max");
+        assert_eq!(bodies[1]["reasoning_effort"], "high");
+        assert_eq!(bodies[1]["messages"], bodies[0]["messages"]);
+        assert_eq!(bodies[2]["reasoning_effort"], "high", "remembered");
+    }
+
+    #[tokio::test]
+    async fn an_effort_rejected_twice_is_left_out() {
+        let rejection =
+            json!({"error":{"message":"reasoning_effort is not supported by this model"}})
+                .to_string();
+        let (base, bodies) = serve(vec![
+            (400, "application/json", rejection.clone()),
+            (400, "application/json", rejection.clone()),
+            (200, "text/event-stream", chat_done()),
+            (200, "text/event-stream", chat_done()),
+        ])
+        .await;
+        let backend = RemoteBackend::new("compatible", base, None);
+        let mut req = empty_req();
+        req.model = "some-reasoner".into();
+        req.messages = vec![milim_core::api::openai::ChatMessage::text("user", "hi")];
+        req.reasoning_effort = Some(ReasoningEffort::Xhigh);
+
+        backend.complete(req.clone()).await.unwrap();
+        backend.complete(req).await.unwrap();
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies[0]["reasoning_effort"], "xhigh");
+            assert_eq!(bodies[1]["reasoning_effort"], "high");
+            assert!(bodies[2].get("reasoning_effort").is_none());
+            assert!(bodies[3].get("reasoning_effort").is_none(), "remembered");
+        }
+
+        // A 400 about anything else is returned, not retried.
+        let unrelated = json!({"error":{"message":"messages: array too short"}}).to_string();
+        let (base, bodies) = serve(vec![(400, "application/json", unrelated)]).await;
+        let backend = RemoteBackend::new("compatible", base, None);
+        let mut req = empty_req();
+        req.model = "some-reasoner".into();
+        req.reasoning_effort = Some(ReasoningEffort::High);
+        let error = backend.complete(req).await.unwrap_err().to_string();
+        assert!(
+            error.contains("400") && error.contains("array too short"),
+            "{error}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_responses_step_down_a_rejected_effort() {
+        let rejection = json!({"error":{
+            "message":"Unsupported value: 'none' is not supported with the 'gpt-6.2-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'.",
+            "type":"invalid_request_error",
+            "param":"reasoning.effort",
+            "code":"unsupported_value"
+        }})
+        .to_string();
+        let done = sse(&[
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"ok"}),
+            json!({"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}),
+        ]);
+        let (base, bodies) = serve(vec![
+            (400, "application/json", rejection),
+            (200, "text/event-stream", done.clone()),
+            (200, "text/event-stream", done),
+        ])
+        .await;
+        let backend = RemoteBackend::new("OpenAI", base, None);
+        let mut req = empty_req();
+        req.model = "gpt-6.2-sol".into();
+        req.reasoning_effort = Some(ReasoningEffort::None);
+
+        for _ in 0..2 {
+            let _stream = backend.stream_openai_responses(req.clone()).await.unwrap();
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0]["reasoning"]["effort"], "none");
+        assert_eq!(bodies[1]["reasoning"]["effort"], "low");
+        assert_eq!(bodies[1]["reasoning"]["summary"], "auto");
+        assert_eq!(bodies[2]["reasoning"]["effort"], "low", "remembered");
+    }
+
+    #[test]
+    fn one_heuristic_names_reasoning_models() {
+        for model in [
+            "o3",
+            "openai/o4-mini",
+            "gpt-5",
+            "gpt-5.4-mini",
+            "gpt-6-sol",
+            "gpt-6.2-astra",
+            "openai/gpt-6.1-terra",
+            "codex-mini-latest",
+            "gpt-oss:20b",
+            "deepseek-reasoner",
+            "deepseek-r1",
+            "qwen3:8b",
+        ] {
+            assert!(looks_reasoning_model(model), "{model}");
+        }
+        for model in ["gpt-4o", "gpt-4.1", "llama3", "gemma3"] {
+            assert!(!looks_reasoning_model(model), "{model}");
+        }
     }
 
     fn empty_req() -> CompletionRequest {

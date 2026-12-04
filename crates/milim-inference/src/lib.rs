@@ -17,6 +17,7 @@ pub mod gemini;
 mod http_error;
 mod image_input;
 mod openai_responses;
+pub mod pricing;
 pub mod remote;
 pub mod service;
 mod stall;

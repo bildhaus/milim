@@ -175,22 +175,31 @@ impl ModelService for GeminiBackend {
     }
 
     async fn list_models(&self) -> Result<Vec<Model>> {
-        let resp = self
-            .auth(self.client.get(self.endpoint("models")))
-            .send()
-            .await
-            .map_err(upstream)?;
-        if !resp.status().is_success() {
-            return Err(Error::Upstream(format!(
-                "{} GET /models -> {}",
-                self.label,
-                resp.status()
-            )));
+        // The list is paged (`nextPageToken` -> `pageToken`).
+        let mut models: Vec<GeminiModel> = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..MAX_MODELS_PAGES {
+            let mut request = self.auth(self.client.get(self.endpoint("models")));
+            if let Some(token) = &page_token {
+                request = request.query(&[("pageToken", token)]);
+            }
+            let resp = request.send().await.map_err(upstream)?;
+            if !resp.status().is_success() {
+                return Err(Error::Upstream(format!(
+                    "{} GET /models -> {}",
+                    self.label,
+                    resp.status()
+                )));
+            }
+            let page: GeminiModelsResponse = resp.json().await.map_err(upstream)?;
+            models.extend(page.models);
+            match page.next_page_token.filter(|token| !token.is_empty()) {
+                Some(token) if page_token.as_ref() != Some(&token) => page_token = Some(token),
+                _ => break,
+            }
         }
 
-        let parsed: GeminiModelsResponse = resp.json().await.map_err(upstream)?;
-        Ok(parsed
-            .models
+        Ok(models
             .into_iter()
             .map(|m| Model {
                 id: model_id(&m.name).to_string(),
@@ -271,6 +280,22 @@ impl ModelService for GeminiBackend {
                 }
             }
 
+            // A blocked prompt returns no candidates, so no `finishReason`:
+            // it is a final answer (sending the prompt again is blocked
+            // again), reported as `content_filter` with Gemini's reason.
+            if state.finish_reason.is_none() {
+                if let Some(note) = state.prompt_block_note() {
+                    yield Ok(StreamEvent::Delta(DeltaEvent {
+                        content: Some(note),
+                        ..Default::default()
+                    }));
+                    yield Ok(StreamEvent::Done {
+                        finish_reason: "content_filter".to_string(),
+                        usage: state.usage,
+                    });
+                    return;
+                }
+            }
             // The last chunk of a complete response carries `finishReason`.
             if state.finish_reason.is_none() {
                 yield Err(stall::ended_early());
@@ -298,10 +323,16 @@ impl ModelService for GeminiBackend {
     }
 }
 
+/// Most `GET /models` pages read for one catalog refresh (50 models a page
+/// by default).
+const MAX_MODELS_PAGES: usize = 20;
+
 #[derive(Debug, Deserialize)]
 struct GeminiModelsResponse {
     #[serde(default)]
     models: Vec<GeminiModel>,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,6 +348,11 @@ struct GeminiModel {
 struct GeminiStreamState {
     usage: Usage,
     finish_reason: Option<String>,
+    /// `promptFeedback.blockReason`: set when Gemini blocked the prompt and
+    /// returned no candidates.
+    prompt_block_reason: Option<String>,
+    /// `promptFeedback.blockReasonMessage`, when Gemini sends one.
+    prompt_block_message: Option<String>,
     saw_tool_call: bool,
     next_tool_index: u32,
     signatures: Arc<Mutex<ThoughtSignatures>>,
@@ -327,6 +363,17 @@ struct GeminiStreamState {
 }
 
 impl GeminiStreamState {
+    /// The answer text for a prompt Gemini blocked, naming its reason.
+    fn prompt_block_note(&self) -> Option<String> {
+        let reason = self.prompt_block_reason.as_deref()?;
+        let mut note = format!("Gemini blocked this prompt (block reason: {reason}).");
+        if let Some(message) = &self.prompt_block_message {
+            note.push(' ');
+            note.push_str(message);
+        }
+        Some(note)
+    }
+
     /// This turn's signatures as `provider_state`, when there are any.
     fn provider_state(&self) -> Option<Value> {
         if self.call_signatures.is_empty() && self.text_signature.is_none() {
@@ -392,6 +439,21 @@ fn parse_sse_line(line: &str, state: &mut GeminiStreamState) -> GeminiLine {
             cache_read_tokens: opt_u32(usage, "cachedContentTokenCount").filter(|n| *n > 0),
             ..Usage::new(prompt, completion)
         };
+    }
+
+    if let Some(feedback) = v.get("promptFeedback") {
+        let text = |key: &str| {
+            feedback
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(reason) = text("blockReason").filter(|r| r != "BLOCK_REASON_UNSPECIFIED") {
+            state.prompt_block_reason = Some(reason);
+            state.prompt_block_message = text("blockReasonMessage");
+        }
     }
 
     let mut delta = DeltaEvent::default();
@@ -979,11 +1041,15 @@ fn model_id(name: &str) -> &str {
     name.strip_prefix("models/").unwrap_or(name)
 }
 
+/// The normalized finish reason for a response. One that made a tool call
+/// reports `tool_calls` (Gemini says `STOP`), unless the output limit cut
+/// it off: the last call may be incomplete, so `length` is kept.
 fn gemini_finish_reason(reason: &Option<String>, saw_tool_call: bool) -> String {
-    if saw_tool_call {
+    let normalized = normalize_finish_reason(reason.as_deref());
+    if saw_tool_call && normalized != "length" {
         return "tool_calls".to_string();
     }
-    normalize_finish_reason(reason.as_deref()).to_string()
+    normalized.to_string()
 }
 
 fn opt_u32(v: &Value, key: &str) -> Option<u32> {

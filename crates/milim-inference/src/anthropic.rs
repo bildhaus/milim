@@ -10,22 +10,22 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use milim_core::api::openai::{
-    ChatMessage, Content, ContentPart, DeltaFunction, DeltaToolCall, Model, ModelReasoningMetadata,
-    ReasoningEffort, Tool, Usage,
+    ChatMessage, Content, ContentPart, DeltaFunction, DeltaToolCall, Model, ModelCapabilities,
+    ModelReasoningMetadata, ReasoningEffort, Tool, Usage,
 };
 use milim_core::provider_error::upstream_stream_error;
 use milim_core::{Error, Result};
 
-use crate::http_error::{http_status_error, stream_read_error, HttpFailure};
+use crate::http_error::{http_status_error, HttpFailure};
 use crate::service::{
     normalize_finish_reason, CompletionRequest, DeltaEvent, EventStream, ModelService,
     SamplingParams, StreamEvent,
 };
+use crate::stall;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -61,7 +61,10 @@ pub struct AnthropicBackend {
     label: String,
     base_url: String,
     api_key: Option<String>,
+    /// Catalog requests, under a fixed read timeout.
     client: reqwest::Client,
+    /// Generation streams, whose idle budget is enforced per request.
+    stream_client: reqwest::Client,
     /// Per-model output caps from the provider catalog (the Models API
     /// `max_tokens` field), keyed by model id.
     output_limits: Arc<RwLock<HashMap<String, u32>>>,
@@ -80,6 +83,7 @@ impl AnthropicBackend {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             client: default_client(),
+            stream_client: stall::streaming_client(),
             output_limits: Arc::default(),
         }
     }
@@ -129,12 +133,20 @@ impl AnthropicBackend {
             .fold(requested, u32::min)
     }
 
+    /// What the model accepts: the built-in table entry, corrected by what
+    /// the Models API reported and by controls an earlier request had
+    /// rejected.
+    fn caps_for(&self, model: &str) -> (Option<ClaudeCaps>, CapabilityNotes) {
+        let notes = capability_notes(&self.base_url, model);
+        (resolved_caps(claude_caps(model), &notes), notes)
+    }
+
     /// Build the `/v1/messages` body. Thinking, effort, sampling, and
-    /// `tool_choice` follow what the model family accepts (see
-    /// [`claude_caps`]); a model this adapter does not recognize gets the
-    /// caller's sampling and tool choice and no thinking configuration.
+    /// `tool_choice` follow what the model accepts (see [`claude_caps`] and
+    /// [`CapabilityNotes`]); a model this adapter knows nothing about gets
+    /// the caller's sampling and tool choice and no thinking configuration.
     fn build_body(&self, req: &CompletionRequest) -> Value {
-        let caps = claude_caps(&req.model);
+        let (caps, notes) = self.caps_for(&req.model);
         let (mut system, messages) = anthropic_messages(&req.messages, &req.model);
         let max_tokens = self.max_tokens_for(req);
         let plan = caps.map(|caps| {
@@ -159,7 +171,11 @@ impl AnthropicBackend {
             set_cache_breakpoint(last);
             body["system"] = Value::Array(system);
         }
-        let (temperature, top_p) = sampling_params(&req.sampling, caps.as_ref(), thinking);
+        let (temperature, top_p) = if notes.rejects_sampling {
+            (None, None)
+        } else {
+            sampling_params(&req.sampling, caps.as_ref(), thinking)
+        };
         if let Some(t) = temperature {
             body["temperature"] = json!(t);
         }
@@ -177,9 +193,10 @@ impl AnthropicBackend {
             body["tools"] = Value::Array(tools);
             // Manual extended thinking rejects forced tool use, and some
             // models reject it on every request.
-            let allow_forced = caps.is_none_or(|caps| {
-                caps.forced_tool_choice && !(thinking && caps.thinking == ThinkingMode::Budget)
-            });
+            let allow_forced = !notes.rejects_forced_tool_choice
+                && caps.is_none_or(|caps| {
+                    caps.forced_tool_choice && !(thinking && caps.thinking == ThinkingMode::Budget)
+                });
             if let Some(choice) = anthropic_tool_choice(req.tool_choice.as_ref(), allow_forced) {
                 body["tool_choice"] = choice;
             }
@@ -196,12 +213,43 @@ impl AnthropicBackend {
         body
     }
 
-    async fn send_messages(&self, body: &Value) -> Result<reqwest::Response> {
-        self.auth(self.client.post(self.endpoint("messages")))
-            .json(body)
-            .send()
-            .await
-            .map_err(upstream)
+    async fn send_messages(&self, body: &Value, idle: Duration) -> Result<reqwest::Response> {
+        let request = self
+            .auth(self.stream_client.post(self.endpoint("messages")))
+            .json(body);
+        stall::send(request, idle, &self.label, "messages").await
+    }
+
+    /// One page of `GET /models`, starting after `after_id`.
+    async fn models_page(&self, after_id: Option<&str>) -> Result<AnthropicModelsResponse> {
+        let mut request = self.auth(self.client.get(self.endpoint("models")));
+        if let Some(after_id) = after_id {
+            request = request.query(&[("after_id", after_id)]);
+        }
+        let resp = request.send().await.map_err(upstream)?;
+        if !resp.status().is_success() {
+            return Err(Error::Upstream(format!(
+                "{} GET /models -> {}",
+                self.label,
+                resp.status()
+            )));
+        }
+        resp.json().await.map_err(upstream)
+    }
+}
+
+/// Most `GET /models` pages read for one catalog refresh (20 models a page
+/// by default).
+const MAX_MODELS_PAGES: usize = 25;
+
+/// How long a request may stay silent: the shared reasoning-aware budget,
+/// and never less than the reasoning budget when the body turns thinking on
+/// (an always-thinking model thinks even when milim asked for no reasoning).
+fn stream_idle_budget(req: &CompletionRequest, body: &Value) -> Duration {
+    let idle = stall::stream_idle_timeout(&req.model, req.reasoning_effort);
+    match body.pointer("/thinking/type").and_then(Value::as_str) {
+        Some("adaptive" | "enabled") => idle.max(stall::REASONING_IDLE),
+        _ => idle,
     }
 }
 
@@ -215,7 +263,7 @@ fn default_output_tokens(model: &str) -> u32 {
 
 /// A Claude model line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClaudeLine {
+pub(crate) enum ClaudeLine {
     Opus,
     Sonnet,
     Haiku,
@@ -235,6 +283,9 @@ enum ThinkingMode {
     Adaptive,
     /// Adaptive thinking on by default; `{type: "disabled"}` turns it off.
     AdaptiveDefault,
+    /// Adaptive thinking on by default; `{type: "disabled"}` is rejected and
+    /// `{type: "between_tools"}` turns it off (Claude Sonnet 5.5).
+    AdaptiveBetweenTools,
     /// Adaptive thinking that cannot be turned off.
     AdaptiveAlways,
 }
@@ -255,9 +306,9 @@ enum Sampling {
 #[derive(Clone, Copy, Debug)]
 struct ClaudeCaps {
     thinking: ThinkingMode,
-    /// `output_config.effort` levels the model accepts, lowest first; empty
-    /// when the model rejects `effort`.
-    efforts: &'static [&'static str],
+    /// `output_config.effort` levels the model accepts; empty when the
+    /// model rejects `effort`.
+    efforts: Efforts,
     /// The level an omitted `effort` runs at.
     default_effort: &'static str,
     /// Whether thinking `display` defaults to `"omitted"`, so summarized
@@ -270,9 +321,61 @@ struct ClaudeCaps {
     context_window: u32,
 }
 
-const ALL_EFFORTS: &[&str] = &EFFORT_LEVELS;
-const EFFORTS_WITHOUT_XHIGH: &[&str] = &["low", "medium", "high", "max"];
-const BASIC_EFFORTS: &[&str] = &["low", "medium", "high"];
+/// A set of `output_config.effort` levels: bit `i` is [`EFFORT_LEVELS`]`[i]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Efforts(u8);
+
+const ALL_EFFORTS: Efforts = Efforts(0b11111);
+const EFFORTS_WITHOUT_XHIGH: Efforts = Efforts(0b10111);
+const BASIC_EFFORTS: Efforts = Efforts(0b00111);
+const NO_EFFORTS: Efforts = Efforts(0);
+
+impl Efforts {
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The accepted levels, lowest first.
+    fn levels(self) -> impl DoubleEndedIterator<Item = &'static str> {
+        EFFORT_LEVELS
+            .into_iter()
+            .enumerate()
+            .filter(move |(rank, _)| self.0 & (1 << rank) != 0)
+            .map(|(_, level)| level)
+    }
+
+    fn lowest(self) -> Option<&'static str> {
+        self.levels().next()
+    }
+
+    fn contains(self, level: &str) -> bool {
+        self.levels().any(|accepted| accepted == level)
+    }
+
+    fn with(self, level: &str) -> Self {
+        match EFFORT_LEVELS.iter().position(|known| *known == level) {
+            Some(rank) => Self(self.0 | (1 << rank)),
+            None => self,
+        }
+    }
+
+    fn without(self, level: &str) -> Self {
+        match EFFORT_LEVELS.iter().position(|known| *known == level) {
+            Some(rank) => Self(self.0 & !(1 << rank)),
+            None => self,
+        }
+    }
+
+    /// The highest accepted level at or below `requested` (an index into
+    /// [`EFFORT_LEVELS`]), else the lowest accepted level.
+    fn at_or_below(self, requested: usize) -> Option<&'static str> {
+        (0..=requested.min(EFFORT_LEVELS.len() - 1))
+            .rev()
+            .find(|rank| self.0 & (1 << rank) != 0)
+            .map(|rank| EFFORT_LEVELS[rank])
+            .or_else(|| self.lowest())
+    }
+}
 
 /// Fable, Mythos, and Opus 5.5 and later: adaptive thinking always on.
 const ALWAYS_THINKING: ClaudeCaps = ClaudeCaps {
@@ -286,7 +389,7 @@ const ALWAYS_THINKING: ClaudeCaps = ClaudeCaps {
     context_window: 1_000_000,
 };
 
-/// Claude Opus 5 and Sonnet 5: adaptive thinking on by default.
+/// Claude Opus 5, Sonnet 5, and Haiku 5.5: adaptive thinking on by default.
 const DEFAULT_THINKING: ClaudeCaps = ClaudeCaps {
     thinking: ThinkingMode::AdaptiveDefault,
     forced_tool_choice: true,
@@ -311,7 +414,7 @@ const ADAPTIVE_THINKING_4_6: ClaudeCaps = ClaudeCaps {
 /// Claude 4 models before 4.6 (and Sonnet 3.7): manual extended thinking.
 const BUDGET_THINKING: ClaudeCaps = ClaudeCaps {
     thinking: ThinkingMode::Budget,
-    efforts: &[],
+    efforts: NO_EFFORTS,
     omits_thinking_text: false,
     sampling: Sampling::OneOf,
     max_output: 64_000,
@@ -329,7 +432,11 @@ const NO_THINKING: ClaudeCaps = ClaudeCaps {
 
 /// The capability entry for a Claude model id, or `None` for a model this
 /// adapter does not recognize. Unreleased versions of a known line inherit
-/// the newest known version's entry.
+/// the newest known version's entry; the Models API and the 400 recovery in
+/// [`AnthropicBackend::stream`] correct it when a release differs.
+///
+/// Checked against Anthropic's model, thinking, and effort docs on
+/// 2026-12-03.
 fn claude_caps(model: &str) -> Option<ClaudeCaps> {
     use ClaudeLine::*;
     let (line, version) = parse_claude_model(model)?;
@@ -349,7 +456,20 @@ fn claude_caps(model: &str) -> Option<ClaudeCaps> {
             ..ALWAYS_THINKING
         },
         (Opus, Some(version)) if version >= (5, 0) => DEFAULT_THINKING,
+        // Sonnet 5.5 rejects `{type: "disabled"}` (thinking is turned off
+        // with `between_tools`) and forced tool use.
+        (Sonnet, Some(version)) if version >= (5, 5) => ClaudeCaps {
+            thinking: ThinkingMode::AdaptiveBetweenTools,
+            forced_tool_choice: false,
+            ..DEFAULT_THINKING
+        },
         (Sonnet, Some(version)) if version >= (5, 0) => DEFAULT_THINKING,
+        // Haiku 5.5 is adaptive-only like the other Claude 5 models, runs at
+        // `medium` by default, and still accepts forced tool use.
+        (Haiku, Some(version)) if version >= (5, 0) => ClaudeCaps {
+            default_effort: "medium",
+            ..DEFAULT_THINKING
+        },
         (Opus, Some(version)) if version >= (4, 7) => ADAPTIVE_THINKING,
         (Opus | Sonnet, Some((4, 6))) => ADAPTIVE_THINKING_4_6,
         (Opus, Some((4, 5))) => ClaudeCaps {
@@ -372,11 +492,189 @@ fn claude_caps(model: &str) -> Option<ClaudeCaps> {
     Some(caps)
 }
 
+/// What this process knows about one model beyond the built-in table.
+///
+/// The Models API reports which `thinking` types and `effort` levels a model
+/// accepts (`capabilities.thinking.types.*.supported`,
+/// `capabilities.effort.*.supported`); a 400 that rejects a control the
+/// request sent teaches the rest. `None` and `false` mean "nothing known".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CapabilityNotes {
+    /// Whether the model supports thinking at all.
+    thinking: Option<bool>,
+    /// Whether `{type: "adaptive"}` is accepted.
+    adaptive: Option<bool>,
+    /// Whether `{type: "enabled", budget_tokens}` is accepted.
+    budget: Option<bool>,
+    /// Whether `{type: "disabled"}` is accepted.
+    disabled: Option<bool>,
+    /// Whether `{type: "between_tools"}` is accepted.
+    between_tools: Option<bool>,
+    /// The `output_config.effort` levels the model accepts.
+    efforts: Option<Efforts>,
+    rejects_thinking_display: bool,
+    rejects_sampling: bool,
+    rejects_forced_tool_choice: bool,
+}
+
+impl CapabilityNotes {
+    /// These notes, with `base` filling in what they leave unknown.
+    fn over(self, base: Self) -> Self {
+        Self {
+            thinking: self.thinking.or(base.thinking),
+            adaptive: self.adaptive.or(base.adaptive),
+            budget: self.budget.or(base.budget),
+            disabled: self.disabled.or(base.disabled),
+            between_tools: self.between_tools.or(base.between_tools),
+            efforts: self.efforts.or(base.efforts),
+            rejects_thinking_display: self.rejects_thinking_display
+                || base.rejects_thinking_display,
+            rejects_sampling: self.rejects_sampling || base.rejects_sampling,
+            rejects_forced_tool_choice: self.rejects_forced_tool_choice
+                || base.rejects_forced_tool_choice,
+        }
+    }
+
+    /// Read a Models API `capabilities` object. Fields the response leaves
+    /// out stay unknown.
+    fn from_models_api(capabilities: &Value) -> Self {
+        let supported = |pointer: &str| capabilities.pointer(pointer).and_then(Value::as_bool);
+        let levels = EFFORT_LEVELS
+            .iter()
+            .filter(|level| supported(&format!("/effort/{level}/supported")) == Some(true))
+            .fold(NO_EFFORTS, |levels, level| levels.with(level));
+        let efforts = match supported("/effort/supported") {
+            Some(false) => Some(NO_EFFORTS),
+            // `supported` with no level listed says nothing about levels.
+            Some(true) if !levels.is_empty() => Some(levels),
+            _ => None,
+        };
+        Self {
+            thinking: supported("/thinking/supported"),
+            adaptive: supported("/thinking/types/adaptive/supported"),
+            budget: supported("/thinking/types/enabled/supported"),
+            disabled: supported("/thinking/types/disabled/supported"),
+            between_tools: supported("/thinking/types/between_tools/supported"),
+            efforts,
+            ..Self::default()
+        }
+    }
+}
+
+/// Capability notes for every endpoint and model this process has seen:
+/// what the Models API reported, and what rejected requests taught. Shared
+/// by every backend, like the learned output limits.
+#[derive(Default)]
+struct CapabilityStore {
+    reported: HashMap<String, CapabilityNotes>,
+    learned: HashMap<String, CapabilityNotes>,
+}
+
+fn capability_store() -> &'static Mutex<CapabilityStore> {
+    static STORE: OnceLock<Mutex<CapabilityStore>> = OnceLock::new();
+    STORE.get_or_init(Mutex::default)
+}
+
+/// The notes for one model. A rejection outranks the catalog: it is what the
+/// endpoint actually did.
+fn capability_notes(base_url: &str, model: &str) -> CapabilityNotes {
+    let key = format!("{base_url} {model}");
+    let Ok(store) = capability_store().lock() else {
+        return CapabilityNotes::default();
+    };
+    let reported = store.reported.get(&key).copied().unwrap_or_default();
+    let learned = store.learned.get(&key).copied().unwrap_or_default();
+    learned.over(reported)
+}
+
+fn remember_reported_capabilities(base_url: &str, model: &str, notes: CapabilityNotes) {
+    if let Ok(mut store) = capability_store().lock() {
+        store.reported.insert(format!("{base_url} {model}"), notes);
+    }
+}
+
+fn remember_rejected_capabilities(base_url: &str, model: &str, notes: CapabilityNotes) {
+    if let Ok(mut store) = capability_store().lock() {
+        let entry = store
+            .learned
+            .entry(format!("{base_url} {model}"))
+            .or_default();
+        *entry = notes.over(*entry);
+    }
+}
+
+/// A model's table entry corrected by its notes. A model the table does not
+/// know gets an entry only when the Models API said it supports thinking.
+fn resolved_caps(table: Option<ClaudeCaps>, notes: &CapabilityNotes) -> Option<ClaudeCaps> {
+    if *notes == CapabilityNotes::default() {
+        return table;
+    }
+    let mut caps = match table {
+        Some(caps) => caps,
+        None if notes.thinking == Some(true) => ClaudeCaps {
+            thinking: ThinkingMode::Unsupported,
+            efforts: NO_EFFORTS,
+            // Models without manual thinking leave thinking text out unless
+            // a summary is requested.
+            omits_thinking_text: notes.budget != Some(true),
+            sampling: Sampling::Accepted,
+            max_output: UNKNOWN_MODEL_OUTPUT,
+            ..BUDGET_THINKING
+        },
+        None => return None,
+    };
+    caps.thinking = resolved_thinking(caps.thinking, notes);
+    if let Some(efforts) = notes.efforts {
+        caps.efforts = efforts;
+    }
+    if notes.rejects_thinking_display {
+        caps.omits_thinking_text = false;
+    }
+    Some(caps)
+}
+
+fn resolved_thinking(table: ThinkingMode, notes: &CapabilityNotes) -> ThinkingMode {
+    use ThinkingMode::*;
+    if notes.thinking == Some(false) {
+        return Unsupported;
+    }
+    // How an adaptive model takes "off".
+    let off_control = |base: ThinkingMode| match (notes.disabled, notes.between_tools) {
+        (Some(false), Some(true)) => AdaptiveBetweenTools,
+        (Some(false), _) => AdaptiveAlways,
+        (Some(true), _) if base != Adaptive => AdaptiveDefault,
+        (None, Some(false)) if base == AdaptiveBetweenTools => AdaptiveAlways,
+        _ => base,
+    };
+    match table {
+        Unsupported if notes.adaptive == Some(true) => off_control(AdaptiveDefault),
+        Unsupported if notes.budget == Some(true) => Budget,
+        Unsupported => Unsupported,
+        Budget if notes.budget != Some(false) => Budget,
+        Budget if notes.adaptive == Some(true) => off_control(AdaptiveDefault),
+        Budget => Unsupported,
+        _ if notes.adaptive == Some(false) && notes.budget == Some(true) => Budget,
+        _ if notes.adaptive == Some(false) => Unsupported,
+        adaptive => off_control(adaptive),
+    }
+}
+
+/// Whether milim's requests to this Claude model think unless reasoning is
+/// turned off, so its streams get the reasoning idle budget.
+pub(crate) fn claude_thinks_by_default(model: &str) -> bool {
+    claude_caps(model).is_some_and(|caps| {
+        !matches!(
+            caps.thinking,
+            ThinkingMode::Unsupported | ThinkingMode::Budget
+        )
+    })
+}
+
 /// Parse a Claude model id into its line and `(major, minor)` version.
 /// Accepts first-party ids (`claude-opus-4-5-20251101`, `claude-3-5-sonnet`),
 /// dotted forms (`claude-sonnet-4.5`), and the prefixes and suffixes cloud
 /// platforms add (`anthropic.claude-…-v1:0`, `claude-…@20251101`).
-fn parse_claude_model(model: &str) -> Option<(ClaudeLine, Option<(u32, u32)>)> {
+pub(crate) fn parse_claude_model(model: &str) -> Option<(ClaudeLine, Option<(u32, u32)>)> {
     let id = model
         .to_ascii_lowercase()
         .replace(['.', '@', ':', '_'], "-");
@@ -417,24 +715,27 @@ fn parse_claude_model(model: &str) -> Option<(ClaudeLine, Option<(u32, u32)>)> {
 /// Reasoning controls for a recognized Claude model, in the shape provider
 /// catalogs show. `None` for models this adapter sends no thinking to.
 pub fn claude_reasoning_metadata(model: &str) -> Option<ModelReasoningMetadata> {
-    let caps = claude_caps(model)?;
-    let efforts = caps
-        .efforts
-        .iter()
-        .filter_map(|level| effort_variant(level));
+    reasoning_metadata(&claude_caps(model)?)
+}
+
+/// The picker options for one capability entry: only what the model
+/// accepts. "Off" is offered where thinking can be turned off (by omitting
+/// it, `disabled`, or `between_tools`).
+fn reasoning_metadata(caps: &ClaudeCaps) -> Option<ModelReasoningMetadata> {
+    let efforts = caps.efforts.levels().filter_map(effort_variant);
+    let default_effort = Some(caps.default_effort)
+        .filter(|level| caps.efforts.contains(level))
+        .and_then(effort_variant);
     let (supported_efforts, default_effort, default_enabled, mandatory) = match caps.thinking {
         ThinkingMode::Unsupported => return None,
-        ThinkingMode::AdaptiveAlways => (
-            efforts.collect(),
-            effort_variant(caps.default_effort),
-            true,
-            true,
-        ),
-        ThinkingMode::Adaptive | ThinkingMode::AdaptiveDefault => (
+        ThinkingMode::AdaptiveAlways => (efforts.collect(), default_effort, true, true),
+        ThinkingMode::Adaptive
+        | ThinkingMode::AdaptiveDefault
+        | ThinkingMode::AdaptiveBetweenTools => (
             std::iter::once(ReasoningEffort::None)
                 .chain(efforts)
                 .collect(),
-            effort_variant(caps.default_effort),
+            default_effort,
             true,
             false,
         ),
@@ -495,8 +796,10 @@ struct ThinkingPlan {
 /// `Auto` and `On` leave depth to the model: adaptive thinking at the
 /// model's default effort, or no thinking on a manual-thinking model unless
 /// the generation settings carry a thinking budget. `None` turns thinking
-/// off where the model allows it and asks for the lowest effort where it
-/// does not. Named levels map to the nearest level the model accepts, never
+/// off where the model allows it (`disabled`, or `between_tools` on the
+/// model that rejects `disabled`) and asks for the lowest effort where it
+/// does not. No effort is sent with thinking off: the models that take an
+/// off switch reject it above `high`, and their defaults are at or below it. Named levels map to the nearest level the model accepts, never
 /// above the request unless it is below every accepted level.
 ///
 /// Manual thinking needs `budget_tokens` of at least 1,024 below
@@ -518,7 +821,7 @@ fn thinking_plan(
         ReasoningEffort::Max => Some(4),
         ReasoningEffort::Auto | ReasoningEffort::On | ReasoningEffort::None => None,
     };
-    let effort_level = level.and_then(|level| supported_effort(caps.efforts, level));
+    let effort_level = level.and_then(|level| caps.efforts.at_or_below(level));
     let adaptive = || {
         let mut config = json!({ "type": "adaptive" });
         if caps.omits_thinking_text {
@@ -536,7 +839,7 @@ fn thinking_plan(
         ThinkingMode::AdaptiveAlways => ThinkingPlan {
             thinking: Some(adaptive()),
             effort: if effort == ReasoningEffort::None {
-                caps.efforts.first().copied()
+                caps.efforts.lowest()
             } else {
                 effort_level
             },
@@ -546,8 +849,15 @@ fn thinking_plan(
             thinking: Some(json!({ "type": "disabled" })),
             ..off
         },
+        ThinkingMode::AdaptiveBetweenTools if effort == ReasoningEffort::None => ThinkingPlan {
+            // `between_tools` takes no other field.
+            thinking: Some(json!({ "type": "between_tools" })),
+            ..off
+        },
         ThinkingMode::Adaptive if effort == ReasoningEffort::None => off,
-        ThinkingMode::Adaptive | ThinkingMode::AdaptiveDefault => ThinkingPlan {
+        ThinkingMode::Adaptive
+        | ThinkingMode::AdaptiveDefault
+        | ThinkingMode::AdaptiveBetweenTools => ThinkingPlan {
             thinking: Some(adaptive()),
             effort: effort_level,
             enabled: true,
@@ -576,17 +886,6 @@ fn thinking_plan(
             }
         }
     }
-}
-
-/// The highest accepted effort level at or below `requested` (an index into
-/// [`EFFORT_LEVELS`]), else the lowest accepted level.
-fn supported_effort(accepted: &'static [&'static str], requested: usize) -> Option<&'static str> {
-    let rank = |level: &str| EFFORT_LEVELS.iter().position(|known| *known == level);
-    accepted
-        .iter()
-        .copied()
-        .rfind(|level| rank(level).is_some_and(|rank| rank <= requested))
-        .or_else(|| accepted.first().copied())
 }
 
 /// Whether the request continues an assistant turn (its newest user turn
@@ -716,42 +1015,64 @@ impl ModelService for AnthropicBackend {
     }
 
     async fn list_models(&self) -> Result<Vec<Model>> {
-        let resp = self
-            .auth(self.client.get(self.endpoint("models")))
-            .send()
-            .await
-            .map_err(upstream)?;
-        if !resp.status().is_success() {
-            return Err(Error::Upstream(format!(
-                "{} GET /models -> {}",
-                self.label,
-                resp.status()
-            )));
+        // The list is paged (`has_more` / `last_id` -> `after_id`).
+        let mut models: Vec<AnthropicModel> = Vec::new();
+        let mut after_id: Option<String> = None;
+        for _ in 0..MAX_MODELS_PAGES {
+            let page = self.models_page(after_id.as_deref()).await?;
+            let next = page
+                .last_id
+                .or_else(|| page.data.last().map(|model| model.id.clone()));
+            let more = page.has_more && !page.data.is_empty();
+            models.extend(page.data);
+            match next {
+                Some(next) if more && after_id.as_deref() != Some(next.as_str()) => {
+                    after_id = Some(next);
+                }
+                _ => break,
+            }
         }
 
-        let parsed: AnthropicModelsResponse = resp.json().await.map_err(upstream)?;
         self.record_output_limits(
-            parsed
-                .data
+            models
                 .iter()
                 .filter_map(|m| Some((m.id.clone(), m.max_tokens?))),
         );
-        Ok(parsed
-            .data
+        for model in &models {
+            if let Some(capabilities) = model.capabilities.as_ref().filter(|c| c.is_object()) {
+                remember_reported_capabilities(
+                    &self.base_url,
+                    &model.id,
+                    CapabilityNotes::from_models_api(capabilities),
+                );
+            }
+        }
+        Ok(models
             .into_iter()
-            .map(|m| Model {
-                id: m.id,
-                object: "model".to_string(),
-                created: 0,
-                owned_by: self.label.clone(),
-                provider_id: None,
-                context_length: m.max_input_tokens,
-                max_prompt_tokens: m.max_input_tokens,
-                max_completion_tokens: m.max_tokens,
-                pricing: None,
-                reasoning: None,
-                capabilities: None,
-                architecture: None,
+            .map(|m| {
+                let (caps, _) = self.caps_for(&m.id);
+                let image_input = m
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.pointer("/image_input/supported"))
+                    .and_then(Value::as_bool);
+                Model {
+                    reasoning: caps.as_ref().and_then(reasoning_metadata),
+                    capabilities: image_input.map(|supported| ModelCapabilities {
+                        image_input: Some(supported),
+                        ..Default::default()
+                    }),
+                    id: m.id,
+                    object: "model".to_string(),
+                    created: 0,
+                    owned_by: self.label.clone(),
+                    provider_id: None,
+                    context_length: m.max_input_tokens,
+                    max_prompt_tokens: m.max_input_tokens,
+                    max_completion_tokens: m.max_tokens,
+                    pricing: None,
+                    architecture: None,
+                }
             })
             .collect())
     }
@@ -759,15 +1080,20 @@ impl ModelService for AnthropicBackend {
     async fn stream(&self, req: CompletionRequest) -> Result<EventStream> {
         crate::image_input::validate_request_images(&req)?;
         let mut body = self.build_body(&req);
+        let idle = stream_idle_budget(&req, &body);
         let mut retried_max_tokens = false;
         let mut stripped_thinking = false;
+        let mut dropped_controls: Vec<RejectedControl> = Vec::new();
 
         // A `max_tokens` above what the model or the remaining context allows
         // is retried once with the allowed value. Replayed thinking blocks
         // the API refuses (edited history, another endpoint's signature) are
-        // dropped once, so the turn continues without that reasoning.
+        // dropped once, so the turn continues without that reasoning. A
+        // thinking, effort, sampling, or forced-`tool_choice` control the
+        // model rejects is dropped once and remembered, so a model that
+        // changed since the capability table was written still answers.
         let resp = loop {
-            let resp = self.send_messages(&body).await?;
+            let resp = self.send_messages(&body, idle).await?;
             if resp.status() != reqwest::StatusCode::BAD_REQUEST {
                 break resp;
             }
@@ -797,7 +1123,16 @@ impl ModelService for AnthropicBackend {
                     remember_refused_thinking(&stripped);
                     stripped_thinking = true;
                 }
-                _ => return Err(failure.into_error(&self.label, "messages")),
+                _ => match rejected_control(&failure.body, &body) {
+                    Some(control) if !dropped_controls.contains(&control) => {
+                        dropped_controls.push(control);
+                        let (caps, _) = self.caps_for(&req.model);
+                        let learned =
+                            drop_rejected_control(control, &failure.body, &mut body, caps.as_ref());
+                        remember_rejected_capabilities(&self.base_url, &req.model, learned);
+                    }
+                    _ => return Err(failure.into_error(&self.label, "messages")),
+                },
             }
         };
 
@@ -808,54 +1143,51 @@ impl ModelService for AnthropicBackend {
         let label = self.label.clone();
         let model = req.model.clone();
         let stream = async_stream::stream! {
-            let mut bytes = resp.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
+            let mut lines = stall::SseLines::new(resp.bytes_stream(), idle, &label);
             let mut state = AnthropicStreamState::default();
             let mut completed = false;
 
-            'outer: while let Some(chunk) = bytes.next().await {
-                let chunk = match chunk {
-                    Ok(b) => b,
+            while let Some(line) = lines.next().await {
+                let line = match line {
+                    Ok(line) => line,
                     Err(e) => {
-                        yield Err(stream_read_error(&label, e));
+                        yield Err(e);
                         return;
                     }
                 };
-                buf.extend_from_slice(&chunk);
-
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line_bytes);
-                    match parse_sse_line(line.trim_end(), &mut state) {
-                        AnthropicLine::Delta(d) => {
-                            if !d.is_empty() {
-                                yield Ok(StreamEvent::Delta(d));
-                            }
+                match parse_sse_line(&line, &mut state) {
+                    AnthropicLine::Delta(d) => {
+                        if !d.is_empty() {
+                            yield Ok(StreamEvent::Delta(d));
                         }
-                        AnthropicLine::Done => {
-                            completed = true;
-                            break 'outer;
-                        }
-                        AnthropicLine::Error { kind, message } => {
-                            yield Err(upstream_stream_error(
-                                &label,
-                                "messages",
-                                None,
-                                kind.as_deref(),
-                                &message,
-                            ));
-                            return;
-                        }
-                        AnthropicLine::Ignore => {}
                     }
+                    AnthropicLine::Done => {
+                        completed = true;
+                        break;
+                    }
+                    AnthropicLine::Error { kind, message } => {
+                        yield Err(upstream_stream_error(
+                            &label,
+                            "messages",
+                            None,
+                            kind.as_deref(),
+                            &message,
+                        ));
+                        return;
+                    }
+                    AnthropicLine::Ignore => {}
                 }
             }
 
             if !completed {
-                yield Err(Error::Other(
-                    "provider stream ended before a completion event".into(),
-                ));
+                yield Err(stall::ended_early());
                 return;
+            }
+            if let Some(note) = state.refusal_note() {
+                yield Ok(StreamEvent::Delta(DeltaEvent {
+                    content: Some(note),
+                    ..Default::default()
+                }));
             }
             if let Some(provider_state) = state.provider_state(&model) {
                 yield Ok(StreamEvent::Delta(DeltaEvent {
@@ -883,6 +1215,10 @@ impl ModelService for AnthropicBackend {
 struct AnthropicModelsResponse {
     #[serde(default)]
     data: Vec<AnthropicModel>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    last_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -892,6 +1228,10 @@ struct AnthropicModel {
     max_input_tokens: Option<u32>,
     #[serde(default)]
     max_tokens: Option<u32>,
+    /// The Models API `capabilities` object, read by
+    /// [`CapabilityNotes::from_models_api`].
+    #[serde(default)]
+    capabilities: Option<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -901,6 +1241,8 @@ struct AnthropicStreamState {
     cache_read_tokens: u32,
     cache_write_tokens: u32,
     stop_reason: Option<String>,
+    /// `stop_details` from the final `message_delta`; set on a refusal.
+    stop_details: Option<Value>,
     /// Completed `thinking` and `redacted_thinking` blocks, in response
     /// order, exactly as streamed.
     thinking_blocks: Vec<Value>,
@@ -983,6 +1325,41 @@ impl AnthropicStreamState {
             state["positions"] = json!(self.thinking_positions);
         }
         Some(json!({ "anthropic": state }))
+    }
+
+    /// One line of answer text saying why the model declined, from a
+    /// refusal's `stop_details` (`category`, `explanation`). `None` when the
+    /// response was not refused or the API named no reason.
+    fn refusal_note(&self) -> Option<String> {
+        if self.stop_reason.as_deref() != Some("refusal") {
+            return None;
+        }
+        let details = self.stop_details.as_ref()?;
+        let field = |key: &str| {
+            details
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let (category, explanation) = (field("category"), field("explanation"));
+        if category.is_none() && explanation.is_none() {
+            return None;
+        }
+        let mut note = String::new();
+        if self.saw_text {
+            note.push_str("\n\n");
+        }
+        note.push_str("The model declined this request");
+        if let Some(category) = category {
+            note.push_str(&format!(" (refusal category: {category})"));
+        }
+        note.push('.');
+        if let Some(explanation) = explanation {
+            note.push(' ');
+            note.push_str(explanation);
+        }
+        Some(note)
     }
 
     /// Fold a `usage` object from `message_start` or `message_delta`; fields
@@ -1129,6 +1506,13 @@ fn parse_sse_line(line: &str, state: &mut AnthropicStreamState) -> AnthropicLine
             {
                 state.stop_reason = Some(reason.to_string());
             }
+            if let Some(details) = v
+                .pointer("/delta/stop_details")
+                .or_else(|| v.get("stop_details"))
+                .filter(|details| details.is_object())
+            {
+                state.stop_details = Some(details.clone());
+            }
             if let Some(usage) = v.get("usage") {
                 state.record_usage(usage);
             }
@@ -1253,14 +1637,16 @@ fn turn_content(mut blocks: Vec<Value>) -> Value {
 
 fn message_blocks(msg: &ChatMessage, model: &str) -> (&'static str, Vec<Value>) {
     if msg.role == "tool" {
-        return (
-            "user",
-            vec![json!({
-                "type": "tool_result",
-                "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-                "content": msg.text_content()
-            })],
-        );
+        let text = msg.text_content();
+        let mut block = json!({
+            "type": "tool_result",
+            "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
+        });
+        if is_tool_error(&text) {
+            block["is_error"] = json!(true);
+        }
+        block["content"] = Value::String(text);
+        return ("user", vec![block]);
     }
 
     let role = if msg.role == "assistant" {
@@ -1286,6 +1672,24 @@ fn message_blocks(msg: &ChatMessage, model: &str) -> (&'static str, Vec<Value>) 
     }
 
     (role, blocks)
+}
+
+/// Whether a tool result reports a failed call. The agent loop sends a
+/// failed, denied, or skipped call as a JSON object with an `error` message
+/// (`{"error": "..."}`); Anthropic takes that as `is_error` on the block.
+fn is_tool_error(text: &str) -> bool {
+    let text = text.trim();
+    if !text.starts_with('{') || !text.contains("\"error\"") {
+        return false;
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(result)) => match result.get("error") {
+            Some(Value::String(message)) => !message.trim().is_empty(),
+            Some(Value::Bool(failed)) => *failed,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Put back the thinking blocks recorded in `provider_state.anthropic` for
@@ -1459,6 +1863,125 @@ fn fit_thinking_budget(body: &mut Value) {
     }
 }
 
+/// An optional request control a 400 can single out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RejectedControl {
+    Effort,
+    ToolChoice,
+    Sampling,
+    Thinking,
+}
+
+/// Which control a 400 body rejects, when the request sent it. Checked
+/// most specific first: an effort, `tool_choice`, or sampling rejection
+/// often mentions thinking too.
+fn rejected_control(error: &str, body: &Value) -> Option<RejectedControl> {
+    let text = error.to_ascii_lowercase();
+    let sent = |key: &str| body.get(key).is_some();
+    let forced = matches!(
+        body.pointer("/tool_choice/type").and_then(Value::as_str),
+        Some("any" | "tool")
+    );
+    if text.contains("effort") && body.pointer("/output_config/effort").is_some() {
+        Some(RejectedControl::Effort)
+    } else if text.contains("tool_choice") && forced {
+        Some(RejectedControl::ToolChoice)
+    } else if (text.contains("temperature") && sent("temperature"))
+        || (text.contains("top_p") && sent("top_p"))
+    {
+        Some(RejectedControl::Sampling)
+    } else if text.contains("thinking") && sent("thinking") {
+        Some(RejectedControl::Thinking)
+    } else {
+        None
+    }
+}
+
+/// Take a rejected control out of the request body, and return what the
+/// rejection says about the model for later requests.
+///
+/// Effort and sampling are removed, a forced `tool_choice` becomes `auto`,
+/// and `thinking` is removed so the model's default applies - except that
+/// `{type: "disabled"}` becomes `{type: "between_tools"}` when the error
+/// names that as the replacement, and a rejected `display` is the only
+/// thing removed from an adaptive config.
+fn drop_rejected_control(
+    control: RejectedControl,
+    error: &str,
+    body: &mut Value,
+    caps: Option<&ClaudeCaps>,
+) -> CapabilityNotes {
+    let text = error.to_ascii_lowercase();
+    let mut learned = CapabilityNotes::default();
+    let Some(request) = body.as_object_mut() else {
+        return learned;
+    };
+    match control {
+        RejectedControl::Effort => {
+            let sent = request.remove("output_config");
+            let level = sent
+                .as_ref()
+                .and_then(|config| config.get("effort"))
+                .and_then(Value::as_str);
+            if let (Some(caps), Some(level)) = (caps, level) {
+                learned.efforts = Some(caps.efforts.without(level));
+            }
+        }
+        RejectedControl::ToolChoice => {
+            let mut auto = json!({ "type": "auto" });
+            if let Some(flag) = request
+                .get("tool_choice")
+                .and_then(|choice| choice.get("disable_parallel_tool_use"))
+            {
+                auto["disable_parallel_tool_use"] = flag.clone();
+            }
+            request.insert("tool_choice".to_string(), auto);
+            learned.rejects_forced_tool_choice = true;
+        }
+        RejectedControl::Sampling => {
+            request.remove("temperature");
+            request.remove("top_p");
+            learned.rejects_sampling = true;
+        }
+        RejectedControl::Thinking => {
+            let sent = request.remove("thinking").unwrap_or(Value::Null);
+            // Only wording that says the model lacks the mode is remembered;
+            // a budget that did not fit, say, is this request's problem.
+            let unsupported = [
+                "not supported",
+                "unsupported",
+                "does not support",
+                "no longer",
+                "not allowed",
+                "not permitted",
+                "instead",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle));
+            match block_type(&sent) {
+                Some("disabled") => {
+                    learned.disabled = Some(false);
+                    if text.contains("between_tools") {
+                        learned.between_tools = Some(true);
+                        request.insert("thinking".to_string(), json!({ "type": "between_tools" }));
+                    }
+                }
+                Some("between_tools") => learned.between_tools = Some(false),
+                Some("adaptive") if text.contains("display") && sent.get("display").is_some() => {
+                    learned.rejects_thinking_display = true;
+                    request.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+                }
+                Some("adaptive") if unsupported && text.contains("adaptive") => {
+                    learned.adaptive = Some(false);
+                }
+                Some("enabled") if unsupported => learned.budget = Some(false),
+                _ => {}
+            }
+        }
+    }
+    learned
+}
+
 /// Whether a 400 body rejects replayed thinking blocks: an invalid or
 /// conversation-bound signature, or blocks that no longer match what the
 /// model produced.
@@ -1610,6 +2133,7 @@ mod tests {
         assert_eq!(default_output_tokens("claude-opus-4-8"), 64_000);
         assert_eq!(default_output_tokens("claude-sonnet-5"), 64_000);
         assert_eq!(default_output_tokens("claude-haiku-4-5"), 64_000);
+        assert_eq!(default_output_tokens("claude-haiku-5-5"), 64_000);
         assert_eq!(default_output_tokens("claude-opus-4-1-20250805"), 32_000);
         assert_eq!(default_output_tokens("claude-3-5-haiku-latest"), 8_192);
         assert_eq!(default_output_tokens("claude-3-haiku-20240307"), 4_096);
@@ -1859,11 +2383,49 @@ mod tests {
         );
         assert_eq!(caps("claude-haiku-4-5").context_window, 200_000);
         assert_eq!(caps("claude-sonnet-4-6").context_window, 1_000_000);
+
+        // Sonnet 5.5 rejects `disabled` and forced tool use.
+        let sonnet = caps("claude-sonnet-5-5");
+        assert_eq!(sonnet.thinking, ThinkingMode::AdaptiveBetweenTools);
+        assert!(!sonnet.forced_tool_choice);
+        assert_eq!(sonnet.sampling, Sampling::Rejected);
+        assert_eq!(sonnet.efforts, ALL_EFFORTS);
+        assert_eq!(sonnet.default_effort, "high");
+        assert_eq!(
+            (sonnet.max_output, sonnet.context_window),
+            (128_000, 1_000_000)
+        );
+        assert!(caps("claude-sonnet-5").forced_tool_choice);
+
+        // Haiku 5.5 is adaptive-only, not a manual-thinking Haiku 4.5.
+        let haiku = caps("claude-haiku-5-5");
+        assert_eq!(haiku.thinking, ThinkingMode::AdaptiveDefault);
+        assert_eq!(haiku.sampling, Sampling::Rejected);
+        assert_eq!(haiku.efforts, ALL_EFFORTS);
+        assert_eq!(haiku.default_effort, "medium");
+        assert!(haiku.omits_thinking_text);
+        assert!(haiku.forced_tool_choice);
+        assert_eq!(
+            (haiku.max_output, haiku.context_window),
+            (128_000, 1_000_000)
+        );
+        assert_eq!(caps("claude-haiku-4-5").thinking, ThinkingMode::Budget);
+
+        for model in ["claude-fable-5-2", "claude-mythos-5-2", "claude-mythos-5-1"] {
+            assert_eq!(
+                caps(model).thinking,
+                ThinkingMode::AdaptiveAlways,
+                "{model}"
+            );
+            assert!(!caps(model).forced_tool_choice, "{model}");
+        }
+        assert!(caps("claude-mythos-5").forced_tool_choice);
+
         // Unreleased versions inherit the newest known entry for their line.
         assert_eq!(caps("claude-opus-6").thinking, ThinkingMode::AdaptiveAlways);
         assert_eq!(
-            caps("claude-sonnet-5-5").thinking,
-            ThinkingMode::AdaptiveDefault
+            caps("claude-sonnet-6").thinking,
+            ThinkingMode::AdaptiveBetweenTools
         );
         assert!(claude_caps("claude-sonnet").is_none());
     }
@@ -1919,6 +2481,30 @@ mod tests {
                 false,
             ),
             (
+                "claude-fable-5-2",
+                Some(None),
+                summarized.clone(),
+                json!("low"),
+                false,
+                false,
+            ),
+            (
+                "claude-mythos-5-2",
+                Some(Medium),
+                summarized.clone(),
+                json!("medium"),
+                false,
+                false,
+            ),
+            (
+                "claude-fable-5",
+                Some(Max),
+                summarized.clone(),
+                json!("max"),
+                false,
+                false,
+            ),
+            (
                 "claude-mythos-preview",
                 Some(Xhigh),
                 summarized.clone(),
@@ -1936,10 +2522,85 @@ mod tests {
                 false,
             ),
             (
+                "claude-opus-5",
+                Some(Xhigh),
+                summarized.clone(),
+                json!("xhigh"),
+                false,
+                false,
+            ),
+            (
                 "claude-sonnet-5",
                 Some(High),
                 summarized.clone(),
                 json!("high"),
+                false,
+                false,
+            ),
+            (
+                "claude-sonnet-5",
+                Some(None),
+                json!({ "type": "disabled" }),
+                json!(null),
+                false,
+                false,
+            ),
+            // Sonnet 5.5 rejects `disabled`; `between_tools` (alone, with no
+            // effort) turns thinking off.
+            (
+                "claude-sonnet-5-5",
+                Some(None),
+                json!({ "type": "between_tools" }),
+                json!(null),
+                false,
+                false,
+            ),
+            (
+                "claude-sonnet-5-5",
+                Some(Auto),
+                summarized.clone(),
+                json!(null),
+                false,
+                false,
+            ),
+            (
+                "claude-sonnet-5-5",
+                Some(Max),
+                summarized.clone(),
+                json!("max"),
+                false,
+                false,
+            ),
+            // Haiku 5.5: adaptive only, effort levels, no sampling.
+            (
+                "claude-haiku-5-5",
+                Some(Auto),
+                summarized.clone(),
+                json!(null),
+                false,
+                false,
+            ),
+            (
+                "claude-haiku-5-5",
+                Some(Xhigh),
+                summarized.clone(),
+                json!("xhigh"),
+                false,
+                false,
+            ),
+            (
+                "claude-haiku-5-5",
+                Some(Minimal),
+                summarized.clone(),
+                json!("low"),
+                false,
+                false,
+            ),
+            (
+                "claude-haiku-5-5",
+                Some(None),
+                json!({ "type": "disabled" }),
+                json!(null),
                 false,
                 false,
             ),
@@ -2036,6 +2697,641 @@ mod tests {
                 "{model} {effort:?}"
             );
         }
+    }
+
+    /// Every current adaptive-only model, at every reasoning level: nothing
+    /// its docs answer with a 400 is sent.
+    #[test]
+    fn adaptive_only_models_get_no_control_they_reject() {
+        use ReasoningEffort::*;
+        // `(model, the thinking types it accepts for "off")`.
+        let families: [(&str, &[&str]); 13] = [
+            ("claude-fable-5-2", &[]),
+            ("claude-mythos-5-2", &[]),
+            ("claude-fable-5-1", &[]),
+            ("claude-mythos-5-1", &[]),
+            ("claude-fable-5", &[]),
+            ("claude-mythos-5", &[]),
+            ("claude-opus-5-5", &[]),
+            ("claude-opus-5", &["disabled"]),
+            ("claude-sonnet-5-5", &["between_tools"]),
+            ("claude-sonnet-5", &["disabled"]),
+            ("claude-haiku-5-5", &["disabled"]),
+            ("claude-opus-4-8", &["omitted"]),
+            ("claude-opus-4-7", &["omitted"]),
+        ];
+        for (model, off) in families {
+            for effort in [Auto, On, None, Minimal, Low, Medium, High, Xhigh, Max] {
+                let body = family_body(model, Some(effort));
+                let context = format!("{model} {effort:?}: {body}");
+                assert!(body.get("temperature").is_none(), "{context}");
+                assert!(body.get("top_p").is_none(), "{context}");
+                assert!(body.get("top_k").is_none(), "{context}");
+                let thinking = body.get("thinking");
+                let kind = thinking
+                    .and_then(|config| config["type"].as_str())
+                    .unwrap_or("omitted");
+                assert!(kind == "adaptive" || off.contains(&kind), "{context}");
+                assert!(
+                    body.pointer("/thinking/budget_tokens").is_none(),
+                    "{context}"
+                );
+                if kind != "adaptive" {
+                    // Thinking is off: no effort (rejected above `high`), and
+                    // the off switch carries no other field.
+                    assert!(effort == None, "{context}");
+                    assert!(body.get("output_config").is_none(), "{context}");
+                    assert!(
+                        thinking.is_none_or(|config| config.as_object().unwrap().len() == 1),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn models_api_capabilities_correct_the_table() {
+        use ReasoningEffort::*;
+        let supported = |on: bool| json!({ "supported": on });
+        let capabilities = |adaptive, between_tools, disabled, enabled, xhigh| {
+            json!({
+                "image_input": supported(true),
+                "effort": {
+                    "supported": true,
+                    "low": supported(true),
+                    "medium": supported(true),
+                    "high": supported(true),
+                    "xhigh": supported(xhigh),
+                    "max": supported(true)
+                },
+                "thinking": {
+                    "supported": true,
+                    "types": {
+                        "adaptive": supported(adaptive),
+                        "between_tools": supported(between_tools),
+                        "disabled": supported(disabled),
+                        "enabled": supported(enabled)
+                    }
+                }
+            })
+        };
+
+        // The table's guess for an unreleased Sonnet (thinking off through
+        // `between_tools`, every effort) gives way to what the API reports.
+        let notes =
+            CapabilityNotes::from_models_api(&capabilities(true, false, true, false, false));
+        let caps = resolved_caps(claude_caps("claude-sonnet-6"), &notes).unwrap();
+        assert_eq!(caps.thinking, ThinkingMode::AdaptiveDefault);
+        assert_eq!(caps.efforts, EFFORTS_WITHOUT_XHIGH);
+        assert_eq!(
+            reasoning_metadata(&caps).unwrap().supported_efforts,
+            [None, Low, Medium, High, Max]
+        );
+
+        // Neither off switch accepted: thinking is mandatory, and "off" is
+        // not offered.
+        let notes =
+            CapabilityNotes::from_models_api(&capabilities(true, false, false, false, true));
+        let caps = resolved_caps(claude_caps("claude-sonnet-5"), &notes).unwrap();
+        assert_eq!(caps.thinking, ThinkingMode::AdaptiveAlways);
+        let metadata = reasoning_metadata(&caps).unwrap();
+        assert_eq!(metadata.supported_efforts, [Low, Medium, High, Xhigh, Max]);
+        assert_eq!(metadata.mandatory, Some(true));
+
+        // `disabled` rejected, `between_tools` accepted.
+        let notes = CapabilityNotes::from_models_api(&capabilities(true, true, false, false, true));
+        let caps = resolved_caps(claude_caps("claude-opus-5"), &notes).unwrap();
+        assert_eq!(caps.thinking, ThinkingMode::AdaptiveBetweenTools);
+
+        // A manual-thinking entry whose model turned adaptive-only.
+        let notes = CapabilityNotes::from_models_api(&capabilities(true, false, true, false, true));
+        let caps = resolved_caps(claude_caps("claude-haiku-4-5"), &notes).unwrap();
+        assert_eq!(caps.thinking, ThinkingMode::AdaptiveDefault);
+        assert_eq!(caps.efforts, ALL_EFFORTS);
+
+        // A model the table does not know is configured from the API alone.
+        assert!(claude_caps("claude-nova-1").is_none());
+        let caps = resolved_caps(Option::None, &notes).unwrap();
+        assert_eq!(caps.thinking, ThinkingMode::AdaptiveDefault);
+        assert!(caps.omits_thinking_text);
+        let manual =
+            CapabilityNotes::from_models_api(&capabilities(false, false, true, true, true));
+        assert_eq!(
+            resolved_caps(Option::None, &manual).unwrap().thinking,
+            ThinkingMode::Budget
+        );
+
+        // No thinking, no effort: nothing is offered or sent.
+        let plain = CapabilityNotes::from_models_api(&json!({
+            "effort": { "supported": false },
+            "thinking": { "supported": false, "types": { "disabled": supported(true) } }
+        }));
+        let caps = resolved_caps(claude_caps("claude-opus-5"), &plain).unwrap();
+        assert_eq!(caps.thinking, ThinkingMode::Unsupported);
+        assert!(caps.efforts.is_empty());
+        assert!(reasoning_metadata(&caps).is_none());
+        assert!(resolved_caps(Option::None, &plain).is_none());
+
+        // A response without capability data changes nothing.
+        let empty = CapabilityNotes::from_models_api(&json!({}));
+        assert_eq!(empty, CapabilityNotes::default());
+        assert_eq!(
+            resolved_caps(claude_caps("claude-sonnet-5-5"), &empty)
+                .unwrap()
+                .thinking,
+            ThinkingMode::AdaptiveBetweenTools
+        );
+
+        // Requests follow the reported entry, per endpoint.
+        let base = "http://reported-caps.test/v1";
+        let notes =
+            CapabilityNotes::from_models_api(&capabilities(true, false, true, false, false));
+        remember_reported_capabilities(base, "claude-sonnet-5-5", notes);
+        let backend = AnthropicBackend::new("a", base, Option::None);
+        let mut request = req("claude-sonnet-5-5", vec![ChatMessage::text("user", "hi")]);
+        request.reasoning_effort = Some(None);
+        assert_eq!(
+            backend.build_body(&request)["thinking"],
+            json!({ "type": "disabled" })
+        );
+        request.reasoning_effort = Some(Xhigh);
+        assert_eq!(
+            backend.build_body(&request)["output_config"]["effort"],
+            "high"
+        );
+        let elsewhere = AnthropicBackend::new("a", "http://other-endpoint.test/v1", Option::None);
+        assert_eq!(
+            elsewhere.build_body(&request)["output_config"]["effort"],
+            "xhigh"
+        );
+    }
+
+    #[test]
+    fn rejected_controls_are_recognized_and_dropped() {
+        let caps = claude_caps("claude-opus-5");
+        let body = || {
+            json!({
+                "model": "claude-opus-5",
+                "max_tokens": 1024,
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "thinking": { "type": "disabled" },
+                "output_config": { "effort": "xhigh" },
+                "tool_choice": { "type": "any", "disable_parallel_tool_use": true }
+            })
+        };
+        let error = |message: &str| {
+            json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } })
+                .to_string()
+        };
+
+        // Anthropic's wording for `disabled` on Claude Sonnet 5.5.
+        let between_tools = error(
+            r#"To turn thinking off on this model, send "thinking": {"type": "between_tools"} instead of {"type": "disabled"}."#,
+        );
+        let mut request = body();
+        assert_eq!(
+            rejected_control(&between_tools, &request),
+            Some(RejectedControl::Thinking)
+        );
+        let learned = drop_rejected_control(
+            RejectedControl::Thinking,
+            &between_tools,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert_eq!(request["thinking"], json!({ "type": "between_tools" }));
+        assert_eq!(learned.disabled, Some(false));
+        assert_eq!(learned.between_tools, Some(true));
+
+        // `disabled` rejected with no replacement named: the model default.
+        let always = error("thinking.type: `disabled` is not supported for this model.");
+        let mut request = body();
+        let learned = drop_rejected_control(
+            RejectedControl::Thinking,
+            &always,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert!(request.get("thinking").is_none());
+        assert_eq!(
+            (learned.disabled, learned.between_tools),
+            (Some(false), Option::None)
+        );
+
+        // A manual budget on an adaptive-only model.
+        let budget = error(
+            "thinking.type.enabled is not supported for this model. Use thinking.type.adaptive.",
+        );
+        let mut request = body();
+        request["thinking"] = json!({ "type": "enabled", "budget_tokens": 4096 });
+        let learned = drop_rejected_control(
+            RejectedControl::Thinking,
+            &budget,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert!(request.get("thinking").is_none());
+        assert_eq!(learned.budget, Some(false));
+        // A budget that only failed to fit is not remembered.
+        let unfit = error("`max_tokens` must be greater than `thinking.budget_tokens`.");
+        let mut request = body();
+        request["thinking"] = json!({ "type": "enabled", "budget_tokens": 4096 });
+        let learned = drop_rejected_control(
+            RejectedControl::Thinking,
+            &unfit,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert!(request.get("thinking").is_none());
+        assert_eq!(learned, CapabilityNotes::default());
+
+        // A rejected `display` keeps adaptive thinking.
+        let display = error("thinking.display: Extra inputs are not permitted");
+        let mut request = body();
+        request["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+        let learned = drop_rejected_control(
+            RejectedControl::Thinking,
+            &display,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert_eq!(request["thinking"], json!({ "type": "adaptive" }));
+        assert!(learned.rejects_thinking_display);
+        assert_eq!(learned.adaptive, Option::None);
+
+        // Effort is named even though the message mentions thinking.
+        let effort = error(
+            "output_config.effort 'xhigh' is not supported when thinking is disabled on this model.",
+        );
+        let mut request = body();
+        assert_eq!(
+            rejected_control(&effort, &request),
+            Some(RejectedControl::Effort)
+        );
+        let learned = drop_rejected_control(
+            RejectedControl::Effort,
+            &effort,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert!(request.get("output_config").is_none());
+        assert_eq!(learned.efforts, Some(EFFORTS_WITHOUT_XHIGH));
+
+        let tool_choice =
+            error(r#"tool_choice: type "tool" and "any" are not supported for this model."#);
+        let mut request = body();
+        assert_eq!(
+            rejected_control(&tool_choice, &request),
+            Some(RejectedControl::ToolChoice)
+        );
+        let learned = drop_rejected_control(
+            RejectedControl::ToolChoice,
+            &tool_choice,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert_eq!(
+            request["tool_choice"],
+            json!({ "type": "auto", "disable_parallel_tool_use": true })
+        );
+        assert!(learned.rejects_forced_tool_choice);
+
+        let sampling = error("`temperature` may only be set to 1 when thinking is enabled.");
+        let mut request = body();
+        assert_eq!(
+            rejected_control(&sampling, &request),
+            Some(RejectedControl::Sampling)
+        );
+        let learned = drop_rejected_control(
+            RejectedControl::Sampling,
+            &sampling,
+            &mut request,
+            caps.as_ref(),
+        );
+        assert!(request.get("temperature").is_none() && request.get("top_p").is_none());
+        assert!(learned.rejects_sampling);
+
+        // A control the request did not send, and unrelated errors, are not
+        // "recovered" from.
+        let mut bare = body();
+        for key in [
+            "temperature",
+            "top_p",
+            "thinking",
+            "output_config",
+            "tool_choice",
+        ] {
+            bare.as_object_mut().unwrap().remove(key);
+        }
+        for message in [&between_tools, &effort, &tool_choice, &sampling] {
+            assert_eq!(rejected_control(message, &bare), Option::None, "{message}");
+        }
+        let auto = json!({ "tool_choice": { "type": "auto" } });
+        assert_eq!(rejected_control(&tool_choice, &auto), Option::None);
+        assert_eq!(
+            rejected_control(
+                &error("messages: at least one message is required"),
+                &body()
+            ),
+            Option::None
+        );
+    }
+
+    #[test]
+    fn learned_rejections_shape_later_requests() {
+        let base = "http://learned-caps.test/v1";
+        let backend = AnthropicBackend::new("a", base, Option::None);
+        let mut request = req("claude-sonnet-4-6", vec![ChatMessage::text("user", "hi")]);
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        request.sampling.temperature = Some(0.5);
+        request.tools = vec![Tool {
+            kind: "function".to_string(),
+            function: ToolFunction {
+                name: "read".to_string(),
+                description: Option::None,
+                parameters: Option::None,
+            },
+        }];
+        request.tool_choice = Some(json!("required"));
+        let body = backend.build_body(&request);
+        assert!(body.get("temperature").is_some());
+        assert_eq!(body["tool_choice"]["type"], "any");
+
+        remember_rejected_capabilities(
+            base,
+            "claude-sonnet-4-6",
+            CapabilityNotes {
+                rejects_sampling: true,
+                ..Default::default()
+            },
+        );
+        remember_rejected_capabilities(
+            base,
+            "claude-sonnet-4-6",
+            CapabilityNotes {
+                rejects_forced_tool_choice: true,
+                efforts: Some(EFFORTS_WITHOUT_XHIGH.without("max")),
+                ..Default::default()
+            },
+        );
+        let body = backend.build_body(&request);
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["tool_choice"]["type"], "auto");
+        request.reasoning_effort = Some(ReasoningEffort::Max);
+        assert_eq!(
+            backend.build_body(&request)["output_config"]["effort"],
+            "high"
+        );
+
+        // A rejection outranks what the catalog reported for the same field.
+        remember_reported_capabilities(
+            base,
+            "claude-opus-5",
+            CapabilityNotes {
+                disabled: Some(true),
+                ..Default::default()
+            },
+        );
+        remember_rejected_capabilities(
+            base,
+            "claude-opus-5",
+            CapabilityNotes {
+                disabled: Some(false),
+                between_tools: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut request = req("claude-opus-5", vec![ChatMessage::text("user", "hi")]);
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        assert_eq!(
+            backend.build_body(&request)["thinking"],
+            json!({ "type": "between_tools" })
+        );
+    }
+
+    #[test]
+    fn failed_tool_results_are_marked_as_errors() {
+        let messages = vec![
+            ChatMessage::text("user", "Read both."),
+            assistant_calls(&["call_a", "call_b", "call_c"]),
+            tool_result("call_a", r#"{"error":"no such file"}"#),
+            tool_result(
+                "call_b",
+                r#"{"content":"the \"error\" log is empty","error":null}"#,
+            ),
+            tool_result("call_c", "error: plain text is not a marker"),
+        ];
+        let (_, wire) = anthropic_messages(&messages, "claude-sonnet-4-6");
+        let results = wire[2]["content"].as_array().unwrap();
+        assert_eq!(results[0]["is_error"], true);
+        assert_eq!(results[0]["content"], r#"{"error":"no such file"}"#);
+        assert!(results[1].get("is_error").is_none());
+        assert!(results[2].get("is_error").is_none());
+
+        assert!(is_tool_error(r#" {"error":"denied","denied":true} "#));
+        assert!(is_tool_error(
+            r#"{"skipped":true,"error":"earlier call failed"}"#
+        ));
+        assert!(!is_tool_error(r#"{"error":""}"#));
+        assert!(!is_tool_error(r#"{"error":false}"#));
+        assert!(!is_tool_error(r#"["error"]"#));
+        assert!(!is_tool_error(r#"{"result":{"error":"nested"}}"#));
+    }
+
+    #[test]
+    fn refusal_details_are_added_to_the_answer() {
+        let mut state = AnthropicStreamState::default();
+        let deltas = stream_lines(
+            &mut state,
+            &[
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I can"}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined because it could enable cyber harm."}},"usage":{"output_tokens":3}}"#,
+            ],
+        );
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(
+            state.refusal_note().as_deref(),
+            Some("\n\nThe model declined this request (refusal category: cyber). This request was declined because it could enable cyber harm.")
+        );
+        assert_eq!(
+            normalize_finish_reason(state.stop_reason.as_deref()),
+            "content_filter"
+        );
+
+        // A refusal with no named category or explanation adds nothing.
+        let mut state = AnthropicStreamState::default();
+        stream_lines(
+            &mut state,
+            &[
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null}}}"#,
+            ],
+        );
+        assert_eq!(state.refusal_note(), Option::None);
+
+        // Other stop reasons carry `stop_details: null`.
+        let mut state = AnthropicStreamState::default();
+        stream_lines(
+            &mut state,
+            &[
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_details":null}}"#,
+            ],
+        );
+        assert_eq!(state.refusal_note(), Option::None);
+    }
+
+    /// Serve one streamed response: the head, `first`, a pause, then `rest`
+    /// (or silence when `rest` is `None`).
+    async fn spawn_paused_stream(
+        first: &'static str,
+        pause: Duration,
+        rest: Option<&'static str>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(first.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(pause).await;
+            if let Some(rest) = rest {
+                let _ = socket.write_all(rest.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    const STREAM_START: &str = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}"#,
+        "\n\n"
+    );
+    const STREAM_END: &str = concat!(
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n"
+    );
+
+    #[test]
+    fn idle_budget_follows_the_thinking_a_request_turns_on() {
+        let backend = AnthropicBackend::new("a", "http://idle.test/v1", Option::None);
+        let budget = |model: &str, effort: Option<ReasoningEffort>| {
+            let mut request = req(model, vec![ChatMessage::text("user", "hi")]);
+            request.reasoning_effort = effort;
+            stream_idle_budget(&request, &backend.build_body(&request))
+        };
+        assert_eq!(budget("claude-opus-5", Option::None), stall::REASONING_IDLE);
+        assert_eq!(
+            budget("claude-opus-5", Some(ReasoningEffort::Max)),
+            stall::DEEP_REASONING_IDLE
+        );
+        assert_eq!(
+            budget("claude-opus-5", Some(ReasoningEffort::None)),
+            stall::STANDARD_IDLE
+        );
+        // An always-thinking model still thinks when reasoning is "off".
+        assert_eq!(
+            budget("claude-fable-5-2", Some(ReasoningEffort::None)),
+            stall::REASONING_IDLE
+        );
+        // Manual thinking: only when a level turns it on.
+        assert_eq!(
+            budget("claude-haiku-4-5", Option::None),
+            stall::STANDARD_IDLE
+        );
+        assert_eq!(
+            budget("claude-haiku-4-5", Some(ReasoningEffort::Low)),
+            stall::REASONING_IDLE
+        );
+        assert_eq!(budget("glm-4.6", Option::None), stall::STANDARD_IDLE);
+    }
+
+    #[tokio::test]
+    async fn a_thinking_pause_within_the_idle_budget_does_not_end_the_stream() {
+        use crate::service::ModelService;
+        // Longer than the non-reasoning budget, shorter than the budget a
+        // high-effort request gets.
+        let pause = stall::STANDARD_IDLE + Duration::from_millis(150);
+        assert!(pause < stall::DEEP_REASONING_IDLE);
+        let base = spawn_paused_stream(STREAM_START, pause, Some(STREAM_END)).await;
+        let backend = AnthropicBackend::new("anthropic", base, Option::None);
+        let mut request = req("claude-opus-5", vec![ChatMessage::text("user", "think")]);
+        request.reasoning_effort = Some(ReasoningEffort::High);
+        let output = backend.complete(request).await.unwrap();
+        assert_eq!(output.message.text_content(), "done");
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_is_cut_off_as_a_retryable_stall() {
+        use crate::service::ModelService;
+        let base = spawn_paused_stream(STREAM_START, Duration::from_secs(30), Option::None).await;
+        let backend = AnthropicBackend::new("anthropic", base, Option::None);
+        let mut request = req(
+            "claude-3-5-haiku-latest",
+            vec![ChatMessage::text("user", "hi")],
+        );
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(5), backend.complete(request))
+            .await
+            .expect("the stall budget ends the stream")
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert!(waited >= stall::STANDARD_IDLE, "{waited:?}");
+        // The stream's own idle budget, not the client's read timeout.
+        let message = error.to_string();
+        assert!(
+            message.contains("stream interrupted: no data for"),
+            "{message}"
+        );
+        assert!(message.contains("timed out"), "{message}");
+        assert!(retry_hint(&error).unwrap().retryable);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_request_times_out_at_the_idle_budget() {
+        use crate::service::ModelService;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((_socket, _peer)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let backend = AnthropicBackend::new("anthropic", format!("http://{addr}/v1"), Option::None);
+        let request = req(
+            "claude-3-5-haiku-latest",
+            vec![ChatMessage::text("user", "hi")],
+        );
+        let error = match tokio::time::timeout(Duration::from_secs(5), backend.stream(request))
+            .await
+            .expect("the stall budget ends the wait")
+        {
+            Ok(_) => panic!("a silent upstream should time out"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(retry_hint(&error).unwrap().retryable);
     }
 
     #[test]
@@ -2196,6 +3492,27 @@ mod tests {
         assert_eq!(
             choice_for("claude-fable-5-1", ReasoningEffort::Auto, true),
             auto
+        );
+        assert_eq!(
+            choice_for("claude-fable-5-2", ReasoningEffort::Auto, true),
+            auto
+        );
+        assert_eq!(
+            choice_for("claude-sonnet-5-5", ReasoningEffort::Auto, true),
+            auto
+        );
+        assert_eq!(
+            choice_for("claude-sonnet-5-5", ReasoningEffort::None, true),
+            auto
+        );
+        // Haiku 5.5 thinks adaptively and still accepts it.
+        assert_eq!(
+            choice_for("claude-haiku-5-5", ReasoningEffort::High, true),
+            forced
+        );
+        assert_eq!(
+            choice_for("claude-fable-5", ReasoningEffort::Auto, true),
+            forced
         );
         // Manual thinking rejects it; without thinking it stays forced.
         assert_eq!(
@@ -2394,6 +3711,34 @@ mod tests {
         let haiku = claude_reasoning_metadata("claude-haiku-4-5").unwrap();
         assert_eq!(haiku.supported_efforts, [None, Low, Medium, High]);
         assert_eq!(haiku.default_enabled, Some(false));
+
+        // Haiku 5.5 takes effort levels and thinks by default at `medium`.
+        let haiku = claude_reasoning_metadata("claude-haiku-5-5").unwrap();
+        assert_eq!(
+            haiku.supported_efforts,
+            [None, Low, Medium, High, Xhigh, Max]
+        );
+        assert_eq!(haiku.default_effort, Some(Medium));
+        assert_eq!(haiku.default_enabled, Some(true));
+        assert_eq!(haiku.mandatory, Some(false));
+
+        // Sonnet 5.5 can turn thinking off (through `between_tools`).
+        let sonnet = claude_reasoning_metadata("claude-sonnet-5-5").unwrap();
+        assert_eq!(
+            sonnet.supported_efforts,
+            [None, Low, Medium, High, Xhigh, Max]
+        );
+        assert_eq!(sonnet.default_effort, Some(High));
+        assert_eq!(sonnet.mandatory, Some(false));
+
+        // Always-thinking models offer no "off".
+        for model in ["claude-fable-5-2", "claude-mythos-5-1"] {
+            let fable = claude_reasoning_metadata(model).unwrap();
+            assert_eq!(fable.supported_efforts, [Low, Medium, High, Xhigh, Max]);
+            assert_eq!(fable.mandatory, Some(true));
+        }
+        assert_eq!(claude_context_window("claude-haiku-5-5"), Some(1_000_000));
+        assert_eq!(claude_max_output_tokens("claude-haiku-5-5"), Some(128_000));
 
         assert!(claude_reasoning_metadata("claude-3-haiku-20240307").is_none());
         assert!(claude_reasoning_metadata("gpt-5").is_none());
