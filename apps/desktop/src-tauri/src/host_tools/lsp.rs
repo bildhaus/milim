@@ -713,22 +713,33 @@ struct LspServer {
     _guard: Option<ProcessTreeGuard>,
 }
 
+/// The command that starts a language server in `root`. A server runs the
+/// workspace's own code (build scripts, proc macros, editor plugins), so it
+/// gets the environment a model-run shell command gets: milim's secret
+/// `MILIM_*` variables are withheld.
+fn server_command(root: &Path, launch: &ServerLaunch) -> Command {
+    let mut command = Command::new(&launch.program);
+    command
+        .args(&launch.args)
+        .current_dir(root)
+        .env("PATH", super::search::helper_search_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for key in super::shell::milim_secret_env_keys() {
+        command.env_remove(key);
+    }
+    #[cfg(windows)]
+    command.creation_flags(milim_core::proc::CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
 impl LspServer {
     fn spawn(root: &Path, launch: &ServerLaunch) -> std::result::Result<Arc<Self>, String> {
-        let mut command = Command::new(&launch.program);
-        command
-            .args(&launch.args)
-            .current_dir(root)
-            .env("PATH", super::search::helper_search_path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(milim_core::proc::CREATE_NO_WINDOW);
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command
+        let mut child = server_command(root, launch)
             .spawn()
             .map_err(|error| format!("failed to start {}: {error}", launch.name))?;
         let guard = child
@@ -1240,6 +1251,50 @@ done
             }],
             diagnostics_after_edit: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn language_servers_do_not_inherit_milim_secrets() {
+        let dir = std::env::temp_dir().join(format!("milim-lsp-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = std::process::id();
+        let secret = format!("MILIM_LSP_TEST_API_KEY_{id}");
+        let setting = format!("MILIM_LSP_TEST_HOME_{id}");
+        let unrelated = format!("LSP_TEST_UNRELATED_TOKEN_{id}");
+        for name in [&secret, &setting, &unrelated] {
+            std::env::set_var(name, "value-under-test");
+        }
+        let launch = ServerLaunch {
+            name: "env".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "env > env.txt".into()],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let status = runtime.block_on(async {
+            server_command(&dir, &launch)
+                .spawn()
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+        });
+        for name in [&secret, &setting, &unrelated] {
+            std::env::remove_var(name);
+        }
+        assert!(status.success());
+        let env = std::fs::read_to_string(dir.join("env.txt")).unwrap();
+        assert!(
+            !env.contains(&secret),
+            "milim's secret variables are withheld"
+        );
+        assert!(env.contains(&setting), "non-secret MILIM_* settings stay");
+        assert!(env.contains(&unrelated), "the user's own environment stays");
+        assert!(env.lines().any(|line| line.starts_with("PATH=")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

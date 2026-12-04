@@ -134,7 +134,7 @@ fn running_processes_note(running: &[(String, String)]) -> Option<String> {
 /// tokens) must not reach model-run commands. Only `MILIM_*` variables whose
 /// names look secret are withheld; non-secret settings such as `MILIM_HOME`
 /// and the user's unrelated environment stay inherited.
-fn milim_secret_env_keys() -> Vec<std::ffi::OsString> {
+pub(super) fn milim_secret_env_keys() -> Vec<std::ffi::OsString> {
     std::env::vars_os()
         .filter_map(|(key, _)| {
             let name = key.to_str()?;
