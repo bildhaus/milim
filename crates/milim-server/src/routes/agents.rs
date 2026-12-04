@@ -3116,7 +3116,7 @@ async fn http_native_run(
     let reasoning_effort = req.reasoning_effort;
     let run_id = gen_id("agentrun");
     let thread_id = string_extra(&req, "thread_id");
-    let config = agent_run_config_from_request(&req);
+    let config = agent_run_config_from_request(st, &req).await;
     let spec = NativeRunSpec {
         kind: NativeRunKind::Http,
         model: &model,

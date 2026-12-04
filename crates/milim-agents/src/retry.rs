@@ -5,19 +5,31 @@ use std::time::Duration;
 
 use milim_core::provider_error::{classify_provider_error, ProviderErrorKind};
 
-/// Retries after the first attempt of one model step.
-pub(crate) const MAX_PROVIDER_RETRIES: u32 = 4;
+/// Retries after the first attempt of one model step. With the default
+/// one-second base they wait about 1, 2, 4, 8, 16, 30, 30, and 30 seconds
+/// (half to all of each), one to two minutes in total: long enough to ride
+/// out a provider overload without failing an unattended run.
+pub(crate) const MAX_PROVIDER_RETRIES: u32 = 8;
 /// Error for a provider stream that ended without its completion event
 /// (adapters raise the same text when their terminal marker is missing).
 pub(crate) const STREAM_ENDED_EARLY: &str = "provider stream ended before a completion event";
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Longest wait a provider may ask for (`Retry-After`) and still be retried.
+/// A longer cooldown fails the step at once instead of spending attempts
+/// that are sure to be refused.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Longest total wait across the retries of one request.
+const MAX_TOTAL_WAIT: Duration = Duration::from_secs(10 * 60);
+/// Retry window for a request made beside the run's model steps (a context
+/// summary or a wrap-up report), which cannot see the run's time limit.
+pub(crate) const SIDE_REQUEST_RETRY_WINDOW: Duration = Duration::from_secs(60);
 
 /// A retryable provider failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Retryable {
     /// Short label for the UI, e.g. `rate limited (429)`.
     pub reason: String,
+    /// The wait the provider asked for, as sent.
     pub retry_after: Option<Duration>,
 }
 
@@ -27,9 +39,7 @@ pub(crate) struct Retryable {
 /// quota, context length, bad request) is final.
 pub(crate) fn retryable(message: &str) -> Option<Retryable> {
     let info = classify_provider_error(message);
-    let retry_after = info
-        .retry_after_secs
-        .map(|seconds| Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
+    let retry_after = info.retry_after_secs.map(Duration::from_secs);
     let with_status = |label: &str| match info.status {
         Some(status) => format!("{label} ({status})"),
         None => label.to_string(),
@@ -115,16 +125,80 @@ pub(crate) fn context_overflow_finish(reason: &str) -> bool {
     )
 }
 
-/// Wait before retry `attempt` (1-based): exponential backoff from `base`
-/// with equal jitter, capped at 30s, or the provider's Retry-After (capped at
-/// 60s) when it asked for one.
+/// What to do about one failed provider request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RetryDecision {
+    /// Wait `delay`, then send the same request again.
+    Retry { delay: Duration, reason: String },
+    /// The failure is final. `note` says why, when the request had already
+    /// been retried or a retryable failure was not worth another attempt.
+    GiveUp { note: Option<String> },
+}
+
+/// The retries of one request: how many were made and how long they waited.
+#[derive(Debug, Default)]
+pub(crate) struct RetryLadder {
+    retries: u32,
+    waited: Duration,
+}
+
+impl RetryLadder {
+    /// Decide what follows the failure `message`. `base` is the first
+    /// backoff; `remaining` is the time left before the run's time limit,
+    /// which a wait never outlasts.
+    pub(crate) fn next(
+        &mut self,
+        message: &str,
+        base: Duration,
+        remaining: Option<Duration>,
+    ) -> RetryDecision {
+        let attempts = self.retries + 1;
+        let give_up = |note: String| RetryDecision::GiveUp { note: Some(note) };
+        let retry = retryable(message).filter(|_| self.retries < MAX_PROVIDER_RETRIES);
+        let Some(retry) = retry else {
+            return RetryDecision::GiveUp {
+                note: (attempts > 1).then(|| format!("gave up after {attempts} attempts")),
+            };
+        };
+        if let Some(asked) = retry.retry_after.filter(|asked| *asked > MAX_RETRY_AFTER) {
+            return give_up(format!(
+                "not retried: the provider asked to wait {}s, longer than the {}s milim waits for one; try again later",
+                asked.as_secs(),
+                MAX_RETRY_AFTER.as_secs()
+            ));
+        }
+        let delay = backoff_delay(base, attempts, retry.retry_after);
+        if remaining.is_some_and(|remaining| delay >= remaining) {
+            return give_up(format!(
+                "not retried: the run time limit would pass during the {}ms backoff",
+                delay.as_millis()
+            ));
+        }
+        if self.waited + delay > MAX_TOTAL_WAIT {
+            return give_up(format!(
+                "gave up after {attempts} attempts and {}s of waiting",
+                self.waited.as_secs()
+            ));
+        }
+        self.retries += 1;
+        self.waited += delay;
+        RetryDecision::Retry {
+            delay,
+            reason: retry.reason,
+        }
+    }
+}
+
+/// Wait before retry `attempt` (1-based): the provider's Retry-After when it
+/// asked for one, otherwise exponential backoff from `base` with equal
+/// jitter, capped at 30s.
 pub(crate) fn backoff_delay(
     base: Duration,
     attempt: u32,
     retry_after: Option<Duration>,
 ) -> Duration {
     if let Some(retry_after) = retry_after {
-        return retry_after.min(MAX_RETRY_AFTER);
+        return retry_after;
     }
     let exponential = base
         .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
@@ -151,10 +225,10 @@ mod tests {
         .unwrap();
         assert_eq!(rate.reason, "rate limited (429)");
         assert_eq!(rate.retry_after, Some(Duration::from_secs(12)));
-        let capped =
+        let long =
             retryable("x chat/completions -> 429 Too Many Requests: busy (retry after 600s)")
                 .unwrap();
-        assert_eq!(capped.retry_after, Some(Duration::from_secs(60)));
+        assert_eq!(long.retry_after, Some(Duration::from_secs(600)));
         assert_eq!(
             retryable("x messages -> 529 : overloaded_error")
                 .unwrap()
@@ -225,9 +299,97 @@ mod tests {
             backoff_delay(base, 1, Some(Duration::from_secs(7))),
             Duration::from_secs(7)
         );
+    }
+
+    const OVERLOADED: &str = "x messages -> 529 : overloaded_error";
+
+    #[test]
+    fn the_default_ladder_outlasts_a_minute_of_overload() {
+        let mut ladder = RetryLadder::default();
+        let mut waited = Duration::ZERO;
+        let mut retries = 0;
+        while let RetryDecision::Retry { delay, reason } =
+            ladder.next(OVERLOADED, Duration::from_secs(1), None)
+        {
+            assert_eq!(reason, "provider overloaded (529)");
+            assert!(delay <= MAX_BACKOFF);
+            waited += delay;
+            retries += 1;
+        }
+        assert_eq!(retries, MAX_PROVIDER_RETRIES);
+        // Equal jitter keeps at least half of 1+2+4+8+16+30+30+30 seconds.
+        assert!(waited >= Duration::from_secs(60), "{waited:?}");
+        assert!(waited <= Duration::from_secs(121), "{waited:?}");
         assert_eq!(
-            backoff_delay(base, 1, Some(Duration::from_secs(700))),
-            Duration::from_secs(60)
+            ladder.next(OVERLOADED, Duration::from_secs(1), None),
+            RetryDecision::GiveUp {
+                note: Some(format!(
+                    "gave up after {} attempts",
+                    MAX_PROVIDER_RETRIES + 1
+                ))
+            }
         );
+    }
+
+    #[test]
+    fn final_errors_are_not_retried_and_say_so_only_after_a_retry() {
+        let mut ladder = RetryLadder::default();
+        let unauthorized = "x chat/completions -> 401 Unauthorized: bad key";
+        assert_eq!(
+            ladder.next(unauthorized, Duration::ZERO, None),
+            RetryDecision::GiveUp { note: None }
+        );
+        assert!(matches!(
+            ladder.next(OVERLOADED, Duration::ZERO, None),
+            RetryDecision::Retry { .. }
+        ));
+        assert_eq!(
+            ladder.next(unauthorized, Duration::ZERO, None),
+            RetryDecision::GiveUp {
+                note: Some("gave up after 2 attempts".into())
+            }
+        );
+    }
+
+    #[test]
+    fn retry_after_is_honored_up_to_five_minutes_and_refused_beyond() {
+        let base = Duration::from_secs(1);
+        let asked = |seconds: u64| {
+            format!("x chat/completions -> 429 Too Many Requests: busy (retry after {seconds}s)")
+        };
+        let mut ladder = RetryLadder::default();
+        assert_eq!(
+            ladder.next(&asked(240), base, None),
+            RetryDecision::Retry {
+                delay: Duration::from_secs(240),
+                reason: "rate limited (429)".into()
+            }
+        );
+        // A cooldown longer than milim waits fails at once, with the reason.
+        let RetryDecision::GiveUp { note: Some(note) } = ladder.next(&asked(900), base, None)
+        else {
+            panic!("a 15-minute cooldown is not waited out");
+        };
+        assert!(note.contains("asked to wait 900s"), "{note}");
+        // Waits never outlast the run time limit...
+        let RetryDecision::GiveUp { note: Some(note) } =
+            RetryLadder::default().next(&asked(240), base, Some(Duration::from_secs(120)))
+        else {
+            panic!("the run would pass its time limit while waiting");
+        };
+        assert!(note.contains("run time limit"), "{note}");
+        // ...or ten minutes in total for one request.
+        let mut ladder = RetryLadder::default();
+        for _ in 0..2 {
+            assert!(matches!(
+                ladder.next(&asked(300), base, None),
+                RetryDecision::Retry { .. }
+            ));
+        }
+        let RetryDecision::GiveUp { note: Some(note) } = ladder.next(&asked(300), base, None)
+        else {
+            panic!("the total wait is bounded");
+        };
+        assert!(note.contains("600s of waiting"), "{note}");
     }
 }

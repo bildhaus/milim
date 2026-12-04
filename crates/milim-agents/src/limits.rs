@@ -14,6 +14,34 @@ pub struct AgentRunLimits {
     pub max_tokens: Option<u64>,
 }
 
+/// Which run limit was reached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LimitKind {
+    Time,
+    Tokens,
+    Spend,
+}
+
+/// A run limit that was reached, with the reason shown to the user.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LimitReached {
+    pub kind: LimitKind,
+    pub reason: String,
+}
+
+impl LimitReached {
+    /// The notice for an answer that was already complete when the limit
+    /// was reached: nothing was cut short, so there is nothing to continue.
+    pub(crate) fn finished_notice(&self) -> String {
+        let limit = match self.kind {
+            LimitKind::Time => "time limit",
+            LimitKind::Tokens => "token budget",
+            LimitKind::Spend => "spend limit",
+        };
+        format!("The run reached its {limit} as this answer finished. The answer is complete.")
+    }
+}
+
 pub(crate) struct RunBudget {
     started: Instant,
     /// Time excluded from the run time limit: waiting for a person to
@@ -61,6 +89,11 @@ impl RunBudget {
         self.reason_at(self.elapsed())
     }
 
+    /// The limit the run has reached, if any.
+    pub(crate) fn limit(&self) -> Option<LimitReached> {
+        self.limit_at(self.elapsed())
+    }
+
     /// Time left before the run time limit, when one is set.
     pub(crate) fn remaining_time(&self) -> Option<Duration> {
         self.limits
@@ -89,25 +122,33 @@ impl RunBudget {
     }
 
     fn reason_at(&self, elapsed: Duration) -> Option<String> {
+        self.limit_at(elapsed).map(|limit| limit.reason)
+    }
+
+    fn limit_at(&self, elapsed: Duration) -> Option<LimitReached> {
+        let reached = |kind, reason: String| Some(LimitReached { kind, reason });
         if self
             .limits
             .max_duration
             .is_some_and(|limit| elapsed >= limit)
         {
-            return Some("Paused at the run time limit.".into());
+            return reached(LimitKind::Time, "Paused at the run time limit.".into());
         }
         if let Some(limit) = self.limits.max_tokens.filter(|limit| self.tokens >= *limit) {
-            return Some(format!(
-                "Paused at the {limit}-token run budget ({} tokens used).",
-                self.tokens
-            ));
+            return reached(
+                LimitKind::Tokens,
+                format!(
+                    "Paused at the {limit}-token run budget ({} tokens used).",
+                    self.tokens
+                ),
+            );
         }
         if let Some(limit) = self.limits.max_cost_usd {
             if self.cost_unknown {
-                return Some("Paused because this model did not report cost and no usable price estimate is available for the spend limit.".into());
+                return reached(LimitKind::Spend, "Paused because this model did not report cost and no usable price estimate is available for the spend limit.".into());
             }
             if self.cost >= limit {
-                return Some(format!("Paused at the ${limit:.2} run spend threshold (reported or estimated cost: ${:.4}).", self.cost));
+                return reached(LimitKind::Spend, format!("Paused at the ${limit:.2} run spend threshold (reported or estimated cost: ${:.4}).", self.cost));
             }
         }
         None
@@ -173,6 +214,9 @@ mod tests {
         assert!(budget.reason().is_none());
         budget.record(Usage::new(250, 50));
         assert!(budget.reason().unwrap().contains("1000-token run budget"));
+        let limit = budget.limit().unwrap();
+        assert_eq!(limit.kind, LimitKind::Tokens);
+        assert!(limit.finished_notice().contains("token budget"));
     }
 
     #[test]

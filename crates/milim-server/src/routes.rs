@@ -45,6 +45,7 @@ use crate::sse::{agent_sse, anthropic_sse, ollama_ndjson, openai_sse, ChunkCtx};
 use crate::state::{AppState, McpAppViewDocument};
 use crate::threads::{
     missing_threads_error, ChildRunSpec, SupervisorEvent, ThreadSupervisor, WorkerBudget,
+    WorkerModelSettings,
 };
 use crate::translate::{
     anthropic_response_blocks, anthropic_stop_reason, anthropic_to_completion,
@@ -105,9 +106,33 @@ fn peer_addr(peer: Peer) -> Option<SocketAddr> {
     Some(peer.0)
 }
 
-fn agent_run_config_from_request(req: &ChatCompletionRequest) -> milim_agents::AgentRunConfig {
+/// The context window of `model`: what its provider reports, else the model
+/// catalog's fallback. `None` for a model no provider lists, such as a
+/// local one. Loops configured outside a canonical chat turn (`/agents/run`,
+/// Workers) use it to compact before a step would overflow.
+async fn model_context_window_tokens(st: &AppState, model: &str) -> Option<u32> {
+    let providers = st.providers.as_ref()?.list().await;
+    match crate::providers::provider_model_route(model) {
+        Some((id, raw_model)) => {
+            let provider = providers.iter().find(|provider| provider.id == id)?;
+            crate::providers::model_context_window(provider, &raw_model)
+        }
+        None => {
+            let provider = providers
+                .iter()
+                .find(|provider| provider.models.iter().any(|candidate| candidate == model))?;
+            crate::providers::model_context_window(provider, model)
+        }
+    }
+}
+
+async fn agent_run_config_from_request(
+    st: &AppState,
+    req: &ChatCompletionRequest,
+) -> milim_agents::AgentRunConfig {
     let mut config = milim_agents::AgentRunConfig {
         sampling: openai_to_completion(req.clone()).sampling,
+        context_window_tokens: model_context_window_tokens(st, &req.model).await,
         ..Default::default()
     };
     if let Some(max_iterations) = req
@@ -119,6 +144,60 @@ fn agent_run_config_from_request(req: &ChatCompletionRequest) -> milim_agents::A
         config.max_iterations = max_iterations.max(1);
     }
     config
+}
+
+#[cfg(test)]
+mod agent_run_config_tests {
+    use super::*;
+    use crate::providers::{provider_model_id, Provider, ProviderKind, ProviderRegistry};
+
+    #[tokio::test]
+    async fn agent_runs_know_their_models_context_window() {
+        let root = std::env::temp_dir().join(format!(
+            "milim-agent-run-config-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let service: milim_inference::SharedService =
+            Arc::new(milim_inference::test_backend::TestBackend::new());
+        let registry = ProviderRegistry::open(&root, service.clone()).unwrap();
+        // The model fetch fails on the unusable URL, so the window is the
+        // catalog's fallback for the provider kind.
+        let provider: Provider = serde_json::from_value(json!({
+            "id": "hosted",
+            "name": "Hosted",
+            "kind": ProviderKind::Anthropic,
+            "base_url": "not a valid url",
+        }))
+        .unwrap();
+        registry.upsert(provider).await.unwrap();
+        let state = AppState::new(service, Default::default()).with_providers(Arc::new(registry));
+        let request = |model: String| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "temperature": 0.3,
+                "agent_max_iterations": 7,
+            }))
+            .unwrap()
+        };
+
+        let config =
+            agent_run_config_from_request(&state, &request(provider_model_id("hosted", "m"))).await;
+        assert_eq!(
+            config.context_window_tokens,
+            Some(200_000),
+            "the run compacts before its model's window overflows"
+        );
+        assert_eq!(config.sampling.temperature, Some(0.3));
+        assert_eq!(config.max_iterations, 7);
+
+        // A model no provider lists, such as a local one, has no known window.
+        let config = agent_run_config_from_request(&state, &request("local-model".into())).await;
+        assert_eq!(config.context_window_tokens, None);
+
+        std::fs::remove_dir_all(root).ok();
+    }
 }
 
 /// `GET /health`

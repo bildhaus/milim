@@ -279,6 +279,37 @@ impl RunManager {
         crate::account_profiles::resolve(Some(&self.store), adapter, selected.as_deref()).id
     }
 
+    /// The generation controls and reasoning effort a thread has saved for
+    /// `model`, as its own turns on that model resolve them. Managed Workers
+    /// read them so a delegated run on that model is driven the same way.
+    /// The sampling carries no prompt-cache key: each Worker keys the cache
+    /// by its own id.
+    pub fn thread_model_generation(
+        &self,
+        thread_id: &str,
+        model: &str,
+    ) -> (
+        milim_inference::SamplingParams,
+        Option<milim_core::api::openai::ReasoningEffort>,
+    ) {
+        let settings = self
+            .store
+            .control_thread(thread_id)
+            .ok()
+            .flatten()
+            .and_then(|thread| serde_json::from_str::<Value>(&thread.session_json).ok())
+            .and_then(|value| value.get("settings").cloned());
+        let saved = |key: &str| settings.as_ref()?.get(key)?.get(model).cloned();
+        let generation = saved("generationOverrides")
+            .map(|value| run_config::normalize_generation_settings(&value))
+            .unwrap_or_default();
+        let mut sampling = run_config::sampling_from_generation(&generation, thread_id);
+        sampling.prompt_cache_key = None;
+        let reasoning_effort = saved("reasoningEffortOverrides")
+            .and_then(|value| run_config::parse_reasoning_effort(value.as_str()?));
+        (sampling, reasoning_effort)
+    }
+
     /// Canonical user-data store. Surfaces that persist their own settings
     /// beside canonical thread state (account profiles) read it through here.
     pub fn store(&self) -> &Arc<UserDataStore> {
