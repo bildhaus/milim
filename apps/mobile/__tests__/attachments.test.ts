@@ -18,6 +18,10 @@ jest.mock('../src/storage/cache', () => ({
 }));
 
 import {prepareWireAttachments} from '../src/attachments';
+import {
+  forgetVerifiedEndpoints,
+  recordVerifiedEndpoint,
+} from '../src/control/hostVerification';
 import ReactNativeBlobUtil from 'react-native-blob-util';
 
 const mockReadFile = ReactNativeBlobUtil.fs.readFile as jest.Mock;
@@ -34,6 +38,8 @@ const binary = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  forgetVerifiedEndpoints();
+  recordVerifiedEndpoint('http://desktop.local', 'host-a', 'secret');
 });
 
 test('streams supported binary attachments without reading base64 into JavaScript', async () => {
@@ -43,7 +49,7 @@ test('streams supported binary attachments without reading base64 into JavaScrip
   });
 
   await expect(prepareWireAttachments([binary], {
-    endpoint: 'http://desktop.test',
+    endpoint: 'http://desktop.local',
     deviceKey: 'secret',
     uploads: true,
   })).resolves.toEqual([{
@@ -66,7 +72,7 @@ test('streams supported binary attachments without reading base64 into JavaScrip
 test('encodes binary attachments only at send time for older desktops', async () => {
   mockReadFile.mockResolvedValue('AQID');
   await expect(prepareWireAttachments([binary], {
-    endpoint: 'http://desktop.test',
+    endpoint: 'http://desktop.local',
     deviceKey: 'secret',
     uploads: false,
   })).resolves.toEqual([{
@@ -78,4 +84,15 @@ test('encodes binary attachments only at send time for older desktops', async ()
   }]);
   expect(mockFetchBlob).not.toHaveBeenCalled();
   expect(mockReadFile).toHaveBeenCalledWith('/cache/pixel.png', 'base64');
+});
+
+test('does not upload to an endpoint that has not proven it holds the device key', async () => {
+  forgetVerifiedEndpoints();
+
+  await expect(prepareWireAttachments([binary], {
+    endpoint: 'http://desktop.local',
+    deviceKey: 'secret',
+    uploads: true,
+  })).rejects.toThrow('has not been verified');
+  expect(mockFetchBlob).not.toHaveBeenCalled();
 });

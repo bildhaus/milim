@@ -1,6 +1,6 @@
 import ReactNativeBlobUtil from 'react-native-blob-util';
 import type {ControlAttachmentV1} from './control/types';
-import {normalizeEndpoint} from './control/client';
+import {ensureEndpointVerified, normalizeEndpoint} from './control/client';
 import {mobilePerfMark, mobilePerfMeasure} from './performance';
 import {
   forgetTemporaryFile,
@@ -145,6 +145,7 @@ export async function prepareWireAttachments(
       continue;
     }
     const query = new URLSearchParams({name: wire.name, size: String(wire.size)});
+    await ensureEndpointVerified(transport.endpoint, transport.deviceKey);
     mobilePerfMark('attachment.upload.start');
     const response = await ReactNativeBlobUtil.fetch(
       'PUT',
