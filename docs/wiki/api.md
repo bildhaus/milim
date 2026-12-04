@@ -6,7 +6,7 @@ title: HTTP API surface
 summary: OpenAI-compatible, Anthropic-compatible, Ollama-compatible, providers, media, workspace, MCP, Agents, Worker Runs, memory, privacy, skills, schedules, mobile, and account runtime routes.
 group: Reference
 order: 90
-updated: 2026-09-27
+updated: 2026-12-03
 ---
 
 The standalone server accepts static bearer keys or `msk-v1` access keys when configured in `~/.milim/config/server.json`. The desktop app uses its own per-launch bearer token and resolves the actual loopback port through Tauri.
@@ -86,7 +86,7 @@ Root aliases are also mounted for OpenAI chat, completions, models, and embeddin
 | Privacy | `POST /privacy/scan`, `GET/POST /privacy/mode` |
 | Sandbox and computer | `POST /sandbox/run`, `GET/POST /computer` |
 | Skills and schedules | `GET/POST /skills`, `POST /skills/select`, `GET/PUT/DELETE /skills/{id}`, `GET/POST /schedules`, `PUT/DELETE /schedules/{id}` |
-| Mobile companion | Identity probe `GET /mobile`; desktop-authenticated status, enablement, manual-pairing, pairing-request decision, and device revocation routes; private-key-protected `POST/GET/DELETE /mobile/pair-requests...` request, status, claim, and cancellation routes; public one-time manual claim `POST /mobile/pair`; paired-device `GET /mobile/device/status` and `DELETE /mobile/device` |
+| Mobile companion | Identity probe `GET /mobile`; unauthenticated host-verification handshake `POST /mobile/hello`; desktop-authenticated status, enablement, manual-pairing, pairing-request decision, and device revocation routes; private-key-protected `POST/GET/DELETE /mobile/pair-requests...` request, status, claim, and cancellation routes; public one-time manual claim `POST /mobile/pair`; paired-device `GET /mobile/device/status` and `DELETE /mobile/device` |
 | Canonical control v1 | `GET /control/v1/bootstrap`, `GET /control/v1/threads/{id}/timeline`, read-only `POST /control/v1/threads/{id}/effective-run`, authenticated `PUT /control/v1/attachments/{client_attachment_id}`, `GET /control/v1/runs/{run_id}`, paged `GET /control/v1/runs/{run_id}/events`, `POST /control/v1/runs/{run_id}/replay`, `POST /control/v1/commands`, `POST /control/v1/socket-ticket`, `GET /control/v1/ws?ticket=...` |
 | Account runtimes | Canonical `POST /harnesses/{id}/run`; compatibility and sideband routes: `GET /codex/account`, `POST /codex/login/device`, `POST /codex/login/chatgpt-device`, `POST /codex/login/api-key`, `POST /codex/logout`, `GET /codex/rate-limits`, `GET /codex/models`, read-only `GET /codex/threads` and `/codex/threads/{id}`, `POST /codex/run`, `GET /claude/status`, read-only `GET /claude/threads` and `/claude/threads/{id}`, `POST /claude/run`, `GET /opencode/status`, `GET /opencode/models`, `POST /opencode/run`, `GET /pi/status`, `GET /pi/models`, `POST /pi/run`. Codex and Claude routes accept `?profile=` to address one signed-in account. |
 | Account profiles | `GET` and `POST /account-runtimes/{runtime}/profiles`, `PATCH` and `DELETE /account-runtimes/{runtime}/profiles/{id}` for `claude` and `codex`. A profile names an alternate configuration folder for that CLI; milim stores no credential for it. Requires the desktop's canonical store. |
@@ -148,6 +148,8 @@ All registry invocation paths use the fixed tool-execution pipeline, including c
 Thread summaries include the validated per-model `reasoning_effort_overrides` map. `thread.set_model` requires `payload.model` and accepts an optional validated `payload.reasoning_effort`; when present, both values are persisted in the same thread revision so a mobile client does not need a second mutation after reconnect. Explicit `auto` is retained as a thread override so the chat can opt out of a non-auto app default.
 
 Paired-device credentials are accepted only on the isolated mobile/control router. A credential exchanges for a short-lived, single-use socket ticket; only that ticket appears in the WebSocket URL. Device revocation invalidates subsequent HTTP and ticket access, and live sockets recheck authorization.
+
+`POST /mobile/hello` lets a paired phone verify the desktop before it sends that credential. The body is `{"key_id": "<64 hex>", "client_nonce": "<32-128 hex>"}`, where `key_id` is `HMAC-SHA256(device_key, "milim-hello-key-id-v1")`. The response is `{"host_id", "server_nonce", "proof"}` with `proof = HMAC-SHA256(device_key, "milim-hello-v1\n" + host_id + "\n" + key_id + "\n" + client_nonce + "\n" + server_nonce)`; all hex values are lowercase. The route never receives the device key and authenticates nobody. An unknown or revoked `key_id`, or a disabled companion, gets the same response shape with a proof under a throwaway random key. It is not transport encryption: the credential itself still travels as a bearer header.
 
 The built-in `memory_register` tool accepts `content`, optional `title`, and optional `scope` (`personal` or `project`). The lower-level `/memory/*` HTTP routes remain compatible with scoped node records.
 
