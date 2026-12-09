@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 90
     environment: mobile-store-ios
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.release_tag }}
       - name: Require protected iOS delivery secrets
@@ -69,15 +69,15 @@ jobs:
             echo "::error::APP_STORE_CONNECT_PRIVATE_KEY must contain the downloaded App Store Connect .p8 key."
             exit 1
           fi
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9.15.9
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.23.4'
           cache: pnpm
           cache-dependency-path: apps/mobile/pnpm-lock.yaml
-      - uses: ruby/setup-ruby@dded702b094698505298fa97dd589e6cd7f0db38 # v1.347.0
+      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
         with:
           ruby-version: '3.3'
           bundler-cache: false
@@ -228,7 +228,7 @@ jobs:
           test "$marketing_version" = "$MILIM_MOBILE_VERSION"
           test "$build_number" = "$MILIM_STORE_BUILD_NUMBER"
       - name: Upload iOS evidence
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: milim-ios-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
@@ -255,7 +255,7 @@ jobs:
     timeout-minutes: 75
     environment: mobile-store-android
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.release_tag }}
       - name: Require protected Android delivery secrets
@@ -295,15 +295,15 @@ jobs:
           if value.get("type") != "service_account" or not value.get("client_email") or not value.get("private_key"):
               raise SystemExit("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON is not a complete service-account credential")
           PY
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9.15.9
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.23.4'
           cache: pnpm
           cache-dependency-path: apps/mobile/pnpm-lock.yaml
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
@@ -379,7 +379,7 @@ jobs:
           fi
           keytool -printcert -jarfile "${bundles[0]}" >/dev/null
       - name: Upload Android evidence
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: milim-android-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
