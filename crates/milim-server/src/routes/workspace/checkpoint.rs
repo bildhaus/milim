@@ -11,6 +11,7 @@ use super::staging::git_output_with_stdin;
 use super::*;
 
 pub(super) const CHECKPOINT_REF_PREFIX: &str = "refs/milim/checkpoints/";
+pub(super) const TURN_END_PREFIX: &str = "refs/milim/turn-ends/";
 /// Pruning keeps at least this many of the newest checkpoints per repository.
 const CHECKPOINT_KEEP_RECENT: usize = 200;
 /// Pruning keeps every checkpoint younger than this.
@@ -29,6 +30,8 @@ pub(crate) struct TurnCheckpoint {
     pub(crate) root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) head: Option<String>,
+    #[serde(skip)]
+    pub(crate) overlap: bool,
 }
 
 /// Why a turn ran without a checkpoint.
@@ -68,6 +71,7 @@ pub(crate) fn turn_workspace_checkpoint(
             folder: folder.to_string_lossy().to_string(),
             root: root.to_string_lossy().to_string(),
             head,
+            overlap: false,
         }),
         _ => Err(TurnCheckpointSkip {
             message: response.message,
@@ -107,30 +111,57 @@ fn create_checkpoint(
     head: Option<String>,
     message: Option<String>,
 ) -> WorkspaceGitActionResponse {
-    let real_index = match git_index_path(root) {
-        Ok(path) => path,
-        Err(message) => {
-            return workspace_git_action_message(
-                "checkpoint",
-                "git rev-parse --git-path index",
-                false,
-                &message,
-            )
-        }
-    };
+    snapshot(root, head, message, None)
+}
+
+// Seed the scratch index from the real one so tracked files that match an
+// ignore rule stay in the snapshot.
+fn copy_index(root: &FsPath) -> Result<PathBuf, String> {
+    let real_index = git_index_path(root)?;
     let temp_index = scratch_index_path(&real_index, "checkpoint");
-    // Seed the scratch index from the real one so tracked files that match an
-    // ignore rule stay in the snapshot; `add -A` then records the working tree.
     if real_index.is_file() {
         if let Err(e) = std::fs::copy(&real_index, &temp_index) {
-            return workspace_git_action_message(
-                "checkpoint",
-                "",
-                false,
-                &format!("Failed to prepare the checkpoint index: {e}"),
-            );
+            let _ = std::fs::remove_file(&temp_index);
+            return Err(format!("Failed to prepare the checkpoint index: {e}"));
         }
     }
+    Ok(temp_index)
+}
+
+/// Include untracked files in the comparison without saving their contents
+/// or creating a new checkpoint when a review has gone stale.
+pub(super) fn matches_reviewed_tree(root: &FsPath, tree: &str) -> bool {
+    let Ok(index) = copy_index(root) else {
+        return false;
+    };
+    let env = [("GIT_INDEX_FILE", index.to_string_lossy().to_string())];
+    let matches = [
+        ["add", "-N", "-A", "--"].as_slice(),
+        &[
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            tree,
+            "--",
+        ],
+    ]
+    .iter()
+    .all(|args| git_output_with_env(root, args, &env).is_ok_and(|output| output.status.success()));
+    let _ = std::fs::remove_file(index);
+    matches
+}
+
+fn snapshot(
+    root: &FsPath,
+    head: Option<String>,
+    message: Option<String>,
+    end_of: Option<&str>,
+) -> WorkspaceGitActionResponse {
+    let temp_index = match copy_index(root) {
+        Ok(index) => index,
+        Err(message) => return workspace_git_action_message("checkpoint", "", false, &message),
+    };
     let index_env = [("GIT_INDEX_FILE", temp_index.to_string_lossy().to_string())];
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -174,14 +205,17 @@ fn create_checkpoint(
     }
     let _ = std::fs::remove_file(&temp_index);
 
-    let checkpoint_ref = format!("{CHECKPOINT_REF_PREFIX}{}", gen_id("turn"));
+    let checkpoint_ref = match end_of {
+        Some(start) => turn_end_ref(start),
+        None => format!("{CHECKPOINT_REF_PREFIX}{}", gen_id("turn")),
+    };
     let checkpoint_label = message
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or("turn");
     let commit_message = format!("milim workspace checkpoint: {checkpoint_label}");
-    let parent = git_text(root, &["rev-parse", "HEAD"]);
+    let parent = git_text(root, &["rev-parse", "--verify", end_of.unwrap_or("HEAD")]);
     let mut commit_args = vec!["commit-tree", tree.as_str()];
     if let Some(parent) = parent.as_deref() {
         commit_args.push("-p");
@@ -218,7 +252,8 @@ fn create_checkpoint(
         }
     };
 
-    let update_ref_args = ["update-ref", checkpoint_ref.as_str(), commit.as_str()];
+    // An empty expected old object makes completion write-once, even on retry.
+    let update_ref_args = ["update-ref", checkpoint_ref.as_str(), commit.as_str(), ""];
     commands.push(git_command_text(&update_ref_args));
     match git_output(root, &update_ref_args) {
         Ok(output) if output.status.success() => {
@@ -240,7 +275,9 @@ fn create_checkpoint(
             return workspace_git_action_message("checkpoint", &commands.join(" && "), false, &e)
         }
     }
-    prune_checkpoints(root, now_unix());
+    if end_of.is_none() {
+        prune_checkpoints(root, now_unix());
+    }
 
     let mut response = workspace_git_combined_response(
         "checkpoint",
@@ -294,7 +331,7 @@ fn prune_checkpoints(root: &FsPath, now_secs: u64) {
     }
     let input = prunable
         .iter()
-        .map(|name| format!("delete {name}\n"))
+        .map(|name| format!("delete {name}\ndelete {}\n", turn_end_ref(name)))
         .collect::<String>();
     let _ = git_output_with_stdin(root, &["update-ref", "--stdin"], &[], input.as_bytes());
 }
@@ -308,6 +345,136 @@ pub(super) fn valid_milim_checkpoint(checkpoint: Option<String>) -> Option<Strin
         && !name.contains(['^', '~', ':', '@', '\\'])
         && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
     .then_some(checkpoint)
+}
+
+pub(super) fn turn_end_ref(start: &str) -> String {
+    start.replacen(CHECKPOINT_REF_PREFIX, TURN_END_PREFIX, 1)
+}
+
+pub(crate) fn complete_turn_checkpoint(
+    root: &FsPath,
+    checkpoint: Option<String>,
+) -> WorkspaceGitActionResponse {
+    let Some(start) = valid_milim_checkpoint(checkpoint)
+        .filter(|start| git_text(root, &["show-ref", "--verify", "--hash", start]).is_some())
+    else {
+        return workspace_git_action_message(
+            "complete_turn",
+            "",
+            false,
+            "Missing turn checkpoint.",
+        );
+    };
+    let mut result = snapshot(root, None, Some("turn completed".into()), Some(&start));
+    result.action = "complete_turn".into();
+    result
+}
+
+pub(super) fn undo_turn(root: &FsPath, checkpoint: Option<String>) -> WorkspaceGitActionResponse {
+    let failure =
+        |message: &str| workspace_git_action_message("undo_turn", "git apply", false, message);
+    let Some(start) = valid_milim_checkpoint(checkpoint) else {
+        return failure("Select a valid milim turn checkpoint.");
+    };
+    let end = turn_end_ref(&start);
+    let Some(before) = git_text(root, &["show-ref", "--verify", "--hash", &start]) else {
+        return failure("The original turn checkpoint is unavailable.");
+    };
+    if git_text(root, &["rev-parse", "--verify", &format!("{end}^")]).as_ref() != Some(&before) {
+        return failure("No matching end snapshot. Use Git to review the workspace.");
+    }
+    let safety = create_checkpoint(root, None, Some("before-undo".into()));
+    let Some(current) = safety.checkpoint else {
+        return failure(&safety.message);
+    };
+
+    // Reverse the turn in Git's object store first. On a conflict, no files
+    // or index entries have been touched, even for multi-file edits.
+    let merge = match git_output(
+        root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            &format!("--merge-base={end}"),
+            &current,
+            &before,
+        ],
+    ) {
+        Ok(output) if output.status.success() => output_text(&output),
+        Ok(output) if output.status.code() == Some(1) => {
+            return failure(
+                "Later edits overlap this turn. Nothing was undone. Review the changes in Git.",
+            )
+        }
+        Ok(output) => return failure(&output_error_text(&output)),
+        Err(error) => return failure(&error),
+    };
+    let patch = match git_output(
+        root,
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &current,
+            &merge,
+            "--",
+        ],
+    ) {
+        Ok(output) if output.status.success() => output.stdout,
+        Ok(output) => return failure(&output_error_text(&output)),
+        Err(error) => return failure(&error),
+    };
+    if patch.is_empty() {
+        return failure("There are no remaining changes to undo.");
+    }
+    let result = apply_snapshot_patch(root, &current, &patch);
+    match result {
+        Ok(output) if output.status.success() => {
+            let mut response = workspace_git_action_message(
+                "undo_turn",
+                "git apply",
+                true,
+                "Turn changes undone.",
+            );
+            response.undo_checkpoint = Some(current);
+            response
+        }
+        Ok(output) => failure(&output_error_text(&output)),
+        Err(error) => failure(&error),
+    }
+}
+
+pub(super) fn apply_snapshot_patch(
+    root: &FsPath,
+    current: &str,
+    patch: &[u8],
+) -> Result<Output, String> {
+    // --index guards against a second edit between the snapshot and apply.
+    // Use a private index so that staged and untracked files stay that way.
+    let index = scratch_index_path(&git_index_path(root)?, "apply");
+    let env = [("GIT_INDEX_FILE", index.to_string_lossy().to_string())];
+    let result = (|| {
+        for args in [["read-tree", current], ["update-index", "--refresh"]] {
+            let output = git_output_with_env(root, &args, &env)?;
+            if !output.status.success() {
+                return Err(
+                    "Workspace changed during apply. Review the changes and try again.".to_string(),
+                );
+            }
+        }
+        git_output_with_stdin(
+            root,
+            &["apply", "--index", "--whitespace=nowarn", "-"],
+            &env,
+            patch,
+        )
+    })();
+    let _ = std::fs::remove_file(index);
+    result
 }
 
 /// Paths that differ between two trees, from the target's point of view.
@@ -617,6 +784,61 @@ mod tests {
         let response = create_checkpoint(repo, None, Some(label.to_string()));
         assert!(response.ok, "{}", response.message);
         response.checkpoint.unwrap()
+    }
+
+    #[test]
+    fn turn_undo_preserves_later_edits_and_the_index() {
+        let repo = temp_repo();
+        let original = "first\n2\n3\n4\n5\n6\n7\n8\nlast\n";
+        std::fs::write(repo.join("tracked.txt"), original).unwrap();
+        std::fs::write(repo.join("scratch"), "local").unwrap();
+        let start = checkpoint(&repo, "turn");
+        assert!(!undo_turn(&repo, Some(start.clone())).ok);
+        std::fs::write(repo.join("tracked.txt"), original.replace("first", "agent")).unwrap();
+        std::fs::remove_file(repo.join("scratch")).unwrap();
+        std::fs::write(repo.join("added"), [0, 1, 2, 255]).unwrap();
+        let end = complete_turn_checkpoint(&repo, Some(start.clone()));
+        assert!(end.ok, "{}", end.message);
+        std::fs::write(
+            repo.join("tracked.txt"),
+            original.replace("first", "agent").replace("last", "later"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("unrelated"), "newer").unwrap();
+        std::fs::write(repo.join("staged.txt"), "staged").unwrap();
+        git(&repo, &["add", "staged.txt"]);
+        assert!(!complete_turn_checkpoint(&repo, Some(start.clone())).ok);
+        let result = undo_turn(&repo, Some(start));
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(
+            read(&repo, "tracked.txt"),
+            original.replace("last", "later")
+        );
+        assert_eq!(read(&repo, "scratch"), "local");
+        assert!(!repo.join("added").exists());
+        assert_eq!(read(&repo, "unrelated"), "newer");
+        assert_eq!(git(&repo, &["show", ":staged.txt"]), "staged");
+        assert_eq!(
+            git(&repo, &["diff", "--cached", "--name-only"]).trim(),
+            "staged.txt"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn turn_undo_refuses_conflicts_without_partial_writes() {
+        let repo = temp_repo();
+        let start = checkpoint(&repo, "turn");
+        std::fs::write(repo.join("tracked.txt"), "agent\n").unwrap();
+        std::fs::write(repo.join("added"), "agent\n").unwrap();
+        assert!(complete_turn_checkpoint(&repo, Some(start.clone())).ok);
+        std::fs::write(repo.join("tracked.txt"), "later edit\n").unwrap();
+        let result = undo_turn(&repo, Some(start));
+        assert!(!result.ok);
+        assert!(result.message.contains("overlap"), "{}", result.message);
+        assert_eq!(read(&repo, "tracked.txt"), "later edit\n");
+        assert_eq!(read(&repo, "added"), "agent\n");
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

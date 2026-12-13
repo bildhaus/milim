@@ -4,6 +4,7 @@ import {
   cancelMemoryReindex,
   deleteMemoryNode,
   getMemoryEmbeddingStatus,
+  getProjectBrief,
   getWorkspaceContext,
   listMemoryNodes,
   registerGraphMemory,
@@ -11,12 +12,14 @@ import {
   setMemoryEmbeddingModel,
   restoreMemoryNode,
   reviewMemoryNode,
+  saveProjectBrief,
   searchGraphMemory,
   updateMemoryNode,
   type MemoryEmbeddingStatus,
   type MemoryNode,
   type MemoryScopeKind,
   type MemoryScopeRef,
+  type ProjectBrief,
   type WorkspaceContext,
 } from "../api";
 import { memoryEmbeddingModelLabel, memoryEmbeddingNotice } from "../lib/memoryEmbeddings";
@@ -24,11 +27,12 @@ import { DEFAULT_THREAD_SETTINGS, useSessions } from "../sessions/store";
 import { Archive, Check, Pencil, Plus, Refresh, Search, Trash, X } from "./icons";
 import { SheetDialog } from "./SheetDialog";
 import { PaneResizeHandle } from "./PaneResizeHandle";
+import { confirmApp } from "../ui/confirmation";
 import { useSplitPane } from "../ui/usePaneResize";
 import "./MemoryManager.css";
 
 type MemoryTab = "personal" | "project" | "legacy";
-type DetailMode = "view" | "edit" | "create";
+type DetailMode = "view" | "edit" | "create" | "brief";
 
 interface MemoryDraft {
   title: string;
@@ -203,7 +207,7 @@ export function MemoryManager({
         if (current && next.some((node) => node.id === current)) return current;
         return next[0]?.id ?? null;
       });
-      setMode("view");
+      setMode((current) => current === "brief" ? current : "view");
     } catch (error) {
       if (revision === listRevision.current) setNote(`Couldn't load memories: ${errorMessage(error)}`);
     } finally {
@@ -443,18 +447,26 @@ export function MemoryManager({
       <div ref={detail.containerRef} className="mem-layout" style={detail.style}>
       <PaneResizeHandle resize={detail.resize} className="memory-detail-resize-handle" data-testid="memory-detail-resize-handle" />
         <main className="mem-list" aria-label={`${tab} memories`} aria-busy={busy}>
+          {tab === "project" && canUseProject && (
+            <button type="button" className={`mem-row${mode === "brief" ? " active" : ""}`} onClick={() => { setMode("brief"); setNote(null); }}>
+              <span className="mem-row-head"><strong>Project brief</strong><small>{projectLabel(folder)}</small></span>
+              <span>Review local findings and record decisions for future chats.</span>
+            </button>
+          )}
           {nodes.map((node) => (
-            <button key={node.id} type="button" className={`mem-row${node.id === selectedId ? " active" : ""}${isArchived(node) ? " archived" : ""}`} onClick={() => { setSelectedId(node.id); setMode("view"); setNote(null); setConfirmDeleteId(null); }}>
+            <button key={node.id} type="button" className={`mem-row${mode !== "brief" && node.id === selectedId ? " active" : ""}${isArchived(node) ? " archived" : ""}`} onClick={() => { setSelectedId(node.id); setMode("view"); setNote(null); setConfirmDeleteId(null); }}>
               <span className="mem-row-head"><strong>{titleFor(node)}</strong><small>{formatDate(node.updated_at)}</small></span>
               <span>{previewFor(node)}</span>
               {isArchived(node) && <em>Archived</em>}
             </button>
           ))}
-          {!busy && nodes.length === 0 && <div className="mem-empty"><strong>No memories here</strong><span>{tab === "legacy" ? "This thread has no legacy memories." : tab === "project" && !canUseProject ? "Select a working folder first." : "Add context worth keeping."}</span></div>}
+          {!busy && nodes.length === 0 && <div className="mem-empty"><strong>{tab === "project" ? "No project notes" : "No memories here"}</strong><span>{tab === "legacy" ? "This thread has no legacy memories." : tab === "project" && !canUseProject ? "Select a working folder first." : "Add context worth keeping."}</span></div>}
         </main>
 
         <aside className="mem-detail" aria-label="Memory detail">
-          {mode === "create" ? (
+          {mode === "brief" && tab === "project" && canUseProject ? (
+            <ProjectBriefEditor key={folder} folder={folder} />
+          ) : mode === "create" ? (
             <MemoryForm title="New memory" draft={draft} onChange={setDraft} busy={busy} onCancel={() => setMode("view")} onSave={() => void addMemory()} saveLabel="Add" canSave={canSave} />
           ) : selected && mode === "edit" ? (
             <MemoryForm title="Edit memory" draft={draft} onChange={setDraft} busy={busy} onCancel={() => setMode("view")} onSave={() => void saveSelected()} saveLabel="Save" canSave={canSave} />
@@ -483,6 +495,72 @@ export function MemoryManager({
       </div>
     </SheetDialog>
   );
+}
+
+function ProjectBriefEditor({ folder }: { folder: string }) {
+  const [brief, setBrief] = useState<ProjectBrief | null>(null);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void getProjectBrief(folder).then((result) => {
+      if (cancelled) return;
+      setBrief(result);
+      setText(result.saved ?? result.draft);
+    }).catch((error) => {
+      if (!cancelled) setMessage(errorMessage(error));
+    });
+    return () => { cancelled = true; };
+  }, [folder]);
+
+  async function save(value: string) {
+    if (!brief) return;
+    if (!value && !(await confirmApp({
+      title: "Remove project brief?",
+      message: "Future chats will start without this brief. Existing chat history stays intact.",
+      confirmLabel: "Remove",
+      tone: "danger",
+    }))) return;
+    setBusy(true);
+    try {
+      await saveProjectBrief(folder, brief.project_locator, value);
+      setBrief({ ...brief, saved: value || null });
+      setText(value || brief.draft);
+      setMessage(value ? "Brief saved." : "Brief removed. Local suggestions are unsaved.");
+    } catch (error) {
+      setMessage(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!brief) return <p role="status" className="sheet-hint">{message || "Reading project files..."}</p>;
+  const length = Array.from(text.trim()).length;
+  return <>
+    <div className="mem-detail-head">
+      <div style={{ overflowWrap: "anywhere" }}><span>{brief.project_locator}</span><h3>Project brief</h3></div>
+      <em>{brief.saved === text.trim() ? "Saved" : "Draft"}</em>
+    </div>
+    <p className="sheet-hint">Review the local scan and add decisions. milim stores this brief locally and sends it to the model when Memory is on, except in Plan mode.</p>
+    <label className="field">
+      <span>Architecture, conventions, commands and decisions</span>
+      <textarea className="instr-input mem-content-input" value={text} disabled={busy} onChange={(event) => { setText(event.target.value); setMessage(""); }} />
+    </label>
+    <div className="mem-date" role="status">{message} {length} / {brief.max_chars} characters</div>
+    {brief.draft && brief.draft !== text.trim() && (
+      <details>
+        <summary>Local scan</summary>
+        <div className="mem-content">{brief.draft}</div>
+      </details>
+    )}
+    <div className="mem-actions">
+      {brief.saved && <button type="button" className="btn-ghost danger" disabled={busy} onClick={() => void save("")}>Remove</button>}
+      <span className="spacer" />
+      <button type="button" className="btn-accent" disabled={busy || !length || length > brief.max_chars || brief.saved === text.trim()} onClick={() => void save(text.trim())}>Save and use</button>
+    </div>
+  </>;
 }
 
 function MemoryForm({ title, draft, onChange, busy, onCancel, onSave, saveLabel, canSave }: {

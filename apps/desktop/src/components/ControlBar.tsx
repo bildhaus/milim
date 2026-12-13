@@ -107,6 +107,8 @@ export function ControlBar({
   providers,
   toolIntent,
   onModel,
+  onCompare,
+  onAutoRoute,
   sandbox,
   onToggleSandbox,
   computerUse,
@@ -145,6 +147,8 @@ export function ControlBar({
   providers?: ProviderInfo[];
   toolIntent?: boolean;
   onModel: (selection: ModelPickerSelection) => void;
+  onCompare?: () => void;
+  onAutoRoute?: () => void;
   sandbox: boolean;
   onToggleSandbox: () => void;
   computerUse: boolean;
@@ -307,6 +311,8 @@ export function ControlBar({
               toolIntent={toolIntent}
               planMode={planMode}
               onModel={onModel}
+              onCompare={onCompare}
+              onAutoRoute={onAutoRoute}
               onManageProviders={onManageProviders}
               onManageMcp={onManageMcp}
               onManageMemory={onManageMemory}

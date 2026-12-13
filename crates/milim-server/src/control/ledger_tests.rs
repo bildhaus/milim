@@ -419,6 +419,7 @@ async fn steering_input_carries_its_image_attachments_to_the_model() {
                 mailbox_context: Vec::new(),
                 preview_runtime: None,
                 answers_decision: None,
+                review_from_model: None,
                 unattended: false,
             })
             .unwrap(),
@@ -1145,6 +1146,7 @@ async fn turn_messages_follow_the_request_through_steering_and_summaries() {
                 mailbox_context: Vec::new(),
                 preview_runtime: None,
                 answers_decision: None,
+                review_from_model: None,
                 unattended: false,
             })
             .unwrap(),

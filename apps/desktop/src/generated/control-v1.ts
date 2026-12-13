@@ -86,7 +86,7 @@ export type AppearanceTypographyV1 = { font_family: string, mono_family: string,
 
 export type AppearanceSnapshotV1 = { revision: string, theme_id: string, name: string, is_dark: boolean, colors: AppearanceColorsV1, glass: AppearanceGlassV1, background: AppearanceBackgroundV1, borders: AppearanceBordersV1, typography: AppearanceTypographyV1, };
 
-export type ControlBootstrapV1 = { protocol: ControlProtocolRangeV1, host_id: string, host_name: string, capabilities: ControlCapabilitiesV1, appearance: AppearanceSnapshotV1, threads: Array<ThreadSummaryV1>, models: Array<JsonValue>, favorite_model_ids: Array<string>, agents: Array<AgentSummaryV1>, active_runs: Array<RunSnapshotV1>, queued_turns: Array<QueuedTurnV1>, pending_inputs: Array<PendingInputV1>, pending_approvals: Array<PendingApprovalV1>, };
+export type ControlBootstrapV1 = { protocol: ControlProtocolRangeV1, host_id: string, host_name: string, capabilities: ControlCapabilitiesV1, appearance: AppearanceSnapshotV1, threads: Array<ThreadSummaryV1>, models: Array<JsonValue>, favorite_model_ids: Array<string>, agents: Array<AgentSummaryV1>, active_runs: Array<RunSnapshotV1>, queued_turns: Array<QueuedTurnV1>, pending_inputs: Array<PendingInputV1>, pending_approvals: Array<PendingApprovalV1>, pending_decisions?: { [key in string]?: UserDecisionKindV1 }, proposed_worker_threads?: Array<string>, };
 
 export type TimelineItemV1 = { id: string, thread_id: string, epoch: string, seq: number, run_id: string | null, type: string, data: JsonValue, created_at_ms: number, };
 

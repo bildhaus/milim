@@ -1,6 +1,6 @@
 import { createControlCommandId, isTauriRuntime, sendControlCommand, type ChatMessage } from "../api.js";
 import { flushDeferredUserStateWrites, loadSessionSnapshot } from "../persistence/userStateStorage.js";
-import { useSessions, type Session, type ThreadSettingsPatch } from "../sessions/store.js";
+import { useSessions, type RetryWorkspace, type Session, type ThreadSettingsPatch } from "../sessions/store.js";
 import { requestWorkspaceEditorLeave } from "./workspaceEditorGuard.js";
 
 export type BranchBoundary = { messageId: string } | { empty: true };
@@ -32,9 +32,10 @@ export async function branchCanonicalSession(
   sourceId: string,
   boundary?: BranchBoundary,
   settings?: ThreadSettingsPatch,
-  activateIfId = useSessions.getState().activeId,
+  activateIfId: string | null = useSessions.getState().activeId,
+  retryWorkspace?: RetryWorkspace,
 ): Promise<string | null> {
-  if (!(await requestWorkspaceEditorLeave("navigate"))) return null;
+  if (activateIfId !== null && !(await requestWorkspaceEditorLeave("navigate"))) return null;
   await flushDeferredUserStateWrites("milim.sessions");
   const id = crypto.randomUUID();
   const command = {
@@ -44,6 +45,7 @@ export async function branchCanonicalSession(
     payload: {
       id,
       source_thread_id: sourceId,
+      ...(retryWorkspace?.comparisonModel ? { title: `Compare · ${retryWorkspace.comparisonModel}` } : {}),
       ...(boundary && "messageId" in boundary ? { through_message_id: boundary.messageId } : {}),
       ...(boundary && "empty" in boundary ? { source_message_count: 0 } : {}),
       ...(settings ? { settings } : {}),
@@ -54,6 +56,6 @@ export async function branchCanonicalSession(
   const data = result.data as { session?: Session } | null;
   const session = data?.session ?? await loadSessionSnapshot(id);
   if (session.id !== id || !Array.isArray(session.messages)) throw new Error("The created branch could not be loaded. Reopen it from the sidebar.");
-  useSessions.getState().installCanonicalSession(session, activateIfId);
+  useSessions.getState().installCanonicalSession(retryWorkspace ? { ...session, retryWorkspace } : session, activateIfId);
   return id;
 }

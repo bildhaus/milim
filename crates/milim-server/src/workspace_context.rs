@@ -359,6 +359,10 @@ fn git_snapshot(workspace: &Path) -> Option<GitSnapshot> {
 /// Run a read-only git command with a hard timeout. Optional locks are
 /// disabled so the snapshot never contends with the user's own git commands.
 fn git_bounded(cwd: &Path, args: &[&str]) -> Option<String> {
+    git_bounded_output(cwd, args, u64::MAX)
+}
+
+pub(crate) fn git_bounded_output(cwd: &Path, args: &[&str], limit: u64) -> Option<String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -370,7 +374,7 @@ fn git_bounded(cwd: &Path, args: &[&str]) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = milim_core::proc::hide_console(&mut command).spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = std::io::Read::take(child.stdout.take()?, limit);
     let reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
         std::io::Read::read_to_end(&mut stdout, &mut buffer).map(|_| buffer)

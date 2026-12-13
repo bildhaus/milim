@@ -73,6 +73,7 @@ use milim_tools::{Tool, ToolEffect, ToolRegistry};
 
 mod account_runtimes;
 mod agents;
+mod code_search;
 mod commands;
 mod control;
 mod harnesses;
@@ -81,11 +82,13 @@ mod inference;
 mod mcp;
 mod media;
 mod mobile;
+mod project_brief;
 mod usage;
 mod workspace;
 
 pub(crate) use account_runtimes::*;
 pub(crate) use agents::*;
+pub(crate) use code_search::*;
 pub(crate) use commands::*;
 pub(crate) use control::*;
 pub(crate) use harnesses::*;
@@ -94,6 +97,7 @@ pub(crate) use inference::*;
 pub(crate) use mcp::*;
 pub(crate) use media::*;
 pub(crate) use mobile::*;
+pub(crate) use project_brief::*;
 pub(crate) use usage::*;
 pub(crate) use workspace::*;
 

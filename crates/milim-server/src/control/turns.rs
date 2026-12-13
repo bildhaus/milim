@@ -58,6 +58,13 @@ impl RunManager {
                 "client_message_id must contain 1 to 200 characters".into(),
             ));
         }
+        if payload.review_from_model.as_ref().is_some_and(|model| {
+            model.trim().is_empty() || model.len() > 1024 || payload.answers_decision.is_some()
+        }) {
+            return Err(Error::InvalidRequest(
+                "review_from_model requires a model ID and cannot answer a decision".into(),
+            ));
+        }
         validate_control_attachments(&payload.attachments)?;
         let mut thread = self
             .store
@@ -111,7 +118,9 @@ impl RunManager {
                 .control_thread(&thread_id)?
                 .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
         }
-        let config = self.resolve_turn_config(&state, &thread, payload.attachments, "sending")?;
+        let mut config =
+            self.resolve_turn_config(&state, &thread, payload.attachments, "sending")?;
+        config.plan_mode |= payload.review_from_model.is_some();
         let accepted = AcceptedTurnV1 {
             text: payload.text,
             client_message_id: payload.client_message_id,
@@ -122,6 +131,7 @@ impl RunManager {
             mailbox_context: Vec::new(),
             preview_runtime: sanitize_managed_preview_runtime(payload.preview_runtime),
             answers_decision: payload.answers_decision,
+            review_from_model: payload.review_from_model,
             unattended: payload.unattended,
         };
         if let Some((response, pending)) = answered.as_ref() {
@@ -269,6 +279,7 @@ impl RunManager {
             mailbox_context: Vec::new(),
             preview_runtime: sanitize_managed_preview_runtime(payload.preview_runtime),
             answers_decision: None,
+            review_from_model: None,
             unattended: false,
         };
         let inbox_id = Uuid::new_v4().to_string();
@@ -420,6 +431,11 @@ impl RunManager {
                 )));
             }
         }
+        let review_from_model = user
+            .get("reviewFromModel")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        config.plan_mode |= review_from_model.is_some();
         let accepted = AcceptedTurnV1 {
             text,
             client_message_id: None,
@@ -430,6 +446,7 @@ impl RunManager {
             mailbox_context: Vec::new(),
             preview_runtime: preview_runtime_from_payload(&command.payload)?,
             answers_decision: None,
+            review_from_model,
             unattended: false,
         };
         let run_id = self.start_turn(state, thread_id.clone(), accepted)?;
@@ -474,7 +491,7 @@ impl RunManager {
     }
 
     /// The run id of the most recent run recorded in a thread's timeline.
-    fn last_run_id_in_timeline(&self, thread_id: &str) -> Result<Option<String>> {
+    pub(super) fn last_run_id_in_timeline(&self, thread_id: &str) -> Result<Option<String>> {
         let Some(page) = self
             .store
             .control_timeline_page(thread_id, None, None, true, 100)?
@@ -554,6 +571,7 @@ impl RunManager {
                 thread_id.clone(),
                 ActiveRun {
                     run_id: run_id.clone(),
+                    review_from_model: accepted.review_from_model.clone(),
                     steering: accepted.config.agent.is_some()
                         || accepted.config.adapter == "provider",
                     stop,
@@ -689,6 +707,9 @@ impl RunManager {
             });
             if let Some(answer) = accepted.answers_decision.as_ref() {
                 user_message["answersDecision"] = json!(answer);
+            }
+            if let Some(model) = accepted.review_from_model.as_ref() {
+                user_message["reviewFromModel"] = json!(model);
             }
             if accepted.client_message_id.is_some() {
                 self.persist_adopted_message_and_event(
@@ -896,10 +917,7 @@ impl RunManager {
     ) {
         let lease = self.lock_for_thread(thread_id);
         let _thread = lease.lock().await;
-        self.turn_checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(run_id);
+        self.complete_turn_workspace(run_id).await;
         self.turn_contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1115,7 +1133,7 @@ impl RunManager {
         }
     }
 
-    fn run_is_active(&self, thread_id: &str, run_id: &str) -> bool {
+    pub(super) fn run_is_active(&self, thread_id: &str, run_id: &str) -> bool {
         self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1212,6 +1230,18 @@ impl RunManager {
             "ledgerVersion": 1,
             "metrics": metrics,
         });
+        if replay.interruption.is_none() {
+            if let Some(model) = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(thread_id)
+                .filter(|run| run.run_id == run_id)
+                .and_then(|run| run.review_from_model.as_ref())
+            {
+                message["reviewFromModel"] = json!(model);
+            }
+        }
         if let Some(prompt_content) = replay.prompt_content {
             message["promptContent"] = Value::String(prompt_content);
         }
@@ -1227,7 +1257,7 @@ impl RunManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(run_id)
         {
-            message["workspaceCheckpoint"] = checkpoint.clone();
+            message["workspaceCheckpoint"] = json!(checkpoint);
         }
         // The turn's context replays before its user message on later turns,
         // exactly as sent, so the provider's cached prefix still matches.

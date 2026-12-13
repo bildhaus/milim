@@ -6,7 +6,9 @@ import {
   type MouseEvent,
   type MutableRefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import {
+  getControlRunInspection,
   openExternalUrl,
   wireMessageContent,
   type ArtifactFileStatus,
@@ -60,6 +62,8 @@ import {
   type TurnReviewState,
 } from "./TurnChangesCard";
 import { BatonMenu } from "./HotSwapDialogs";
+import { SheetDialog } from "./SheetDialog";
+import { readRoutingHistory, recordRoutingOutcome, routingRequest, routingTask, type RoutingOutcome } from "../lib/routingHistory";
 import { UserDecisionCard } from "./UserDecisionCard";
 import type { ContextMenuItem } from "./ContextMenu";
 import {
@@ -171,6 +175,7 @@ export type MessageRowActions = {
     action: Exclude<HotSwapAction, "switch">,
     messageIndex: number,
   ) => void;
+  prepareReviewFixes: (model: string, draft: string) => void;
   undoTurnChanges: (messageIndex: number) => Promise<void>;
   reviewTurnChanges: (
     checkpoint: WorkspaceCheckpoint,
@@ -284,6 +289,12 @@ function MessageRowView({
   onEntered,
 }: MessageRowProps) {
   markPerfRender("MessageRow");
+  const [rating, setRating] = useState<{
+    runId: string;
+    model: string;
+    prompt: string;
+    previous?: RoutingOutcome;
+  } | null>(null);
   const [copied, setCopied] = useState(false);
   const showModelAvatar = useUiPreferences((state) => state.avatarStyle === "avatar");
   const linkedWorkerRun = useSessions((state) =>
@@ -366,6 +377,35 @@ function MessageRowView({
       /* clipboard unavailable */
     }
   }
+  const canRate = m.role === "assistant" && m.runId && !m.userDecision && !isApprovalMessage
+    && !busy && m.streamTerminalOutcome !== "interrupted";
+  async function openRating() {
+    if (!m.runId) return;
+    try {
+      const [inspection, history] = await Promise.all([getControlRunInspection(m.runId), readRoutingHistory()]);
+      const request = routingRequest(inspection, activeId);
+      if (!request) {
+        useUiPreferences.getState().pushNotice({ tone: "warning", message: "Rating requires a completed run with its original request." });
+        return;
+      }
+      setRating({
+        ...request,
+        previous: history.find((row) => row.runId === request.runId),
+      });
+    } catch {
+      useUiPreferences.getState().pushNotice({ tone: "error", message: "Could not load this run for rating." });
+    }
+  }
+  async function rateResult(passed: boolean) {
+    if (!rating) return;
+    try {
+      await recordRoutingOutcome({ ...rating, passed, source: "user" });
+      setRating(null);
+      useUiPreferences.getState().pushNotice({ tone: "success", message: "Saved rating for Auto on this desktop." });
+    } catch {
+      useUiPreferences.getState().pushNotice({ tone: "error", message: "Could not save your rating." });
+    }
+  }
   const openMessageContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     if (!actions) return;
     actions.openContextMenu(
@@ -417,6 +457,7 @@ function MessageRowView({
               },
             ]
           : []),
+        ...(canRate ? [{ id: "rate-result", label: "Rate result...", action: openRating }] : []),
         ...(m.role === "user"
           ? [
               {
@@ -532,6 +573,28 @@ function MessageRowView({
         if (entering && m.id) onEntered?.(m.id);
       }}
     >
+      {rating && createPortal(
+        <SheetDialog title="Rate result" className="sheet hot-swap-sheet" testId="rate-result-sheet" onClose={() => setRating(null)}>
+          <div>
+            <h2>Did this result pass your review?</h2>
+            <p className="sheet-sub">
+              Auto uses your rating for <strong>{rating.model}</strong> on similar {routingTask(rating.prompt)} tasks.
+              Ratings stay on this desktop.
+            </p>
+            {rating.previous && (
+              <p className="sheet-sub">
+                {rating.previous.source === "check" ? "Automated check" : "Your last rating"} marked this result as {rating.previous.passed ? "passed" : "failed"}.
+              </p>
+            )}
+          </div>
+          <div className="sheet-actions hot-swap-actions">
+            <button type="button" className="btn-ghost" onClick={() => setRating(null)}>Cancel</button>
+            <button type="button" className="btn-ghost" onClick={() => void rateResult(false)}>Fail</button>
+            <button type="button" className="btn-accent" onClick={() => void rateResult(true)}>Pass</button>
+          </div>
+        </SheetDialog>,
+        document.body,
+      )}
       {showModelAvatar && modelAvatarSeed && (
         <AgentAvatar avatar={modelAvatarSeed} className="message-agent-avatar" />
       )}
@@ -671,6 +734,12 @@ function MessageRowView({
             )}
             {isLastAssistant && !busy && (
               <BatonMenu
+                onRate={canRate ? openRating : undefined}
+                review={m.reviewFromModel && m.content.trim() ? {
+                  model: m.reviewFromModel,
+                  content: m.content,
+                  prepare: (draft) => actions?.prepareReviewFixes(m.reviewFromModel!, draft),
+                } : undefined}
                 retryDisabled={
                   !folderIsEmpty && !m.workspaceCheckpoint && !m.plan
                 }

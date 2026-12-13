@@ -208,6 +208,8 @@ async fn ask_user_ends_the_run_and_one_answer_wins() {
     let decision: UserDecisionV1 =
         serde_json::from_value(requested[0].data["decision"].clone()).unwrap();
     assert_eq!(decision.kind, UserDecisionKindV1::AskUser);
+    let bootstrap = manager.bootstrap(&state).await.unwrap();
+    assert_eq!(bootstrap.pending_decisions.unwrap()[THREAD], decision.kind);
     let assistant = messages(&manager, "assistant").pop().unwrap();
     let content = assistant["content"].as_str().unwrap();
     assert!(content.starts_with("One moment."), "{content}");
@@ -241,6 +243,8 @@ async fn ask_user_ends_the_run_and_one_answer_wins() {
     );
     let answered = run_to_idle(&manager, &state, reply.clone()).await;
     assert_eq!(answered.status, ControlCommandStatusV1::Accepted);
+    let bootstrap = manager.bootstrap(&state).await.unwrap();
+    assert!(bootstrap.pending_decisions.unwrap().is_empty());
     let retried = run_to_idle(&manager, &state, reply).await;
     assert_eq!(
         retried.run_id, answered.run_id,
@@ -362,4 +366,49 @@ async fn approving_a_plan_turns_plan_mode_off_for_the_answering_turn() {
         .last()
         .unwrap()
         .contains(&"exit_plan_mode".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_handoff_is_read_only_for_one_turn_and_keeps_the_original_route() {
+    let (manager, state, backend) = fixture(false);
+    let reviewed = run_to_idle(
+        &manager,
+        &state,
+        send(
+            "review",
+            json!({ "text": "Review changes", "review_from_model": "codex:gpt" }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        messages(&manager, "user")[0]["reviewFromModel"],
+        "codex:gpt"
+    );
+    assert_eq!(
+        messages(&manager, "assistant")[0]["reviewFromModel"],
+        "codex:gpt"
+    );
+    let frozen = |result: ControlCommandResultV1| {
+        let run = manager
+            .store
+            .control_run(result.run_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<AcceptedTurnV1>(&run.request_json)
+            .unwrap()
+            .config
+    };
+    assert!(frozen(reviewed).plan_mode);
+    assert!(!backend.offered()[0].contains(&"exit_plan_mode".to_string()));
+    assert!(!backend.offered()[0].contains(&"ask_user".to_string()));
+
+    let fix = run_to_idle(&manager, &state, send("fix", json!({ "text": "Fix it" }))).await;
+    assert!(!frozen(fix).plan_mode);
+    assert!(messages(&manager, "assistant")[1]
+        .get("reviewFromModel")
+        .is_none());
+    assert!(messages(&manager, "user")[1]
+        .get("reviewFromModel")
+        .is_none());
+    assert!(!backend.offered()[1].contains(&"exit_plan_mode".to_string()));
 }

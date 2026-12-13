@@ -4309,6 +4309,43 @@ impl UserDataStore {
         Ok(())
     }
 
+    /// Read only decision kinds, never transcript bodies. The timeline primary
+    /// key bounds each reverse lookup to the current epoch and its recent tail.
+    /// A decision ends its turn, so ordinary output also ends the search.
+    pub fn control_pending_decision_kinds(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let db = self
+            .read_db()
+            .map_err(|_| Error::Other("user data DB lock poisoned".into()))?;
+        let mut stmt = db
+            .conn()
+            .prepare_cached(
+                "SELECT c.thread_id, (
+                    SELECT CASE WHEN e.item_type = 'user_decision_requested'
+                        THEN CAST(json_extract(e.data_json, '$.decision.kind') AS TEXT) END
+                    FROM user_timeline_events e
+                    WHERE e.thread_id = c.thread_id AND e.epoch = c.epoch
+                      AND e.seq >= c.next_seq - ?1
+                      AND e.item_type IN ('user_decision_requested', 'user_decision_resolved',
+                                          'assistant_delta', 'tool_call')
+                    ORDER BY e.seq DESC LIMIT 1
+                 )
+                 FROM user_thread_control c
+                 WHERE EXISTS (SELECT 1 FROM user_runs r WHERE r.thread_id = c.thread_id)",
+            )
+            .map_err(sqlite)?;
+        let rows = stmt
+            .query_map([limit.clamp(1, 500) as i64], |row| {
+                let Some(kind) = row.get::<_, Option<String>>(1)? else {
+                    return Ok(None);
+                };
+                Ok(Some((row.get(0)?, kind)))
+            })
+            .map_err(sqlite)?;
+        rows.filter_map(|row| row.transpose())
+            .map(|row| row.map_err(sqlite))
+            .collect()
+    }
+
     pub fn control_pending_approvals(&self) -> Result<Vec<ControlApprovalRecord>> {
         let db = self
             .db

@@ -28,7 +28,7 @@ export async function checkpointWorkspaceBeforeTurn({
   useTools: boolean;
   accountRuntimeMayUseTools: boolean;
   setWorkspace: (folder: string) => Promise<unknown>;
-  runWorkspaceGitAction: (action: "checkpoint", options: { message: string }) => Promise<WorkspaceGitActionResult>;
+  runWorkspaceGitAction: (action: "checkpoint", options: { message: string; folder: string }) => Promise<WorkspaceGitActionResult>;
   attachCheckpoint: (sessionId: string, checkpoint: WorkspaceCheckpoint) => void;
   appendStreamEvent: (sessionId: string, part: ChatStreamEventPart) => void;
   now?: () => number;
@@ -37,7 +37,7 @@ export async function checkpointWorkspaceBeforeTurn({
   if (!workspaceFolder || planMode || (!useTools && !accountRuntimeMayUseTools)) return;
   try {
     await setWorkspace(workspaceFolder);
-    const result = await runWorkspaceGitAction("checkpoint", { message: turnId });
+    const result = await runWorkspaceGitAction("checkpoint", { message: turnId, folder: workspaceFolder });
     if (!result.ok || !result.checkpoint) {
       if (!/No working folder/i.test(result.message)) {
         appendStreamEvent(

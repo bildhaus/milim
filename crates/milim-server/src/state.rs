@@ -130,6 +130,7 @@ pub struct AppState {
     /// tools. Set via `POST /workspace` (the GUI's "Folder" chip). When unset,
     /// host tools refuse to run. Shared (not cloned) across handlers + tools.
     pub workspace: Arc<RwLock<Option<PathBuf>>>,
+    pub(crate) code_index: Arc<Mutex<crate::routes::CodeIndex>>,
     /// One-shot user decisions for consequential streamed tool calls.
     pub tool_approvals: Arc<milim_agents::ToolApprovalBroker>,
     pub(crate) account_runtime_tools: Arc<Mutex<HashMap<String, AccountRuntimeToolSession>>>,
@@ -180,6 +181,7 @@ impl AppState {
             google_workspace: None,
             media_library: None,
             workspace: Arc::new(RwLock::new(None)),
+            code_index: Default::default(),
             tool_approvals: Arc::new(milim_agents::ToolApprovalBroker::default()),
             account_runtime_tools: Arc::new(Mutex::new(HashMap::new())),
             claude_approval_tokens: Arc::new(Mutex::new(HashMap::new())),

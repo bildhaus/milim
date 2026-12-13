@@ -21,6 +21,9 @@ function Svg({ size = 16, children, ...rest }: P & { children: ReactNode }) {
   );
 }
 
+export const Bell = (p: P) => (
+  <Svg {...p}><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21a2.4 2.4 0 0 0 4 0" /></Svg>
+);
 export const Lightbulb = (p: P) => (
   <Svg {...p}><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1h6c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z" /></Svg>
 );

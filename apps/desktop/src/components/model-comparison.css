@@ -1,0 +1,43 @@
+.sheet.comparison-sheet {
+  width: min(1080px, 94vw);
+  height: auto;
+  gap: 12px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.comparison-sheet:not(:has(.comparison-grid)) { width: min(540px, 94vw); }
+.comparison-sheet .sheet-sub { margin: 0; max-width: none; }
+.comparison-sheet select, .comparison-sheet pre, .comparison-candidate {
+  border: 1px solid var(--border-primary);
+  border-radius: 7px;
+  color: var(--primary-text);
+  background: var(--bg-primary);
+  padding: 10px;
+  min-width: 0;
+}
+.comparison-sheet select { flex: none; width: 100%; text-overflow: ellipsis; }
+.comparison-sheet pre {
+  margin: 0;
+  flex: none;
+  max-height: 22vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.comparison-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));
+  gap: 10px;
+  align-items: start;
+}
+.comparison-candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  overflow-wrap: anywhere;
+}
+.comparison-candidate span { color: var(--secondary-text); }
+.comparison-candidate pre { white-space: pre; max-height: 35vh; background: var(--bg-secondary); }
+.comparison-actions { display: flex; gap: 6px; flex-wrap: wrap; }

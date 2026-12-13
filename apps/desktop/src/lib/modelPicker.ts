@@ -330,7 +330,7 @@ export function modelDevProfile(
   };
 }
 
-function providerForModel(
+export function providerForModel(
   model: ModelInfo,
   providers: ProviderInfo[],
 ): ProviderInfo | null {

@@ -1,0 +1,33 @@
+.sheet.workflow-sheet {
+  width: min(540px, 94vw);
+  height: auto;
+  gap: 12px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.workflow-sheet fieldset, .workflow-sheet label {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 0;
+  border: none;
+  padding: 0;
+}
+.workflow-sheet .sheet-sub { margin: 0; max-width: none; }
+.workflow-sheet input, .workflow-sheet select, .workflow-sheet textarea {
+  min-width: 0;
+  flex: 1;
+  padding: 9px;
+  resize: vertical;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: 7px;
+  color: var(--primary-text);
+  font: inherit;
+}
+.workflow-actions { display: flex; gap: 8px; align-items: center; }
+.workflow-actions > :last-child { margin-left: auto; }
+.workflow-sheet ol { margin: 0; padding-left: 22px; }
+.workflow-sheet li { padding-block: 6px; white-space: pre-wrap; }

@@ -1112,8 +1112,8 @@ fn grep_ripgrep(rg: &Path, request: &GrepRequest) -> Result<Option<(Findings, bo
                 .filter(|(path, _)| request.type_matches(path))
                 .collect(),
         ),
-        GrepMode::Content => Findings::Content(
-            stdout
+        GrepMode::Content => {
+            let events = stdout
                 .lines()
                 .filter_map(|line| {
                     let event: Value = serde_json::from_str(line).ok()?;
@@ -1131,9 +1131,28 @@ fn grep_ripgrep(rg: &Path, request: &GrepRequest) -> Result<Option<(Findings, bo
                         matched,
                     })
                 })
-                .filter(|hit| request.type_matches(&hit.path))
-                .collect(),
-        ),
+                .filter(|hit| request.type_matches(&hit.path));
+            // Some ripgrep versions emit adjacent matches separately. Match
+            // multiline_ranges so both engines paginate the same blocks.
+            let mut hits: Vec<Hit> = Vec::new();
+            let mut next_line = 0;
+            for hit in events {
+                if request.multiline && hit.matched {
+                    let touching = hit.line == next_line;
+                    next_line = hit.last_line() + 1;
+                    if let Some(last) = hits
+                        .last_mut()
+                        .filter(|last| touching && last.matched && last.path == hit.path)
+                    {
+                        last.text.push('\n');
+                        last.text.push_str(&hit.text);
+                        continue;
+                    }
+                }
+                hits.push(hit);
+            }
+            Findings::Content(hits)
+        }
     };
     Ok(Some((findings, output.truncated)))
 }

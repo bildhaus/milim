@@ -963,6 +963,32 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
+/// Desktop-only checks reuse hook containment, credential filtering and bounded output.
+pub(crate) async fn project_check(
+    command: &str,
+    workspace: &Path,
+) -> std::result::Result<(bool, String), String> {
+    let output = run_hook(
+        command,
+        "TaskCheck",
+        workspace,
+        &Value::Null,
+        Duration::from_secs(600),
+    )
+    .await;
+    match output.exit {
+        HookExit::Code(0) => Ok((true, String::new())),
+        HookExit::Code(126 | 127) => Err(format!("{command} is unavailable")),
+        HookExit::Code(code) => Ok((
+            false,
+            format!("Exit {code}\n{}\n{}", output.stderr, output.stdout),
+        )),
+        HookExit::Signal => Err("Check interrupted".into()),
+        HookExit::Timeout => Err("Check timed out after 10 minutes".into()),
+        HookExit::SpawnFailed(reason) => Err(reason),
+    }
+}
+
 /// Run one hook command with `payload` on stdin, killing its process tree
 /// when it outlives `timeout`.
 async fn run_hook(

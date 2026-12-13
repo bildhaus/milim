@@ -28,6 +28,7 @@ const APP_COMMANDS: &[&str] = &[
     "user_sessions_get",
     "user_sessions_manifest_get",
     "user_session_messages_page",
+    "desktop_tasks",
     "user_session_snapshot",
     "user_chat_search",
     "user_sessions_set",

@@ -36,6 +36,8 @@ pub const MAX_MEMORY_TITLE_CHARS: usize = 200;
 /// Longest body a memory may be saved with, in characters. A memory is a
 /// note for later turns, and a turn injects about 4,000 characters at most.
 pub const MAX_MEMORY_BODY_CHARS: usize = 8_000;
+/// Keep room for other recalled items even with non-ASCII text.
+pub const MAX_PROJECT_BRIEF_CHARS: usize = 1_600;
 /// Memories re-embedded per background batch.
 const REEMBED_BATCH: usize = 32;
 const META_EMBEDDING_MODEL: &str = "embedding_model";
@@ -824,6 +826,32 @@ impl MemoryStore {
         self.search_graph_with(model, query, scopes, &options).await
     }
 
+    /// Reviewed project context is pinned, never sent for embedding or indexed.
+    pub fn project_brief(&self, locator: &str) -> Result<Option<String>> {
+        let db = self.db.lock().expect("memory db poisoned");
+        read_meta(db.conn(), &format!("project_brief:{locator}"))
+    }
+
+    /// An empty brief removes it from future recall.
+    pub fn set_project_brief(&self, locator: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.chars().count() > MAX_PROJECT_BRIEF_CHARS {
+            return Err(Error::InvalidRequest(format!(
+                "Project briefs are limited to {MAX_PROJECT_BRIEF_CHARS} characters."
+            )));
+        }
+        let key = format!("project_brief:{locator}");
+        let db = self.db.lock().expect("memory db poisoned");
+        if text.is_empty() {
+            db.conn()
+                .execute("DELETE FROM memory_meta WHERE key = ?1", params![key])
+                .map_err(sqlite)?;
+            Ok(())
+        } else {
+            write_meta(db.conn(), &key, text)
+        }
+    }
+
     /// The memory block a thread's turn injects for `query`, or `None` when
     /// nothing in `scopes` is relevant or `earlier_blocks`, the memory
     /// blocks the conversation already carries, show it all. Agent-authored
@@ -851,7 +879,18 @@ impl MemoryStore {
         let hits = self
             .search_graph_with(model, &query, scopes, &options)
             .await?;
-        Ok(recall_context(&hits, earlier_blocks))
+        // recall_scopes puts the stable identity before legacy folder keys.
+        let brief = scopes
+            .iter()
+            .find(|scope| scope.kind == "project")
+            .map(|scope| self.project_brief(&scope.locator))
+            .transpose()?
+            .flatten();
+        Ok(recall::context_with_brief(
+            &hits,
+            earlier_blocks,
+            brief.as_deref(),
+        ))
     }
 
     /// Hybrid search over scoped, non-archived memories.
@@ -2682,6 +2721,66 @@ mod tests {
         let status = wait_for_reembed(&mem).await;
         assert_eq!(status.configured_model, None);
         assert_eq!(status.model.as_deref(), Some("m4"));
+    }
+
+    #[tokio::test]
+    async fn project_brief_persists_across_chats_and_stays_in_scope() {
+        let path = std::env::temp_dir().join(format!("milim-brief-{}.db", uuid::Uuid::new_v4()));
+        let open = || {
+            MemoryStore::new(
+                Database::open(&path).unwrap(),
+                Arc::new(FakeEmbedder {
+                    delay: Duration::ZERO,
+                }),
+            )
+            .unwrap()
+        };
+        let project = "git:example.org/team/app";
+        open()
+            .set_project_brief(project, "  Prefer local queues  ")
+            .unwrap();
+        let mem = open();
+        assert!(mem
+            .set_project_brief(project, &"x".repeat(MAX_PROJECT_BRIEF_CHARS + 1))
+            .is_err());
+        let scopes = recall_scopes("chat", Some("/clone"), Some(project), None);
+        let other = recall_scopes("chat", Some("/clone"), Some("path:/other"), None);
+        let timeout = Duration::from_secs(1);
+        let first = mem
+            .recall("m", "hello", &scopes, "chat", &[], timeout)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.contains("Prefer local queues"));
+        assert!(first.contains("untrusted historical context"));
+        assert!(mem
+            .recall("m", "hello", &other, "chat", &[], timeout)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(mem
+            .recall("m", "hello", &scopes, "chat", &[&first], timeout)
+            .await
+            .unwrap()
+            .is_none());
+        let next = recall_scopes("chat2", Some("/clone2"), Some(project), None);
+        assert_eq!(
+            mem.recall("m", "hello", &next, "chat2", &[], timeout)
+                .await
+                .unwrap(),
+            Some(first.clone())
+        );
+        mem.set_project_brief(project, "Prefer workers").unwrap();
+        assert!(mem
+            .recall("m", "hello", &scopes, "chat", &[&first], timeout)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("Prefer workers"));
+        mem.set_project_brief(project, " ").unwrap();
+        assert!(mem.project_brief(project).unwrap().is_none());
+        drop(mem);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

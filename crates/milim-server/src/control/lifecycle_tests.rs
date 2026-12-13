@@ -337,6 +337,7 @@ async fn panicking_run_task_fails_the_run_and_releases_its_thread() {
         THREAD.into(),
         ActiveRun {
             run_id: "run-panic".into(),
+            review_from_model: None,
             steering: false,
             stop: watch::channel(false).0,
         },

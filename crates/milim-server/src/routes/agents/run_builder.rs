@@ -14,6 +14,8 @@ pub(super) enum NativeRunKind {
     /// messages carry this turn's context (the managed preview runtime,
     /// linked-thread mail), not standing instructions.
     Control,
+    /// A control turn using Plan mode's tool restrictions to review another model.
+    Review,
     /// `POST /agents/run` and `POST /agents/{id}/run`. The caller composes
     /// the messages, and its leading system messages are its own
     /// instructions.
@@ -105,7 +107,7 @@ pub(super) fn build_native_run(
     // A control run's history can open with system notes of its own (a
     // compaction checkpoint, earlier turns' context), which stay in place.
     let caller_instructions: Vec<ChatMessage> = match kind {
-        NativeRunKind::Control => Vec::new(),
+        NativeRunKind::Control | NativeRunKind::Review => Vec::new(),
         NativeRunKind::Http => {
             let leading = messages
                 .iter()
@@ -192,8 +194,13 @@ pub(super) fn build_native_run(
     if !tools.is_empty() {
         prompt.push(system(crate::agent_prompt::base_system_prompt(
             &tools,
-            policy.plan_mode,
+            policy.plan_mode && kind != NativeRunKind::Review,
         )));
+    }
+    if kind == NativeRunKind::Review {
+        prompt.push(system(
+            "This is a read-only review. Report concrete findings as numbered items with file and line references. If there are no findings, say so.".into(),
+        ));
     }
     let files = crate::workspace_context::resolve(workspace);
     prompt.extend(crate::workspace_context::instruction_block(&files, &instructions).map(system));

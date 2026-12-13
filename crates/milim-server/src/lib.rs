@@ -258,6 +258,11 @@ pub fn build_router_with_host_policy(state: AppState, host_policy: HostPolicy) -
         )
         .route("/workspace/git", get(routes::workspace_git_status))
         .route("/workspace/context", get(routes::workspace_context))
+        .route("/workspace/code-search", post(routes::code_search))
+        .route(
+            "/workspace/project-brief",
+            get(routes::project_brief_get).post(routes::project_brief_set),
+        )
         .route("/workspace/git/action", post(routes::workspace_git_action))
         // User and project slash commands (Markdown prompt templates)
         .route("/commands", get(routes::custom_commands_list))

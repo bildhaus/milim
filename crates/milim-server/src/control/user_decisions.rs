@@ -19,7 +19,7 @@ use super::RunManager;
 /// Timeline items read back to find a thread's pending decision. Only the
 /// deciding run's closing items and thread setting changes follow it, so a
 /// pending decision is always well inside this window.
-const PENDING_DECISION_SCAN: usize = 200;
+pub(super) const PENDING_DECISION_SCAN: usize = 200;
 
 pub(super) struct PendingUserDecision {
     pub(super) decision: UserDecisionV1,

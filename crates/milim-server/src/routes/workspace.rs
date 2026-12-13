@@ -3,7 +3,10 @@ use super::*;
 mod checkpoint;
 mod staging;
 
-pub(crate) use checkpoint::{turn_workspace_checkpoint, workspace_git_checkpoint_action};
+pub(crate) use checkpoint::{
+    complete_turn_checkpoint, turn_workspace_checkpoint, workspace_git_checkpoint_action,
+    TurnCheckpoint,
+};
 use checkpoint::{valid_milim_checkpoint, workspace_git_restore_checkpoint_action};
 
 // ----- Workspace (host working folder for filesystem/shell tools) -----
@@ -122,7 +125,7 @@ pub(crate) struct WorkspaceGitActionResponse {
     stdout: String,
     stderr: String,
     exit_code: Option<i32>,
-    message: String,
+    pub(crate) message: String,
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) checkpoint: Option<String>,
@@ -353,8 +356,11 @@ pub(crate) async fn workspace_git_action(
             | "checkout_branch"
             | "create_branch"
             | "checkpoint"
+            | "complete_turn"
+            | "undo_turn"
             | "restore_checkpoint"
             | "create_retry_worktree"
+            | "review_retry_worktree"
             | "apply_retry_worktree"
             | "remove_retry_worktree"
             | "create_thread_worktree"
@@ -375,7 +381,17 @@ pub(crate) async fn workspace_git_action(
     }
 
     let active_folder = st.workspace.read().ok().and_then(|g| g.clone());
-    let folder = if action.starts_with("pr_") {
+    let folder = if action.starts_with("pr_")
+        || matches!(
+            action.as_str(),
+            "checkpoint"
+                | "complete_turn"
+                | "undo_turn"
+                | "create_retry_worktree"
+                | "review_retry_worktree"
+                | "apply_retry_worktree"
+                | "remove_retry_worktree"
+        ) {
         req.folder
             .as_deref()
             .map(str::trim)
@@ -389,7 +405,7 @@ pub(crate) async fn workspace_git_action(
             .is_some_and(|value| !value.trim().is_empty())
         {
             return Err(ApiError(Error::InvalidRequest(
-                "folder override is only supported for pull request actions".to_string(),
+                "folder override is not supported for this action".to_string(),
             )));
         }
         active_folder
@@ -894,18 +910,29 @@ fn workspace_git_action_blocking(
     if action == "checkpoint" {
         return workspace_git_checkpoint_action(&root, &status, message);
     }
+    if action == "complete_turn" {
+        return complete_turn_checkpoint(&root, checkpoint);
+    }
+    if action == "undo_turn" {
+        return checkpoint::undo_turn(&root, checkpoint);
+    }
     if action == "restore_checkpoint" {
         return workspace_git_restore_checkpoint_action(&root, checkpoint);
     }
     if action == "create_retry_worktree" {
         return workspace_git_create_retry_worktree_action(&root, checkpoint, &hot_swap_root);
     }
-    if action == "apply_retry_worktree" {
-        return workspace_git_apply_retry_worktree_action(
+    if matches!(
+        action.as_str(),
+        "review_retry_worktree" | "apply_retry_worktree"
+    ) {
+        return retry_worktree_changes(
+            &action,
             &root,
             checkpoint,
             worktree,
             &hot_swap_root,
+            diff_base,
         );
     }
     if action == "remove_retry_worktree" {
@@ -1264,6 +1291,7 @@ fn workspace_git_commit_action(
 }
 
 fn retry_worktree_path(
+    repo: &FsPath,
     worktree: Option<String>,
     hot_swap_root: &FsPath,
 ) -> Result<PathBuf, String> {
@@ -1272,11 +1300,20 @@ fn retry_worktree_path(
         .map_err(|e| format!("Hot Swap runtime is unavailable: {e}"))?;
     let path = std::fs::canonicalize(&requested)
         .map_err(|e| format!("Retry worktree is unavailable: {e}"))?;
-    if path.starts_with(&root) {
-        Ok(path)
-    } else {
-        Err("Retry worktree must be inside milim's runtime directory.".to_string())
+    if path.parent() != Some(root.as_path())
+        || !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("retry-"))
+        || !path.join(".git").is_file()
+    {
+        return Err("Select an isolated milim retry worktree.".into());
     }
+    if std::fs::canonicalize(repo).ok().as_ref() == Some(&path)
+        || !git_common_dir(repo).is_some_and(|dir| Some(dir) == git_common_dir(&path))
+    {
+        return Err("Retry worktree does not belong to the selected repository.".into());
+    }
+    Ok(path)
 }
 
 fn git_common_dir(root: &FsPath) -> Option<PathBuf> {
@@ -1358,73 +1395,104 @@ pub(crate) fn workspace_git_apply_retry_worktree_action(
     worktree: Option<String>,
     hot_swap_root: &FsPath,
 ) -> WorkspaceGitActionResponse {
-    let Some(checkpoint) = valid_milim_checkpoint(checkpoint) else {
-        return workspace_git_action_message(
-            "apply_retry_worktree",
-            "git rev-parse --verify <checkpoint>",
-            false,
-            "A milim workspace checkpoint is required.",
-        );
-    };
-    if let Err(e) = std::fs::create_dir_all(hot_swap_root) {
-        return workspace_git_action_message("apply_retry_worktree", "", false, &e.to_string());
-    }
-    let worktree = match retry_worktree_path(worktree, hot_swap_root) {
-        Ok(value) => value,
-        Err(message) => {
-            return workspace_git_action_message("apply_retry_worktree", "", false, &message)
-        }
-    };
-    if git_common_dir(root) != git_common_dir(&worktree) {
-        return workspace_git_action_message(
-            "apply_retry_worktree",
-            "",
-            false,
-            "Retry worktree does not belong to the selected repository.",
-        );
-    }
+    retry_worktree_changes(
+        "apply_retry_worktree",
+        root,
+        checkpoint,
+        worktree,
+        hot_swap_root,
+        None,
+    )
+}
 
-    let retry_status = workspace_git_status_blocking(Some(worktree.clone()));
-    let retry_checkpoint = workspace_git_checkpoint_action(
-        &worktree,
-        &retry_status,
-        Some("hot-swap-retry-result".to_string()),
+fn retry_worktree_changes(
+    action: &str,
+    root: &FsPath,
+    checkpoint: Option<String>,
+    worktree: Option<String>,
+    hot_swap_root: &FsPath,
+    reviewed: Option<String>,
+) -> WorkspaceGitActionResponse {
+    let failure = |message: &str| workspace_git_action_message(action, "", false, message);
+    let resolve = |reference| {
+        let reference = valid_milim_checkpoint(reference)?;
+        git_text(root, &["show-ref", "--verify", "--hash", &reference])
+    };
+    let Some(checkpoint) = resolve(checkpoint) else {
+        return failure("A milim workspace checkpoint is required.");
+    };
+    let worktree = match retry_worktree_path(root, worktree, hot_swap_root) {
+        Ok(value) => value,
+        Err(message) => return failure(&message),
+    };
+    let review = action == "review_retry_worktree";
+    // Bind the review to this candidate and this base, even when two
+    // worktrees happen to have identical contents.
+    let label = format!(
+        "retry review {checkpoint} {}",
+        worktree.file_name().unwrap().to_string_lossy()
     );
-    let Some(retry_ref) = retry_checkpoint.checkpoint else {
-        return workspace_git_action_message(
-            "apply_retry_worktree",
-            "",
-            false,
-            &retry_checkpoint.message,
+    let retry_ref = if !review && reviewed.is_some() {
+        let Some(oid) = resolve(reviewed) else {
+            return failure("The reviewed snapshot is unavailable. Review the changes again.");
+        };
+        let metadata = git_text(root, &["show", "-s", "--format=%T%n%s", &oid]);
+        let Some((tree, subject)) = metadata.as_deref().and_then(|text| text.split_once('\n'))
+        else {
+            return failure("Could not read the reviewed snapshot.");
+        };
+        if subject != format!("milim workspace checkpoint: {label}")
+            || !checkpoint::matches_reviewed_tree(&worktree, tree)
+        {
+            return failure("The candidate or its base changed. Review the changes again.");
+        }
+        oid
+    } else {
+        let retry_status = workspace_git_status_blocking(Some(worktree.clone()));
+        let snapshot = workspace_git_checkpoint_action(
+            &worktree,
+            &retry_status,
+            Some(if review {
+                label
+            } else {
+                "hot-swap-retry-result".into()
+            }),
         );
+        let Some(reference) = snapshot.checkpoint else {
+            return failure(&snapshot.message);
+        };
+        reference
     };
 
     let diff_args = [
         "diff",
-        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        if review { "--patch" } else { "--binary" },
         checkpoint.as_str(),
         retry_ref.as_str(),
         "--",
     ];
-    let diff = match git_output(&worktree, &diff_args) {
+    let diff = match git_output(root, &diff_args) {
         Ok(output) if output.status.success() => output.stdout,
-        Ok(output) => {
-            return workspace_git_action_message(
-                "apply_retry_worktree",
-                &git_command_text(&diff_args),
-                false,
-                &output_error_text(&output),
-            )
-        }
-        Err(e) => {
-            return workspace_git_action_message(
-                "apply_retry_worktree",
-                &git_command_text(&diff_args),
-                false,
-                &e,
-            )
-        }
+        Ok(output) => return failure(&output_error_text(&output)),
+        Err(e) => return failure(&e),
     };
+    if review {
+        let mut response = workspace_git_action_message(
+            action,
+            &git_command_text(&diff_args),
+            true,
+            "Diff ready.",
+        );
+        response.stdout = String::from_utf8_lossy(&diff).into_owned();
+        response.checkpoint = Some(retry_ref);
+        return response;
+    }
     if diff.is_empty() {
         return workspace_git_action_message(
             "apply_retry_worktree",
@@ -1449,20 +1517,9 @@ pub(crate) fn workspace_git_apply_retry_worktree_action(
     .filter(|line| !line.is_empty())
     .map(str::to_string)
     .collect::<Vec<_>>();
-    let patch_path = hot_swap_root.join(format!("{}.patch", gen_id("apply")));
-    if let Err(e) = std::fs::write(&patch_path, &diff) {
-        return workspace_git_action_message(
-            "apply_retry_worktree",
-            "",
-            false,
-            &format!("Failed to prepare retry patch: {e}"),
-        );
-    }
-    let patch_text = patch_path.to_string_lossy().to_string();
-    let check_args = ["apply", "--check", "--binary", patch_text.as_str()];
-    let check = git_output(root, &check_args);
+    let check_args = ["apply", "--check", "--binary", "-"];
+    let check = staging::git_output_with_stdin(root, &check_args, &[], &diff);
     if !matches!(&check, Ok(output) if output.status.success()) {
-        let _ = std::fs::remove_file(&patch_path);
         let detail = match check {
             Ok(output) => output_error_text(&output),
             Err(e) => e,
@@ -1484,43 +1541,16 @@ pub(crate) fn workspace_git_apply_retry_worktree_action(
         Some("before-hot-swap-apply".to_string()),
     );
     let Some(undo_ref) = undo.checkpoint else {
-        let _ = std::fs::remove_file(&patch_path);
-        return workspace_git_action_message("apply_retry_worktree", "", false, &undo.message);
+        return failure(&undo.message);
     };
-    let apply_args = ["apply", "--binary", patch_text.as_str()];
-    let output = match git_output(root, &apply_args) {
-        Ok(output) => output,
-        Err(e) => {
-            let _ = std::fs::remove_file(&patch_path);
-            return workspace_git_action_message(
-                "apply_retry_worktree",
-                &git_command_text(&apply_args),
-                false,
-                &e,
-            );
-        }
+    let output = match checkpoint::apply_snapshot_patch(root, &undo_ref, &diff) {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => return failure(&output_error_text(&output)),
+        Err(error) => return failure(&error),
     };
-    let _ = std::fs::remove_file(&patch_path);
-    if !output.status.success() {
-        let restored = workspace_git_restore_checkpoint_action(root, Some(undo_ref));
-        return workspace_git_action_message(
-            "apply_retry_worktree",
-            &git_command_text(&apply_args),
-            false,
-            &format!(
-                "Retry apply failed and the original workspace was {}: {}",
-                if restored.ok {
-                    "restored"
-                } else {
-                    "not restored"
-                },
-                output_error_text(&output)
-            ),
-        );
-    }
     let mut response = workspace_git_combined_response(
-        "apply_retry_worktree",
-        &git_command_text(&apply_args),
+        action,
+        "git apply --index",
         true,
         String::from_utf8_lossy(&output.stdout).to_string(),
         String::from_utf8_lossy(&output.stderr).to_string(),
@@ -1538,23 +1568,12 @@ fn workspace_git_remove_retry_worktree_action(
     worktree: Option<String>,
     hot_swap_root: &FsPath,
 ) -> WorkspaceGitActionResponse {
-    if let Err(e) = std::fs::create_dir_all(hot_swap_root) {
-        return workspace_git_action_message("remove_retry_worktree", "", false, &e.to_string());
-    }
-    let worktree = match retry_worktree_path(worktree, hot_swap_root) {
+    let worktree = match retry_worktree_path(root, worktree, hot_swap_root) {
         Ok(value) => value,
         Err(message) => {
             return workspace_git_action_message("remove_retry_worktree", "", false, &message)
         }
     };
-    if git_common_dir(root) != git_common_dir(&worktree) {
-        return workspace_git_action_message(
-            "remove_retry_worktree",
-            "",
-            false,
-            "Retry worktree does not belong to the selected repository.",
-        );
-    }
     let worktree_text = worktree.to_string_lossy().to_string();
     let args = ["worktree", "remove", "--force", worktree_text.as_str()];
     let output = match git_output(root, &args) {
@@ -2529,8 +2548,6 @@ fn workspace_git_diff_action(
     scope: &str,
     base: Option<&str>,
 ) -> WorkspaceGitActionResponse {
-    let mut temp_index = None;
-    let mut index_env = Vec::new();
     let args: Vec<String> = match scope {
         "all" if has_head => ["diff", "--no-ext-diff", "--patch", "HEAD", "--"]
             .into_iter()
@@ -2545,73 +2562,47 @@ fn workspace_git_diff_action(
             .map(str::to_string)
             .collect(),
         "last_turn" => {
-            let checkpoint =
-                if let Some(candidate) = base.map(str::trim).filter(|value| !value.is_empty()) {
-                    if !candidate.starts_with("refs/milim/checkpoints/")
-                        || git_text(root, &["show-ref", "--verify", candidate]).is_none()
-                    {
+            let end = match base.map(str::trim).filter(|value| !value.is_empty()) {
+                Some(candidate) => {
+                    let Some(start) = valid_milim_checkpoint(Some(candidate.into()))
+                        .filter(|start| git_text(root, &["show-ref", "--verify", start]).is_some())
+                    else {
                         return workspace_git_action_message(
                             action,
-                            "git diff <last-turn-checkpoint> --",
+                            "git diff",
                             false,
                             "Select a valid milim turn checkpoint.",
                         );
-                    }
-                    candidate.to_string()
-                } else {
-                    let Some(checkpoint) = git_text(
-                        root,
-                        &[
-                            "for-each-ref",
-                            "--sort=-refname",
-                            "--sort=-creatordate",
-                            "--count=1",
-                            "--format=%(refname)",
-                            "refs/milim/checkpoints/",
-                        ],
-                    ) else {
-                        return workspace_git_action_message(
-                            action,
-                            "git diff <last-turn-checkpoint> --",
-                            false,
-                            "No turn checkpoint is available.",
-                        );
                     };
-                    checkpoint
-                };
-            let Some(index_path) = git_text(root, &["rev-parse", "--git-path", "index"]) else {
+                    Some(checkpoint::turn_end_ref(&start))
+                }
+                None => git_text(
+                    root,
+                    &[
+                        "for-each-ref",
+                        "--sort=-creatordate",
+                        "--count=1",
+                        "--format=%(refname)",
+                        checkpoint::TURN_END_PREFIX,
+                    ],
+                ),
+            };
+            let Some(end) =
+                end.and_then(|name| git_text(root, &["show-ref", "--verify", "--hash", &name]))
+            else {
                 return workspace_git_action_message(
                     action,
-                    "git rev-parse --git-path index",
+                    "git diff",
                     false,
-                    "Failed to locate the Git index.",
+                    "No completed snapshot for this turn. Open Git to inspect current files.",
                 );
             };
-            let index_path = PathBuf::from(index_path);
-            let index_path = if index_path.is_absolute() {
-                index_path
-            } else {
-                root.join(index_path)
-            };
-            let path = index_path.with_file_name(format!("milim-{}.index", gen_id("diff")));
-            index_env.push(("GIT_INDEX_FILE", path.to_string_lossy().to_string()));
-            let read_tree =
-                git_output_with_env(root, &["read-tree", checkpoint.as_str()], &index_env);
-            if !matches!(read_tree, Ok(ref output) if output.status.success()) {
-                let _ = std::fs::remove_file(&path);
-                return workspace_git_action_message(
-                    action,
-                    "git read-tree <last-turn-checkpoint>",
-                    false,
-                    "Failed to read the last turn checkpoint.",
-                );
-            }
-            temp_index = Some(path);
             vec![
                 "diff".into(),
                 "--no-ext-diff".into(),
                 "--patch".into(),
-                checkpoint,
+                format!("{end}^"),
+                end,
                 "--".into(),
             ]
         }
@@ -2682,31 +2673,14 @@ fn workspace_git_diff_action(
     };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = format!("git {}", args.join(" "));
-    let output = match if index_env.is_empty() {
-        git_output(root, &arg_refs)
-    } else {
-        git_output_with_env(root, &arg_refs, &index_env)
-    } {
+    let output = match git_output(root, &arg_refs) {
         Ok(output) => output,
-        Err(e) => {
-            if let Some(path) = temp_index.as_ref() {
-                let _ = std::fs::remove_file(path);
-            }
-            return workspace_git_action_message(action, &command, false, &e);
-        }
+        Err(e) => return workspace_git_action_message(action, &command, false, &e),
     };
-    if let Some(path) = temp_index.as_ref() {
-        let _ = std::fs::remove_file(path);
-    }
 
     let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    if output.status.success() && matches!(scope, "all" | "unstaged" | "last_turn") {
-        let excluded = if scope == "last_turn" {
-            base_paths_from_diff_args(root, &args)
-        } else {
-            HashSet::new()
-        };
-        stdout.push_str(&untracked_git_diff(root, &excluded));
+    if output.status.success() && matches!(scope, "all" | "unstaged") {
+        stdout.push_str(&untracked_git_diff(root));
     }
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let ok = output.status.success();
@@ -2739,22 +2713,7 @@ fn workspace_git_diff_action(
     }
 }
 
-fn base_paths_from_diff_args(root: &FsPath, args: &[String]) -> HashSet<String> {
-    let Some(base) = args.get(3) else {
-        return HashSet::new();
-    };
-    let Ok(output) = git_output(root, &["ls-tree", "-r", "--name-only", "-z", base]) else {
-        return HashSet::new();
-    };
-    output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).replace('\\', "/"))
-        .collect()
-}
-
-fn untracked_git_diff(root: &FsPath, excluded: &HashSet<String>) -> String {
+fn untracked_git_diff(root: &FsPath) -> String {
     let Ok(output) = git_output(root, &["ls-files", "--others", "--exclude-standard", "-z"]) else {
         return String::new();
     };
@@ -2769,9 +2728,6 @@ fn untracked_git_diff(root: &FsPath, excluded: &HashSet<String>) -> String {
         .filter(|item| !item.is_empty())
     {
         let path = String::from_utf8_lossy(raw).replace('\\', "/");
-        if excluded.contains(&path) {
-            continue;
-        }
         let Some(file_patch) = untracked_file_patch(root, &path) else {
             continue;
         };
