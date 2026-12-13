@@ -1,4 +1,46 @@
 {
+  "0.2.79": {
+    "version": "0.2.79",
+    "summary": "milim 0.2.79 lets you compare model results, queue work across projects, and reuse the best parts of past chats.",
+    "items": [
+      {
+        "id": "compare-and-review",
+        "eyebrow": "Models",
+        "title": "Compare changes before you apply them",
+        "description": "Run the same draft with two or three models in separate Git worktrees, then review the diffs and apply one result.",
+        "details": [
+          "Choose Compare models in the model picker, or let Auto use your ratings and local check results to suggest a model.",
+          "Ask another model for a read-only review or undo a turn’s changes while keeping later edits that don’t conflict."
+        ],
+        "accent": "var(--accent)",
+        "icon": "git-pull-request"
+      },
+      {
+        "id": "tasks-and-attention",
+        "eyebrow": "Background tasks",
+        "title": "See what needs your attention",
+        "description": "Open the Attention bell to find approvals and questions across projects.",
+        "details": [
+          "Use /tasks to prioritize work and run up to four tasks at once across separate projects.",
+          "Optionally run a local check and allow up to two repair attempts if it fails."
+        ],
+        "accent": "var(--accent)",
+        "icon": "plug"
+      },
+      {
+        "id": "project-context-and-workflows",
+        "eyebrow": "Projects",
+        "title": "Reuse what worked in a chat",
+        "description": "Turn prompts from a chat into a workflow with named inputs and preview each step before running it.",
+        "details": [
+          "Open /workflow to save or run a sequence of prompts.",
+          "Save a project brief for future chats or use Search code to add selected local excerpts to your draft."
+        ],
+        "accent": "var(--accent)",
+        "icon": "file-text"
+      }
+    ]
+  },
   "0.2.78": {
     "version": "0.2.78",
     "summary": "milim 0.2.78 tightens what the agent can touch without asking, keeps compacted chats compact on the next turn, recalls memories on every client, and makes runs, providers, and the phone connection more reliable.",

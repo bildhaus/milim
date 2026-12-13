@@ -142,6 +142,7 @@ import {
   type ThreadSettingsPatch,
 } from "../sessions/store";
 import { consumeComposerDraft } from "../lib/composerDraft";
+import { runWorkflow } from "../lib/workflows";
 import { branchBoundary, branchCanonicalSession, canonicalMessageIndex, completeSessionForExport } from "../lib/threadHistory";
 import {
   artifactPreviewAutoOpenKey,
@@ -295,6 +296,7 @@ import {
 } from "../lib/previewRuntimeKeys";
 import { listenForPreviewOpenUrl } from "../lib/previewWebview";
 import { statusPart } from "../lib/turnEvents";
+import { controlAttention, useControlAttention } from "../lib/attention";
 import { userDecisionAnswer } from "../lib/userDecisions";
 import {
   accountRuntimeNotReadyForTurn,
@@ -414,7 +416,7 @@ import {
 import { SheetDialog } from "./SheetDialog";
 import { PanelErrorBoundary } from "./ErrorBoundary";
 import { WorkspaceLauncherButton } from "./WorkspaceLauncher";
-import { BatonTargetSheet, HotSwapPreflightSheet } from "./HotSwapDialogs";
+import { AutoRouteSheet, BatonTargetSheet, HotSwapPreflightSheet } from "./HotSwapDialogs";
 import {
   MessageRow,
   WorkerRunEvent,
@@ -439,7 +441,11 @@ import { useApprovalAllowances } from "./chat/useApprovalAllowances";
 import { useRetryCountdown } from "./chat/useRetryCountdown";
 import { errorNotice, type ProviderErrorInfo } from "../lib/providerErrors.js";
 import type { ProvidersTarget } from "../lib/providerConnections";
+const TaskSheet = lazy(() => import("./TaskSheet"));
+const CodeSearch = lazy(() => import("./CodeSearch"));
 
+const WorkflowSheet = lazy(() => import("./WorkflowSheet"));
+const ModelComparison = lazy(() => import("./ModelComparison"));
 const ProvidersManager = lazy(() =>
   import("./ProvidersManager").then((mod) => ({
     default: mod.ProvidersManager,
@@ -766,7 +772,7 @@ const COLLAPSED_SIDEBAR_WIDTH = 48;
 const HOT_SWAP_CONTINUE_PROMPT =
   "Continue from the current workspace and thread state. Inspect what is already complete, then finish the active task.";
 const HOT_SWAP_REVIEW_PROMPT =
-  "Review the previous model's response and the current workspace changes for correctness, regressions, and missing verification. Do not edit files; report findings first.";
+  "Review the previous model's response and the current workspace changes for correctness, regressions, and missing verification. Do not edit files. Report each finding as a separate numbered item with its file and line. If there are no findings, say so.";
 
 type BatonRequest = {
   action: Exclude<HotSwapAction, "switch">;
@@ -778,7 +784,7 @@ type HotSwapPreflightRequest = {
   messageIndex?: number;
   target: ModelInfo;
   assessment: HotSwapAssessment;
-  selection: ModelPickerSelection;
+  fixDraft?: string;
 };
 const APP_SESSION_ID = crypto.randomUUID();
 
@@ -1583,8 +1589,20 @@ export function ChatView({
   const [goalComposerSessions, setGoalComposerSessions] = useState<
     Record<string, boolean>
   >({});
+  const [taskDraft, setTaskDraft] = useState<{ thread: string; text: string } | null>(null);
+  useEffect(() => {
+    const open = () => setTaskDraft({ thread: activeId, text: "" });
+    window.addEventListener("milim:tasks", open);
+    return () => window.removeEventListener("milim:tasks", open);
+  }, [activeId]);
+  const [codeSearchId, setCodeSearchId] = useState<string | null>(null);
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [batonRequest, setBatonRequest] = useState<BatonRequest | null>(null);
+  const [workflowId, setWorkflowId] = useState<string | null>(null);
+  const [workflowProgress, setWorkflowProgress] = useState<{ id: string; step: number; total: number } | null>(null);
+  const workflowRef = useRef<AbortController | null>(null);
+  const [comparisonId, setComparisonId] = useState<string | null>(null);
+  const [autoRouteOpen, setAutoRouteOpen] = useState(false);
   const [hotSwapPreflight, setHotSwapPreflight] =
     useState<HotSwapPreflightRequest | null>(null);
   const [queueInterrupts, setQueueInterrupts] = useState<
@@ -1769,6 +1787,9 @@ export function ChatView({
   const activeBrowserSession = useSessions(
     (s) => s.sessions.find((x) => x.id === s.activeId)?.browserSession,
   );
+  const activeHotSwap = useSessions(
+    (s) => s.sessions.find((x) => x.id === s.activeId)?.pendingHotSwap,
+  );
   const activeRetryWorkspace = useSessions(
     (s) => s.sessions.find((x) => x.id === s.activeId)?.retryWorkspace,
   );
@@ -1949,6 +1970,9 @@ export function ChatView({
     accountProfiles,
     goal,
   } = threadSettings;
+  const pendingReview = activeHotSwap?.action === "review" && activeHotSwap.toModel === model
+    ? activeHotSwap
+    : undefined;
   const visibleApprovalPrompts = useMemo(
     () => toolApprovalPrompts(pendingApprovals, toolApproval),
     [pendingApprovals, toolApproval],
@@ -2656,6 +2680,9 @@ export function ChatView({
   useEffect(() => {
     if (currentThreadIdRef.current === activeId) return;
     currentThreadIdRef.current = activeId;
+    setAutoRouteOpen(false);
+    setBatonRequest(null);
+    setHotSwapPreflight(null);
     recentThreadIdsRef.current = rememberRecentThread(
       recentThreadIdsRef.current,
       activeId,
@@ -2811,6 +2838,11 @@ export function ChatView({
     }
     scrollToChatBottom();
   }
+
+  useEffect(() => {
+    window.addEventListener("milim:show-attention", jumpToLatest);
+    return () => window.removeEventListener("milim:show-attention", jumpToLatest);
+  }, [activeId, messageWindowStart, maximumMessageWindowStart]);
 
   function isLiveChildThread(thread: ChildThreadInfo): boolean {
     return thread.status === "queued" || thread.status === "running";
@@ -3153,6 +3185,7 @@ export function ChatView({
         const bootstrap = await getControlBootstrap();
         if (disposed) return;
         useSessions.getState().upsertScheduledControlThreads(bootstrap.threads);
+        useControlAttention.setState(controlAttention(bootstrap));
         setCanonicalQueuedTurns(bootstrap.queued_turns);
         setCanonicalPendingInputs(bootstrap.pending_inputs);
         const controlThread = bootstrap.threads.find(
@@ -3248,8 +3281,24 @@ export function ChatView({
         ownedRunId = run.id;
         socketController?.abort();
         socketController = null;
+        // An attached run owns the sync loop until it ends. Keep other
+        // threads' decisions current on the same visible polling cadence.
+        let lastOverviewAt = Date.now();
+        let overviewPending = false;
         await pollControlRun(activeId, run.id, controller.signal, (items) => {
           if (disposed) return;
+          if (!overviewPending && document.visibilityState !== "hidden" && Date.now() - lastOverviewAt >= 1_500) {
+            overviewPending = true;
+            lastOverviewAt = Date.now();
+            void getControlBootstrap().then((latest) => {
+              if (disposed || !controller) return;
+              useSessions.getState().upsertScheduledControlThreads(latest.threads);
+              useControlAttention.setState(controlAttention(latest));
+              setCanonicalQueuedTurns(latest.queued_turns);
+            }).catch(() => {
+              // The next visible poll retries without interrupting the run.
+            }).finally(() => { overviewPending = false; });
+          }
           syncCanonicalNativeSession(activeId, run.adapter, run.id, items);
           const projected = projectControlRunMessages(items, run.id);
           if (!projected.length) return;
@@ -4698,8 +4747,9 @@ export function ChatView({
     action: HotSwapAction,
     messageIndex?: number,
     nativeSessionMode?: NativeSessionMode,
-    _selection: ModelPickerSelection = { model: target.id },
+    fixDraft?: string,
   ) {
+    // The route includes the runtime prefix that native usage metrics omit.
     const fromModel = model;
     const kind = target.id.startsWith("codex:")
       ? "codex"
@@ -4736,7 +4786,8 @@ export function ChatView({
       void prepareRetryWithModel(target.id, messageIndex);
       return;
     }
-    void writeCanonicalThreadModel(activeId, target.id)
+    setBatonRequest(null);
+    return writeCanonicalThreadModel(activeId, target.id)
       .then(() => {
         updateThreadSettings(activeId, { model: target.id });
         if (action === "continue" || action === "review") {
@@ -4749,8 +4800,13 @@ export function ChatView({
               messageIndex == null ? undefined : messages[messageIndex]?.id,
             createdAt: Date.now(),
           });
-          setInput(action === "continue" ? HOT_SWAP_CONTINUE_PROMPT : HOT_SWAP_REVIEW_PROMPT);
-          focusComposer();
+        }
+        const draft = fixDraft ?? (action === "review"
+          ? HOT_SWAP_REVIEW_PROMPT
+          : action === "continue" ? HOT_SWAP_CONTINUE_PROMPT : undefined);
+        if (draft) {
+          setInput((current) => current ? `${draft}\n\n${current}` : draft);
+          if (useSessions.getState().activeId === activeId) focusComposer();
         }
       })
       .catch((error) =>
@@ -4759,13 +4815,13 @@ export function ChatView({
           message: `milim could not save this model selection: ${error instanceof Error ? error.message : String(error)}`,
         }),
       );
-    setBatonRequest(null);
   }
 
   function requestHotSwap(
     selection: ModelPickerSelection,
     action: HotSwapAction = "switch",
     messageIndex?: number,
+    fixDraft?: string,
   ) {
     if (busy || compactionInFlightRef.current || activeWorker) {
       setChatNotice({ tone: "warning", message: "Wait for the current model-controlled work to finish before switching." });
@@ -4777,16 +4833,16 @@ export function ChatView({
       return;
     }
     if (target.capabilities?.imageOutput || target.capabilities?.videoOutput || target.capabilities?.musicOutput) {
-      if (action === "switch") commitHotSwap(target, action, messageIndex, undefined, selection);
+      if (action === "switch" && !fixDraft) commitHotSwap(target, action, messageIndex);
       return;
     }
     const assessment = hotSwapAssessment(target);
     if (assessment.requiresConfirmation) {
       setBatonRequest(null);
-      setHotSwapPreflight({ action, messageIndex, target, assessment, selection });
+      setHotSwapPreflight({ action, messageIndex, target, assessment, fixDraft });
       return;
     }
-    commitHotSwap(target, action, messageIndex, undefined, selection);
+    commitHotSwap(target, action, messageIndex, undefined, fixDraft);
   }
 
   async function applyRetryWorkspace() {
@@ -4829,21 +4885,20 @@ export function ChatView({
     const retry = activeRetryWorkspace;
     if (!retry || busy) return;
     if (!(await confirmApp({
-      title: "Discard retry worktree?",
-      message: "Discard this retry thread and its isolated worktree?",
+      title: retry.comparisonModel ? "Discard candidate?" : "Discard retry worktree?",
+      message: "Remove this thread and its isolated worktree, including all local changes?",
       confirmLabel: "Discard",
       tone: "danger",
     }))) return;
     try {
-      await setWorkspace(retry.originalFolder);
       const result = await runWorkspaceGitAction("remove_retry_worktree", {
+        folder: retry.originalFolder,
         worktree: retry.worktreeFolder,
       });
       if (!result.ok) throw new Error(result.message);
       useSessions.getState().remove(activeId);
-      setChatNotice({ tone: "info", message: "Retry worktree discarded." });
+      setChatNotice({ tone: "info", message: "Isolated worktree discarded." });
     } catch (error) {
-      await setWorkspace(retry.worktreeFolder).catch(() => undefined);
       setChatNotice({
         tone: "error",
         message: error instanceof Error ? error.message : String(error),
@@ -6267,7 +6322,10 @@ export function ChatView({
     if (busy) return;
     const latest = sessionMessages(activeId);
     if (messageIndex < 0 || messageIndex >= latest.length) return;
-    const message = latest[messageIndex];
+    await deleteChatMessage(latest[messageIndex], false);
+  }
+
+  async function deleteChatMessage(message: ChatMessage, afterUndo: boolean) {
     const canonicalId = message.canonicalId?.trim() || message.id?.trim();
     if (!canonicalId) {
       setChatNotice({
@@ -6291,7 +6349,7 @@ export function ChatView({
         if (!result.confirmation_token) {
           throw new Error("The delete confirmation challenge did not include a token.");
         }
-        if (!(await confirmApp({
+        if (!afterUndo && !(await confirmApp({
           title: "Delete this message?",
           message: "It will be removed from this chat and future model context.",
           confirmLabel: "Delete message",
@@ -6316,11 +6374,11 @@ export function ChatView({
         { autoTitle: false },
       );
       useSessions.getState().clearAccountRuntime(activeId);
-      setChatNotice({ tone: "info", message: "Message deleted." });
+      if (!afterUndo) setChatNotice({ tone: "info", message: "Message deleted." });
     } catch (error) {
       setChatNotice({
         tone: "error",
-        message: `Could not delete message: ${error instanceof Error ? error.message : String(error)}`,
+        message: `${afterUndo ? "Files reverted. " : ""}Could not delete message: ${error instanceof Error ? error.message : String(error)}`,
       });
     } finally {
       deletingMessageIdsRef.current.delete(canonicalId);
@@ -6332,7 +6390,7 @@ export function ChatView({
     if (
       !(await confirmApp({
         title: "Restore workspace files?",
-        message: `Restore workspace files to before this turn?\n\n${checkpoint.folder}`,
+        message: `Restore the entire workspace to before this turn? This also replaces later edits.\n\n${checkpoint.folder}`,
         confirmLabel: "Restore files",
         tone: "danger",
       }))
@@ -6390,22 +6448,34 @@ export function ChatView({
     if (
       !(await confirmApp({
         title: "Undo this turn?",
-        message: `Undo this turn's workspace changes and remove its response?\n\n${checkpoint.folder}`,
+        message: `Reverse this turn’s file changes and remove its response? If later edits conflict, undo will stop.\n\n${checkpoint.folder}`,
         confirmLabel: "Undo turn",
         tone: "danger",
       }))
     )
       return;
     try {
-      await setWorkspace(checkpoint.folder);
-      const result = await runWorkspaceGitAction("restore_checkpoint", {
+      const beforeUndo = sessionMessages(activeId);
+      if (beforeUndo[beforeUndo.length - 1]?.workspaceCheckpoint?.ref !== checkpoint.ref) return;
+      const result = await runWorkspaceGitAction("undo_turn", {
+        folder: checkpoint.folder,
         checkpoint: checkpoint.ref,
       });
       if (!result.ok) throw new Error(result.message);
-      setMessages(activeId, latest.slice(0, messageIndex), { autoTitle: false });
       useSessions.getState().clearAccountRuntime(activeId);
       useSessions.getState().setPendingHotSwap(activeId, undefined);
       setChatNotice({ tone: "info", message: "Turn changes undone. The original request is ready to retry." });
+      // The undo confirmation covers removing this reply. Record a tombstone
+      // so the next timeline refresh cannot bring it back.
+      if (assistant.runId) {
+        await deleteChatMessage(assistant, true);
+      } else {
+        const current = sessionMessages(activeId);
+        if (current[current.length - 1]?.workspaceCheckpoint?.ref === checkpoint.ref) {
+          setMessages(activeId, current.slice(0, -1), { autoTitle: false });
+        }
+      }
+      if (useSessions.getState().activeId !== activeId) return;
       focusComposer();
       openGitPanel();
     } catch (error) {
@@ -6430,9 +6500,56 @@ export function ChatView({
     setChatNotice({ tone: "info", message: "Message updated." });
   }
 
+  const workflowBlocked = Boolean(
+    busy || workflowProgress || !effectiveModel || modelRouteBlocker || activeMediaTarget || activeWorker ||
+    activeAgentId || planMode || goalComposerMode || pendingReview || pendingReviewComments.length ||
+    goal.status === "running" || goal.status === "waiting_for_worker_approval" || compactionInFlightRef.current ||
+    pendingAttachments.length || queuedMessages.length || pendingSteerCount || attentionKey ||
+    latestTurnMessage?.userDecision?.status === "pending"
+  );
+  useLayoutEffect(() => () => workflowRef.current?.abort(), [activeId]);
+  useLayoutEffect(() => {
+    if (attentionKey || pendingSteerCount || queuedMessages.length) workflowRef.current?.abort();
+  }, [attentionKey, pendingSteerCount, queuedMessages.length]);
+
+  async function startWorkflow(steps: string[]) {
+    if (workflowBlocked || workflowRef.current) return;
+    const target = requireChatModel();
+    if (!target) return;
+    const controller = new AbortController();
+    workflowRef.current = controller;
+    setWorkflowId(null);
+    setChatNotice(null);
+    try {
+      const reason = await runWorkflow(steps, () => {
+        const store = useSessions.getState();
+        const current = store.getSettings(activeId);
+        return !controller.signal.aborted && store.activeId === activeId &&
+          current.model === target && current.folder === folder && current.toolApproval === toolApproval &&
+          current.privacy === privacy && !current.activeAgentId && !current.planMode &&
+          !store.queuedMessagesBySession[activeId]?.length && !compactionInFlightRef.current;
+      }, (prompt, index) => {
+        setWorkflowProgress({ id: activeId, step: index + 1, total: steps.length });
+        return runTurn(appendUserTurn(sessionMessages(activeId), prompt), target, {}, activeId);
+      });
+      if (reason) notifyThread(activeId, { tone: "warning", message: reason });
+    } catch (error) {
+      notifyThread(activeId, { tone: "error", message: String(error) });
+    } finally {
+      workflowRef.current = null;
+      setWorkflowProgress(null);
+    }
+  }
+
   function runSlashCommand(id: string, argument: string): boolean {
     const arg = argument.trim();
     switch (id) {
+      case "tasks":
+        setTaskDraft({ thread: activeId, text: arg });
+        return true;
+      case "workflow":
+        setWorkflowId(activeId);
+        return true;
       case "plan": {
         const normalized = arg.toLowerCase();
         if (!arg || normalized === "on") {
@@ -6820,11 +6937,15 @@ export function ChatView({
                 attachments: controlAttachments(last.attachments),
                 ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
                 ...(last.answersDecision ? { answers_decision: last.answersDecision } : {}),
+                ...(last.reviewFromModel ? { review_from_model: last.reviewFromModel } : {}),
               },
       }).catch((error: unknown) => {
         sendUnconfirmed = isAmbiguousControlFailure(error);
         throw error;
       });
+      if (last.reviewFromModel && (command.status === "accepted" || command.status === "queued")) {
+        store.setPendingHotSwap(sessionId, undefined);
+      }
       if (command.status === "queued") {
         store.setSessionHostBusy(sessionId, true);
         notifyThread(sessionId, {
@@ -7209,6 +7330,7 @@ export function ChatView({
       ...promptContext.toolContext,
       tool_approval_grant: toolApprovalGrant,
     };
+    let startCheckpoint: string | undefined;
     const createWorkspaceCheckpoint = () =>
       checkpointWorkspaceBeforeTurn({
         sessionId: id,
@@ -7219,7 +7341,10 @@ export function ChatView({
         accountRuntimeMayUseTools,
         setWorkspace,
         runWorkspaceGitAction,
-        attachCheckpoint: attachAssistantWorkspaceCheckpoint,
+        attachCheckpoint: (sessionId, checkpoint) => {
+          startCheckpoint = checkpoint.ref;
+          attachAssistantWorkspaceCheckpoint(sessionId, checkpoint);
+        },
         appendStreamEvent: (targetId, part) =>
           store.appendStreamEvent(targetId, assistantMessageId, part),
       });
@@ -7474,6 +7599,21 @@ export function ChatView({
       resultError = errorResult.error;
     } finally {
       const endedAt = Date.now();
+      if (startCheckpoint) {
+        try {
+          const result = await runWorkspaceGitAction("complete_turn", {
+            checkpoint: startCheckpoint,
+            folder: turnFolder,
+          });
+          if (!result.ok) throw new Error(result.message);
+        } catch (error) {
+          store.appendStreamEvent(
+            id,
+            assistantMessageId,
+            statusPart("Turn snapshot unavailable", String(error), "warning"),
+          );
+        }
+      }
       const pendingApprovals = runRef.current?.steps.filter(
         (step) =>
           step.approval?.status === "pending" ||
@@ -7607,6 +7747,10 @@ export function ChatView({
       });
       return;
     }
+    if (pendingReview && (busy || goalComposerMode)) {
+      setChatNotice({ tone: "info", message: "Send a review when this chat is idle and Goal mode is off." });
+      return;
+    }
     if (busy) {
       if (pendingReviewComments.length) {
         setChatNotice({ tone: "info", message: "Wait for the current reply before sending review comments." });
@@ -7692,6 +7836,9 @@ export function ChatView({
     const attachments = pendingAttachments;
     const reviewComments = pendingReviewComments;
     const conversation = appendUserTurn(messages, text, attachments);
+    if (pendingReview) {
+      conversation[conversation.length - 1].reviewFromModel = pendingReview.fromModel;
+    }
     if (reviewComments.length) {
       conversation[conversation.length - 1] = {
         ...conversation[conversation.length - 1],
@@ -8657,6 +8804,8 @@ export function ChatView({
     regenerate,
     startBaton: (action, messageIndex) =>
       setBatonRequest({ action, messageIndex }),
+    prepareReviewFixes: (route, draft) =>
+      requestHotSwap({ model: route }, "switch", undefined, draft),
     undoTurnChanges,
     reviewTurnChanges,
     retryTurnReview: () => setTurnReviewRevision((value) => value + 1),
@@ -8947,6 +9096,14 @@ export function ChatView({
                 )}
               </div>
             )}
+            {pendingReview && (
+              <div className="sheet-hint dock-notice info" data-testid="review-draft">
+                <span>Read-only review for this turn</span>
+                <button type="button" onClick={() => useSessions.getState().setPendingHotSwap(activeId, undefined)}>
+                  Cancel review
+                </button>
+              </div>
+            )}
             <ComposerSurface>
               {visibleApprovalPrompts.map((approval, index) => (
                 <ToolApprovalPrompt
@@ -9041,6 +9198,17 @@ export function ChatView({
                 providers={providers}
                 toolIntent={modelToolIntent}
                 onModel={(m) => requestHotSwap(m)}
+                onCompare={folder.trim() && !activeWorker && !activeMediaTarget ? () => setComparisonId(activeId) : undefined}
+                onAutoRoute={busy || activeWorker || pendingReview || activeMediaTarget || goalComposerMode
+                  ? undefined
+                  : () => {
+                      if (!input.trim() && !pendingAttachments.length) {
+                        setChatNotice({ tone: "info", message: "Write a draft before choosing Auto." });
+                        focusComposer();
+                        return;
+                      }
+                      setAutoRouteOpen(true);
+                    }}
                 sandbox={sandbox}
                 onToggleSandbox={() =>
                   void writeCanonicalExecutionSettings(
@@ -9135,6 +9303,17 @@ export function ChatView({
                   ) : undefined
                 }
               />
+              {workflowProgress?.id === activeId && (
+                <div className="review-comment-tray pending-steer-tray" role="status">
+                  Workflow step {workflowProgress.step} of {workflowProgress.total}
+                  {workflowProgress.step < workflowProgress.total && (
+                    <button type="button" className="btn-ghost" onClick={() => {
+                      workflowRef.current?.abort();
+                      setWorkflowProgress(null);
+                    }}>Stop after this step</button>
+                  )}
+                </div>
+              )}
               <QueuedMessageTray
                 items={queuedMessages}
                 busy={busy}
@@ -9188,6 +9367,7 @@ export function ChatView({
                 onStop={stop}
                 attachments={pendingAttachments}
                 onAttachFiles={handleAttachFiles}
+                onSearchCode={() => setCodeSearchId(activeId)}
                 onAttachWorkspaceFile={handleAttachWorkspaceFile}
                 onRemoveAttachment={(id) =>
                   setPendingAttachments((current) =>
@@ -9382,7 +9562,7 @@ export function ChatView({
                   activeRetryWorkspace ? (
                     <div className="hot-swap-retry-banner">
                       <div>
-                        <strong>Isolated Hot Swap retry</strong>
+                        <strong>{activeRetryWorkspace.comparisonModel ? "Model comparison" : "Isolated Hot Swap retry"}</strong>
                         <span>
                           {activeRetryWorkspace.adoptedAt
                             ? "Applied to the original workspace; the retry remains available."
@@ -9390,11 +9570,15 @@ export function ChatView({
                         </span>
                       </div>
                       <div className="hot-swap-retry-actions">
-                        <button className="btn-accent" type="button" disabled={busy} onClick={() => void applyRetryWorkspace()}>
-                          Apply to original
-                        </button>
+                        {activeRetryWorkspace.comparisonModel ? (
+                          <button className="btn-accent" type="button" onClick={() => setComparisonId(activeId)}>Compare results</button>
+                        ) : (
+                          <button className="btn-accent" type="button" disabled={busy} onClick={() => void applyRetryWorkspace()}>
+                            Apply to original
+                          </button>
+                        )}
                         <button className="btn-ghost" type="button" disabled={busy} onClick={() => void discardRetryWorkspace()}>
-                          Discard retry
+                          {activeRetryWorkspace.comparisonModel ? "Discard candidate" : "Discard retry"}
                         </button>
                       </div>
                     </div>
@@ -9489,6 +9673,60 @@ export function ChatView({
         />
       )}
 
+      {taskDraft?.thread === activeId && (
+        <Suspense fallback={null}>
+          <TaskSheet key={activeId} thread={activeId} initialDraft={taskDraft.text}
+            blocked={Boolean(activeMediaTarget || activeWorker || activeAgentId || planMode || goalComposerMode ||
+              pendingReview || goal.status === "running" || workflowProgress || !effectiveModel || modelRouteBlocker)}
+            onOpen={(id) => { setTaskDraft(null); void switchVisibleSession(id); }}
+            onClose={() => setTaskDraft(null)} />
+        </Suspense>
+      )}
+
+      {codeSearchId === activeId && activeSessionExists && folder && (
+        <Suspense fallback={null}>
+          <CodeSearch
+            key={folder}
+            workspace={folder}
+            onClose={() => setCodeSearchId(null)}
+            onInsert={(context) => {
+              setInput((draft) => draft ? `${draft}\n\n${context}` : context);
+              setCodeSearchId(null);
+              focusComposerInput();
+            }}
+          />
+        </Suspense>
+      )}
+
+      {workflowId === activeId && activeSessionExists && (
+        <Suspense fallback={null}>
+          <WorkflowSheet sessionId={activeId} model={effectiveModel} folder={folder} blocked={workflowBlocked}
+            onRun={(steps) => void startWorkflow(steps)} onClose={() => setWorkflowId(null)} />
+        </Suspense>
+      )}
+
+      {comparisonId === activeId && activeSessionExists && (
+        <Suspense fallback={null}>
+          <ModelComparison
+            sessionId={activeId}
+            models={pickerModels}
+            enabled={accountRuntimeEnabled}
+            providers={providers}
+            draft={input}
+            attachmentCount={pendingAttachments.length}
+            hasImage={pendingAttachments.some((file) => file.mime.toLowerCase().startsWith("image/"))}
+            blocked={Boolean(busy || activeWorker || activeAgentId || planMode || goalComposerMode || pendingReview ||
+              pendingReviewComments.length || compactionInFlightRef.current || input.trim().startsWith("/") ||
+              latestTurnMessage?.userDecision?.status === "pending")}
+            send={(id, target, prompt) => runTurn(
+              appendUserTurn(sessionMessages(id), prompt, pendingAttachments), target, {}, id,
+            )}
+            onOpen={(id) => void switchVisibleSession(id)}
+            onClose={() => setComparisonId(null)}
+          />
+        </Suspense>
+      )}
+
       {batonRequest && (
         <BatonTargetSheet
           action={batonRequest.action}
@@ -9517,6 +9755,33 @@ export function ChatView({
         />
       )}
 
+      {autoRouteOpen && (
+        <AutoRouteSheet
+          input={{
+            current: model,
+            draft: input,
+            models: pickerModels,
+            favorites: favoriteModels,
+            providers,
+            privacy,
+            enabled: accountRuntimeEnabled,
+            accounts: accountProfiles,
+            hasImage: pendingAttachments.some((file) => file.mime.toLowerCase().startsWith("image/")),
+            needsTools: modelToolIntent,
+            tokens,
+            messages,
+          }}
+          assess={hotSwapAssessment}
+          onConfirm={async (target, mode) => {
+            if (!busy && !compactionInFlightRef.current && !activeWorker && !pendingReview && !activeMediaTarget && !goalComposerMode && target.id !== model) {
+              await commitHotSwap(target, "switch", undefined, mode);
+            }
+            setAutoRouteOpen(false);
+          }}
+          onClose={() => setAutoRouteOpen(false)}
+        />
+      )}
+
       {hotSwapPreflight && (
         <HotSwapPreflightSheet
           fromModel={model}
@@ -9530,7 +9795,7 @@ export function ChatView({
               request.action,
               request.messageIndex,
               nativeMode,
-              request.selection,
+              request.fixDraft,
             );
           }}
           onClose={() => setHotSwapPreflight(null)}

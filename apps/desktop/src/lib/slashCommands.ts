@@ -27,6 +27,8 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { id: "privacy", label: "Privacy", hint: "Set privacy gate", group: "Settings", placeholder: "/privacy redact", palette: "prefill" },
   { id: "approval", label: "Approval", hint: "Set tool approval mode", group: "Settings", placeholder: "/approval guarded", palette: "prefill" },
   { id: "agent", label: "Agent", hint: "Set active agent or none", group: "Settings", placeholder: "/agent none", palette: "prefill" },
+  { id: "tasks", label: "Tasks", hint: "Queue work, verify changes and view runs", group: "Commands", palette: "run" },
+  { id: "workflow", label: "Workflows", hint: "Save or run reusable chat steps", group: "Commands", palette: "run" },
   { id: "compact", label: "Compact thread", hint: "Summarize prior context into a fresh checkpoint", group: "Commands", palette: "run" },
   { id: "export", label: "Export chat", hint: "Download this thread as JSON", group: "Commands", palette: "run" },
   { id: "import", label: "Import chat", hint: "Import a milim thread JSON file", group: "Commands", palette: "run" },

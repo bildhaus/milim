@@ -238,7 +238,10 @@ impl RunManager {
             pricing,
             context_window,
             journal.clone(),
-            !accepted.unattended && accepted.mailbox_origin.is_none(),
+            !accepted.unattended
+                && accepted.mailbox_origin.is_none()
+                && accepted.review_from_model.is_none(),
+            accepted.review_from_model.is_some(),
         )?;
         if let Some(turn_context) = sent_turn_context {
             self.turn_contexts
@@ -1014,6 +1017,7 @@ mod tests {
             mailbox_context: Vec::new(),
             preview_runtime: None,
             answers_decision: None,
+            review_from_model: None,
             unattended: false,
         };
         // A provider turn embeds with its own model; an account runtime's

@@ -13,6 +13,8 @@ type ModelPickerProps = {
   toolIntent?: boolean;
   planMode?: boolean;
   onModel: (selection: { model: string; source: "model" | "preset"; reasoningEffort?: ReasoningEffort }) => void;
+  onAutoRoute?: () => void;
+  onCompare?: () => void;
   onManageProviders?: () => void;
   onManageMcp?: () => void;
   onManageMemory?: () => void;
@@ -94,6 +96,8 @@ try {
       model: "gpt-5-render",
       providers,
       toolIntent: true,
+      onAutoRoute: () => {},
+      onCompare: () => {},
       onModel: () => {},
       onManageProviders: () => {},
       onManageMcp: () => {},
@@ -102,6 +106,8 @@ try {
     }),
   );
 
+  assert(markup.includes("Compare models"), "Comparison belongs in the chat model picker");
+  assert(markup.includes("Auto for this draft") && markup.includes("Current + favorites"), "Auto must describe its candidate pool");
   assert(markup.includes("OpenAI"), "Picker should render provider names");
   assert(markup.includes('data-provider-brand="openai"'), "Picker provider groups should render brand icons");
   assert(markup.includes("milim tools"), "Picker should keep the active dev runtime lane in accessible metadata");
@@ -166,6 +172,8 @@ try {
       searchPlaceholder: "Search image models...",
     }),
   );
+  assert(!mediaMarkup.includes("Compare models"), "Media pickers exclude comparisons");
+  assert(!mediaMarkup.includes("Auto for this draft"), "Non-chat pickers stay manual");
   assert(mediaMarkup.includes("Search image models..."), "The shared picker should accept media-specific search copy");
   assert(mediaMarkup.includes('aria-pressed="true"'), "The shared picker should render provider-scoped media favorites");
   assert(!mediaMarkup.includes('data-testid="manage-providers"'), "Media picker usage should hide chat management actions");
@@ -311,10 +319,11 @@ try {
     "Custom endpoints should keep the generic connection icon",
   );
 
-  const { BatonMenu, HotSwapPreflightSheet } = (await server.ssrLoadModule(
+  const { BatonMenu, HotSwapPreflightSheet, ReviewFindingsSheet } = (await server.ssrLoadModule(
     "/src/components/HotSwapDialogs.tsx",
   )) as {
     BatonMenu: ComponentType<Record<string, unknown>>;
+    ReviewFindingsSheet: ComponentType<Record<string, unknown>>;
     HotSwapPreflightSheet: ComponentType<Record<string, unknown>>;
   };
   const batonMarkup = renderToStaticMarkup(
@@ -328,6 +337,14 @@ try {
   assert(batonMarkup.includes("<button"), "The visible Continue action should use a keyboard-focusable native button");
   assert(batonMarkup.includes('data-testid="baton-menu-trigger"'), "Review and Retry should remain available from the handoff menu");
   assert(!batonMarkup.includes("Model handoff actions"), "Closed Baton actions should not leave a hidden menu in the message layout");
+  assert(!batonMarkup.includes('data-testid="review-return"'), "Ordinary replies should hide review actions");
+  const review = { model: "codex:gpt", content: "1. Fix A\n2. Fix B", prepare: () => {} };
+  const reviewed = renderToStaticMarkup(createElement(BatonMenu, { review, onAction: () => {} }));
+  assert(reviewed.includes('data-testid="review-return"'), "A review should offer the return action");
+  const sheet = renderToStaticMarkup(createElement(ReviewFindingsSheet, { review, onClose: () => {} }));
+  assert(sheet.includes("codex:gpt"), "The original model route should be visible");
+  assert(sheet.match(/type="checkbox"/g)?.length === 2, "Each finding should have its own checkbox");
+  assert(sheet.includes('disabled="">Prepare fixes'), "the user must explicitly select findings");
   const hotSwapSource = readFileSync(resolve(process.cwd(), "src/components/HotSwapDialogs.tsx"), "utf8");
   const styles = ["chat.css", "workspaces.css"]
     .map((file) =>
@@ -367,6 +384,12 @@ try {
       onClose: () => {},
     }),
   );
+  const autoMarkup = renderToStaticMarkup(createElement(HotSwapPreflightSheet, {
+    fromModel: "cloud", targetModel: "codex:deep", autoReason: "Complex task · Reasoning model",
+    assessment: { parity: "full", issues: [] }, onConfirm: () => {}, onClose: () => {},
+  }));
+  assert(autoMarkup.includes("codex:deep") && autoMarkup.includes("Complex task · Reasoning model"), "Auto explains its exact route before use");
+  assert(autoMarkup.includes("Use model") && autoMarkup.includes("Cancel"), "Auto requires explicit acceptance");
   assert(hotSwapMarkup.includes("Hot Swap"), "Hot Swap preflight should render");
   assert(hotSwapMarkup.includes("Fresh"), "Hot Swap should offer a fresh native session");
   assert(hotSwapMarkup.includes("Resume"), "Hot Swap should offer native-session resume");

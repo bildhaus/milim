@@ -564,6 +564,9 @@
 }
 .hot-swap-issue strong { font-size: 12px; }
 .hot-swap-issue span { color: var(--secondary-text); font-size: 12px; line-height: 1.45; }
+.review-finding { grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; cursor: pointer; }
+.review-finding span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-finding:has(input:checked) { border-color: var(--focus-border); }
 .hot-swap-native-choice { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; }
 .hot-swap-native-choice legend { margin-bottom: 5px; font-size: 12px; font-weight: 650; }
 .hot-swap-native-choice label {
@@ -594,7 +597,7 @@
 .hot-swap-retry-banner span { color: var(--secondary-text); font-size: 11.5px; }
 .hot-swap-retry-actions { display: flex; gap: 7px; flex: none; }
 .mp-item.effort-open { z-index: 100; }
-.mp-pick {
+.mp-pick, .mp-auto-route {
   flex: 1;
   min-width: 0;
   display: flex;

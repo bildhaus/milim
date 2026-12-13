@@ -773,6 +773,12 @@ pub struct ControlBootstrapV1 {
     #[serde(default)]
     pub pending_inputs: Vec<PendingInputV1>,
     pub pending_approvals: Vec<PendingApprovalV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_decisions: Option<HashMap<String, UserDecisionKindV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub proposed_worker_threads: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]

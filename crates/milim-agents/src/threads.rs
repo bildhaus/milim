@@ -434,6 +434,16 @@ impl ThreadStore {
         ).optional().map_err(sqlite)
     }
 
+    pub fn proposed_worker_threads(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().expect("threads db poisoned");
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT DISTINCT parent_thread_id FROM worker_runs WHERE status = 'proposed'")
+            .map_err(sqlite)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(sqlite)?;
+        rows.map(|row| row.map_err(sqlite)).collect()
+    }
+
     pub fn list_worker_runs(&self, parent_thread_id: &str, limit: usize) -> Result<Vec<WorkerRun>> {
         let db = self.db.lock().expect("threads db poisoned");
         let mut stmt = db.conn().prepare(
@@ -1143,6 +1153,7 @@ mod tests {
                 "redact",
             )
             .unwrap();
+        assert_eq!(s.proposed_worker_threads().unwrap(), ["parent-1"]);
         assert_eq!(run.context.as_deref(), Some("Current request: check"));
         assert_eq!(run.workspace.as_deref(), Some("C:\\repo"));
         assert_eq!(run.privacy_mode.as_deref(), Some("redact"));
@@ -1167,6 +1178,7 @@ mod tests {
 
         let finished = s.refresh_worker_run_status(&run.id).unwrap().unwrap();
         assert_eq!(finished.status, WorkerRunStatus::Done);
+        assert!(s.proposed_worker_threads().unwrap().is_empty());
         assert_eq!(
             s.list_worker_runs("parent-1", 10).unwrap()[0].tasks[0].prompt,
             "check"

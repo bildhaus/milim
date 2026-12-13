@@ -9,7 +9,7 @@ import { composerEnterAction, isComposingKeyEvent, shortcutLabel } from "../ui/s
 import { useUiPreferences } from "../ui/store";
 import { customSlashCommandSourceLabel, mergeCustomSlashCommands, resolveCustomSlashCommand, SLASH_COMMANDS, type SlashCommand } from "../lib/slashCommands";
 import { AgentAvatar } from "./AgentAvatar";
-import { ArrowUp, ChevronDown, Folder, FolderOpen, GitHub, Paperclip, PlusSquare, Square, UserRound, X } from "./icons";
+import { ArrowUp, ChevronDown, Folder, FolderOpen, GitHub, Paperclip, PlusSquare, Search, Square, UserRound, X } from "./icons";
 import { formatBytes as attachmentSizeLabel } from "../lib/artifacts";
 import { folderLabel } from "../lib/projectColors";
 const COMPOSER_HISTORY_NOTICE_MS = 1800;
@@ -54,6 +54,7 @@ export function Composer({
   onStop,
   attachments,
   onAttachFiles,
+  onSearchCode,
   onAttachWorkspaceFile,
   onRemoveAttachment,
   onSlashCommand,
@@ -93,6 +94,7 @@ export function Composer({
   onStop: () => void;
   attachments: ChatAttachment[];
   onAttachFiles: (files?: File[]) => void;
+  onSearchCode?: () => void;
   onAttachWorkspaceFile: (file: WorkspaceFileSuggestion) => Promise<boolean>;
   onRemoveAttachment: (id: string) => void;
   onSlashCommand: (id: string, argument: string) => boolean;
@@ -1084,6 +1086,16 @@ export function Composer({
                       : "Project"
                   }
                 >
+                  {activeWorkspaceFolder && onSearchCode && !mediaActive && <>
+                    <button type="button" role="menuitem" className="menu-item" onClick={() => {
+                      setProjectOpen(false);
+                      onSearchCode();
+                    }}>
+                      <Search size={14} />
+                      <span>Search code</span>
+                    </button>
+                    <div className="menu-sep" />
+                  </>}
                   <button
                     type="button"
                     role="menuitem"

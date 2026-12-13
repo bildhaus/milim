@@ -4341,3 +4341,40 @@ button.git-row:hover svg {
   width: 30px;
   height: 30px;
 }
+
+.attention-trigger { position: relative; flex: none; }
+.attention-trigger > span {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  min-width: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 650;
+}
+.sheet.attention-sheet { width: min(500px, 94vw); height: auto; gap: 12px; }
+.attention-list { overflow-y: auto; }
+.attention-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--secondary-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: start;
+  cursor: pointer;
+}
+.attention-row:hover, .attention-row:focus-visible { background: var(--chip-hover); }
+.attention-row > span:first-child { display: grid; flex: 1; min-width: 0; gap: 3px; }
+.attention-row strong, .attention-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attention-row strong { font-size: 13px; color: var(--primary-text); }
+.attention-row small { font-size: 11px; }

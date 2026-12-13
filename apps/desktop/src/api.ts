@@ -313,6 +313,8 @@ export interface ChatMessage {
     previousModel: string;
     model: string;
   };
+  /** Original model route for a cross-model review in this thread. */
+  reviewFromModel?: string;
   /** Present only for runs with a durable, inspectable local ledger. */
   ledgerVersion?: number;
   attachments?: ChatAttachment[];
@@ -4817,8 +4819,11 @@ export type WorkspaceGitAction =
   | "checkout_branch"
   | "create_branch"
   | "checkpoint"
+  | "complete_turn"
+  | "undo_turn"
   | "restore_checkpoint"
   | "create_retry_worktree"
+  | "review_retry_worktree"
   | "apply_retry_worktree"
   | "remove_retry_worktree"
   | "create_thread_worktree"
@@ -5125,6 +5130,52 @@ export async function expandCustomSlashCommand(
   });
   const body = await parseJsonResponse<{ prompt: string }>(response, `Expanding /${name} failed`);
   return body.prompt;
+}
+
+export interface CodeSearchHit {
+  path: string;
+  line: number;
+  kind: "Import" | "Symbol" | "Code";
+  symbol: string;
+  text: string;
+  via: string | null;
+}
+
+export interface CodeSearchResults {
+  files: number;
+  limited: boolean;
+  hits: CodeSearchHit[];
+}
+
+export async function searchWorkspaceCode(workspace: string, query: string, refresh = false): Promise<CodeSearchResults> {
+  const response = await authFetch(`${BASE}/workspace/code-search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspace, query, refresh }),
+  });
+  return parseJsonResponse<CodeSearchResults>(response, "Code search failed");
+}
+
+export interface ProjectBrief {
+  project_locator: string;
+  saved: string | null;
+  draft: string;
+  max_chars: number;
+}
+
+export async function getProjectBrief(workspace: string): Promise<ProjectBrief> {
+  const params = new URLSearchParams({ workspace });
+  const response = await authFetch(`${BASE}/workspace/project-brief?${params}`);
+  return parseJsonResponse<ProjectBrief>(response, "Loading project brief failed");
+}
+
+export async function saveProjectBrief(workspace: string, locator: string, text: string): Promise<void> {
+  const response = await authFetch(`${BASE}/workspace/project-brief`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspace, project_locator: locator, text }),
+  });
+  await parseJsonResponse(response, "Saving project brief failed");
 }
 
 export async function getWorkspaceContext(): Promise<WorkspaceContext | null> {

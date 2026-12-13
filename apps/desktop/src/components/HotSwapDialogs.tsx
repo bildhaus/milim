@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ModelInfo, ProviderInfo } from "../api";
+import { ACCOUNT_PROFILE_RUNTIMES, listAccountProfiles, type AccountProfileList, type ModelInfo, type ProviderInfo } from "../api";
+import { chooseAutoRoute, type AutoRouteInput } from "../lib/autoRoute";
+import { syncTaskOutcomes, type RoutingOutcome } from "../lib/routingHistory";
 import type { HotSwapAction, NativeSessionMode } from "../sessions/store";
-import type { HotSwapAssessment } from "../lib/hotSwap";
+import { reviewFindings, reviewFixDraft, type HotSwapAssessment } from "../lib/hotSwap";
 import { ArrowRight, Eye, Refresh, Sparkles } from "./icons";
 import { ModelPicker, type ModelPickerSelection } from "./ModelPicker";
 import { SheetDialog } from "./SheetDialog";
@@ -14,16 +16,70 @@ const ACTION_LABEL: Record<HotSwapAction, string> = {
   retry: "Retry with",
 };
 
+type ReviewReturn = {
+  model: string;
+  content: string;
+  prepare: (draft: string) => void;
+};
+
+export function ReviewFindingsSheet({ review, onClose }: { review: ReviewReturn; onClose: () => void }) {
+  const findings = reviewFindings(review.content);
+  const [selected, setSelected] = useState<number[]>([]);
+  return (
+    <SheetDialog title="Select findings" className="sheet hot-swap-sheet" testId="review-findings" onClose={onClose}>
+      <div className="sheet-header">
+        <div>
+          <h2>Select findings</h2>
+          <p className="sheet-sub">Prepare an editable follow-up for <strong>{review.model}</strong> in this chat.</p>
+        </div>
+      </div>
+      <div className="hot-swap-issues">
+        {findings.map((finding, index) => (
+          <label key={index} className="hot-swap-issue review-finding">
+            <input
+              type="checkbox"
+              checked={selected.includes(index)}
+              onChange={(event) => setSelected(event.target.checked
+                ? [...selected, index]
+                : selected.filter((item) => item !== index))}
+            />
+            <span dir="auto">{finding}</span>
+          </label>
+        ))}
+      </div>
+      <div className="sheet-actions hot-swap-actions">
+        <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+        <button
+          type="button"
+          className="btn-accent"
+          disabled={!selected.length}
+          onClick={() => {
+            onClose();
+            review.prepare(reviewFixDraft(findings.filter((_, index) => selected.includes(index))));
+          }}
+        >
+          Prepare fixes{selected.length ? ` (${selected.length})` : ""}
+        </button>
+      </div>
+    </SheetDialog>
+  );
+}
+
 export function BatonMenu({
+  review,
+  onRate,
   retryDisabled,
   onAction,
 }: {
+  review?: ReviewReturn;
+  onRate?: () => void;
   retryDisabled: boolean;
   onAction: (action: Exclude<HotSwapAction, "switch">) => void;
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [selecting, setSelecting] = useState(false);
   const [position, setPosition] = useState({ left: 8, top: 8 });
 
   useEffect(() => {
@@ -55,7 +111,7 @@ export function BatonMenu({
     const rect = triggerRef.current?.getBoundingClientRect();
     if (rect) {
       const width = 232;
-      const estimatedHeight = 148;
+      const estimatedHeight = onRate ? 192 : 148;
       const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width));
       const top = rect.top - estimatedHeight - 6 >= 8 ? rect.top - estimatedHeight - 6 : rect.bottom + 6;
       setPosition({ left, top });
@@ -77,6 +133,22 @@ export function BatonMenu({
         triggerRef.current?.focus();
       }}
     >
+      {review && (
+        <button
+          type="button"
+          className="msg-act msg-act-text baton-continue"
+          data-testid="review-return"
+          title={`Prepare fixes with ${review.model}`}
+          onClick={() => setSelecting(true)}
+        >
+          <Eye size={13} />
+          <span>Select findings</span>
+        </button>
+      )}
+      {review && selecting && createPortal(
+        <ReviewFindingsSheet review={review} onClose={() => setSelecting(false)} />,
+        document.body,
+      )}
       <button
         type="button"
         className="msg-act msg-act-text baton-continue"
@@ -125,6 +197,15 @@ export function BatonMenu({
               <small>{retryDisabled ? "Needs a Git checkpoint" : "Branch before this turn"}</small>
             </span>
           </button>
+          {onRate && (
+            <button type="button" role="menuitem" data-testid="rate-result" onClick={() => {
+              setOpen(false);
+              onRate();
+            }}>
+              <Sparkles size={14} />
+              <span><strong>Rate result...</strong><small>Help Auto choose a model</small></span>
+            </button>
+          )}
         </div>,
         document.body,
       )}
@@ -181,16 +262,77 @@ export function BatonTargetSheet({
   );
 }
 
+export function AutoRouteSheet({ input, assess, onConfirm, onClose }: {
+  input: AutoRouteInput;
+  assess: (model: ModelInfo) => HotSwapAssessment;
+  onConfirm: (target: ModelInfo, mode?: NativeSessionMode) => void;
+  onClose: () => void;
+}) {
+  const [data, setData] = useState<{ lists: AccountProfileList[]; history: RoutingOutcome[] } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const { current, favorites, enabled } = input;
+  useEffect(() => {
+    const controller = new AbortController();
+    const runtimes = ACCOUNT_PROFILE_RUNTIMES.filter((kind) => enabled[kind]
+      && [current, ...favorites].some((id) => id.startsWith(`${kind}:`)));
+    void Promise.all([
+      Promise.all(runtimes.map((kind) => listAccountProfiles(kind, controller.signal).catch(() => null))),
+      syncTaskOutcomes().catch(() => []),
+    ]).then(([results, history]) => {
+      if (!controller.signal.aborted) setData({ lists: results.filter((list) => list !== null), history });
+    });
+    return () => controller.abort();
+  }, [current, favorites, enabled]);
+
+  if (saving) {
+    return (
+      <SheetDialog title="Auto for this draft" className="sheet hot-swap-sheet" onClose={() => {}}>
+        <p role="status">Switching models...</p>
+      </SheetDialog>
+    );
+  }
+  const choice = data && chooseAutoRoute({ ...input, history: data.history }, data.lists);
+  if (!choice) {
+    return (
+      <SheetDialog title="Auto for this draft" className="sheet hot-swap-sheet" onClose={onClose}>
+        <h2>Auto for this draft</h2>
+        <p className="sheet-sub">{data
+          ? "The current model and favorites are unavailable or incompatible with this draft. Choose a model manually."
+          : "Checking account limits..."}</p>
+        <div className="sheet-actions hot-swap-actions">
+          <button type="button" className="btn-ghost" onClick={onClose}>Close</button>
+        </div>
+      </SheetDialog>
+    );
+  }
+  return (
+    <HotSwapPreflightSheet
+      key={choice.target.id}
+      fromModel={current}
+      targetModel={choice.target.id}
+      assessment={assess(choice.target)}
+      autoReason={choice.reason}
+      onConfirm={(mode) => {
+        setSaving(true);
+        onConfirm(choice.target, mode);
+      }}
+      onClose={onClose}
+    />
+  );
+}
+
 export function HotSwapPreflightSheet({
   fromModel,
   targetModel,
   assessment,
+  autoReason,
   onConfirm,
   onClose,
 }: {
   fromModel: string;
   targetModel: string;
   assessment: HotSwapAssessment;
+  autoReason?: string;
   onConfirm: (nativeMode?: NativeSessionMode) => void;
   onClose: () => void;
 }) {
@@ -203,15 +345,17 @@ export function HotSwapPreflightSheet({
   );
   return (
     <SheetDialog
-      title="Hot Swap preflight"
+      title={autoReason ? "Auto for this draft" : "Hot Swap preflight"}
       className="sheet hot-swap-sheet"
       testId="hot-swap-preflight"
       onClose={onClose}
     >
       <div className="sheet-header">
         <div>
-          <h2>Hot Swap</h2>
-          <p className="sheet-sub">{fromModel || "Current model"} to {targetModel}</p>
+          <h2>{autoReason ? "Auto for this draft" : "Hot Swap"}</h2>
+          <p className="sheet-sub">{autoReason
+            ? <><strong>{targetModel}</strong><br />{autoReason}</>
+            : <>{fromModel || "Current model"} to {targetModel}</>}</p>
         </div>
         <button className="icon-btn" type="button" aria-label="Close" onClick={onClose}>×</button>
       </div>
@@ -247,7 +391,7 @@ export function HotSwapPreflightSheet({
           disabled={blocked}
           onClick={() => onConfirm(assessment.nativeSessionStale ? nativeMode : undefined)}
         >
-          {blocked ? "Target unavailable" : "Confirm Hot Swap"}
+          {blocked ? "Target unavailable" : autoReason ? "Use model" : "Confirm Hot Swap"}
         </button>
       </div>
     </SheetDialog>

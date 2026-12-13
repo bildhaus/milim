@@ -366,6 +366,11 @@ function createTurnChangesRepo() {
   for (let index = 1; index <= 5; index += 1) {
     writeFileSync(join(folder, `file-${index}.txt`), `before\nchange ${index}\n`, "utf8");
   }
+  runGit(folder, ["add", "."]);
+  runGit(folder, ["commit", "-m", "Turn result"]);
+  runGit(folder, ["update-ref", "refs/milim/turn-ends/e2e-turn-changes", "HEAD"]);
+  runGit(folder, ["reset", "--mixed", checkpoint]);
+  writeFileSync(join(folder, "later.txt"), "later edit", "utf8");
   return { folder, checkpoint };
 }
 
@@ -1089,6 +1094,9 @@ async function runTurnChangesCheck(page, fixture) {
   await card.waitFor({ state: "hidden" });
   await page.getByText("Please update the fixture files", { exact: true }).waitFor();
   await assertHidden(page.getByText("Updated all fixture files.", { exact: true }), "removed assistant response");
+  if (readFileSync(join(fixture.folder, "later.txt"), "utf8") !== "later edit") {
+    throw new Error("Undo changed an unrelated later edit.");
+  }
   for (let index = 1; index <= 5; index += 1) {
     const content = readFileSync(join(fixture.folder, `file-${index}.txt`), "utf8").replaceAll("\r\n", "\n");
     if (content !== "before\n") throw new Error(`Undo did not restore file-${index}.txt.`);

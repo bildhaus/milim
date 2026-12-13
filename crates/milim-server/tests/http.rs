@@ -5573,6 +5573,17 @@ async fn workspace_git_action_checkpoint_restores_worktree() {
     fs::write(root.join("user-note.txt"), "changed by turn\n").unwrap();
     fs::write(root.join("agent-new.txt"), "new by turn\n").unwrap();
 
+    let completed: Value = client
+        .post(format!("{base}/workspace/git/action"))
+        .json(&json!({ "action": "complete_turn", "checkpoint": checkpoint_ref }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed["ok"], true, "{completed}");
+
     std::thread::sleep(Duration::from_secs(1));
     let newer_checkpoint: Value = client
         .post(format!("{base}/workspace/git/action"))
@@ -5586,6 +5597,18 @@ async fn workspace_git_action_checkpoint_restores_worktree() {
     assert_eq!(newer_checkpoint["ok"], true);
     fs::write(root.join("note.txt"), "after newer turn\n").unwrap();
 
+    let completed: Value = client
+        .post(format!("{base}/workspace/git/action"))
+        .json(&json!({ "action": "complete_turn", "checkpoint": newer_checkpoint["checkpoint"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed["ok"], true, "{completed}");
+
+    fs::write(root.join("later.txt"), "not part of either turn").unwrap();
     let last_turn: Value = client
         .post(format!("{base}/workspace/git/action"))
         .json(&json!({ "action": "diff", "diff_scope": "last_turn" }))
@@ -5619,6 +5642,9 @@ async fn workspace_git_action_checkpoint_restores_worktree() {
         .await
         .unwrap();
     assert_eq!(selected_turn["ok"], true, "{selected_turn}");
+    let frozen = selected_turn["stdout"].as_str().unwrap();
+    assert!(!frozen.contains("later.txt"));
+    assert!(!frozen.contains("after newer turn"));
     assert!(selected_turn["stdout"]
         .as_str()
         .unwrap()
@@ -5828,6 +5854,114 @@ async fn workspace_git_hot_swap_retry_isolated_and_applied() {
         .unwrap();
     assert_eq!(removed["ok"], true, "{removed}");
     assert!(!worktree.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn workspace_git_hot_swap_review_pins_candidate_and_preserves_original() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let root = unique_temp_path("milim-git-compare");
+    fs::create_dir_all(&root).unwrap();
+    let git = |folder: &std::path::Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output.stdout
+    };
+    git(&root, &["init"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["config", "user.name", "Test User"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    fs::write(root.join("note.txt"), "base\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "initial"]);
+    fs::write(root.join("staged.txt"), "user edit\n").unwrap();
+    git(&root, &["add", "staged.txt"]);
+    let index = git(&root, &["write-tree"]);
+
+    // There is no selected workspace. Each operation targets the original folder.
+    let base = spawn(test_state()).await;
+    let client = reqwest::Client::new();
+    let action = async |body: Value| -> Value {
+        client
+            .post(format!("{base}/workspace/git/action"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let start = action(json!({"action":"checkpoint", "folder":root})).await;
+    let checkpoint = start["checkpoint"].as_str().unwrap();
+    let created =
+        action(json!({"action":"create_retry_worktree", "folder":root, "checkpoint":checkpoint}))
+            .await;
+    let worktree = PathBuf::from(created["worktree"].as_str().unwrap());
+    fs::write(worktree.join("note.txt"), "committed\n").unwrap();
+    git(&worktree, &["commit", "-am", "candidate"]);
+    fs::write(worktree.join("new.txt"), "new\n").unwrap();
+    fs::write(worktree.join("image.bin"), [0, 1, 2, 255]).unwrap();
+    let review = action(json!({"action":"review_retry_worktree", "folder":root,
+        "checkpoint":checkpoint, "worktree":worktree}))
+    .await;
+    assert_eq!(review["ok"], true, "{review}");
+    let patch = review["stdout"].as_str().unwrap();
+    assert!(patch.contains("+committed") && patch.contains("+new") && patch.contains("image.bin"));
+    assert!(!patch.contains("staged.txt"));
+    let unrelated = unique_temp_path("milim-git-unrelated");
+    fs::create_dir_all(&unrelated).unwrap();
+    git(&unrelated, &["init"]);
+    let wrong_repo =
+        action(json!({"action":"remove_retry_worktree", "folder":unrelated, "worktree":worktree}))
+            .await;
+    assert_eq!(wrong_repo["ok"], false, "{wrong_repo}");
+    assert!(worktree.exists());
+    let _ = fs::remove_dir_all(unrelated);
+
+    let mut apply = json!({"action":"apply_retry_worktree", "folder":root,
+        "checkpoint":checkpoint, "worktree":worktree, "diff_base":"HEAD"});
+    assert_eq!(action(apply.clone()).await["ok"], false);
+    apply["diff_base"] = review["checkpoint"].clone();
+    fs::write(worktree.join("late.txt"), "after review").unwrap();
+    let stale = action(apply.clone()).await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert!(stale["message"].as_str().unwrap().contains("Review"));
+    assert_eq!(fs::read_to_string(root.join("note.txt")).unwrap(), "base\n");
+    assert!(!root.join("new.txt").exists());
+    fs::remove_file(worktree.join("late.txt")).unwrap();
+
+    fs::write(root.join("note.txt"), "conflict\n").unwrap();
+    let conflict = action(apply.clone()).await;
+    assert_eq!(conflict["ok"], false, "{conflict}");
+    assert_eq!(
+        fs::read_to_string(root.join("note.txt")).unwrap(),
+        "conflict\n"
+    );
+    assert!(!root.join("image.bin").exists());
+    fs::write(root.join("note.txt"), "base\n").unwrap();
+    let applied = action(apply).await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert!(applied["undo_checkpoint"].is_string());
+    assert_eq!(fs::read(root.join("image.bin")).unwrap(), [0, 1, 2, 255]);
+    assert_eq!(
+        fs::read_to_string(root.join("note.txt")).unwrap(),
+        "committed\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "new\n");
+    assert_eq!(git(&root, &["write-tree"]), index);
+    let removed =
+        action(json!({"action":"remove_retry_worktree", "folder":root, "worktree":worktree})).await;
+    assert_eq!(removed["ok"], true, "{removed}");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -6360,6 +6494,41 @@ async fn mcp_apps_http_bridge_auth_validation_and_isolation() {
     }
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn project_brief_requires_matching_workspace_and_explicit_save() {
+    let mem = milim_memory::MemoryStore::new(
+        milim_storage::Database::open_in_memory().unwrap(),
+        Arc::new(TestBackend::new()),
+    )
+    .unwrap();
+    let base = spawn(test_state().with_memory(mem)).await;
+    let client = reqwest::Client::new();
+    let workspace = unique_temp_path("milim brief");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    let url = format!("{base}/workspace/project-brief");
+    let read = || client.get(&url).query(&[("workspace", &workspace)]);
+    let initial: Value = read().send().await.unwrap().json().await.unwrap();
+    assert_eq!(initial["draft"], "Layout: src/");
+    assert!(initial["saved"].is_null());
+    let save = |locator: &str| {
+        client.post(&url).json(&json!({
+            "workspace": workspace, "project_locator": locator, "text": "Prefer workers"
+        }))
+    };
+    let wrong = save("path:/other").send().await.unwrap();
+    assert_eq!(wrong.status(), reqwest::StatusCode::BAD_REQUEST);
+    let saved = save(initial["project_locator"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success());
+    fs::create_dir_all(workspace.join("docs")).unwrap();
+    let next: Value = read().send().await.unwrap().json().await.unwrap();
+    assert_eq!(next["draft"], "Layout: src/, docs/");
+    assert_eq!(next["saved"], "Prefer workers");
+    fs::remove_dir_all(workspace).unwrap();
 }
 
 #[tokio::test]

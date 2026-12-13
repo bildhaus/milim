@@ -16,8 +16,12 @@ Release artifacts target Windows and macOS. Linux packaging is not a primary rel
 - **One canonical thread.** Conversation, workspace context, attachments, tool activity, approvals, and review history stay together when you change models or runtimes.
 - **Threads can collaborate.** Drag one root chat into another to create a reciprocal link with bounded transcript reads, durable mailbox sends, and explicit reply waits, without merging either history.
 - **Your runtime choice.** Switch the next turn between hosted providers, Ollama, LM Studio, or vLLM, and separately installed Codex, Claude, OpenCode, or Pi runtimes. Thread history stays put; provider turns can keep per-model generation and capability overrides. Codex and Claude can hold several signed-in accounts, and a chat pins one or lets milim pick whichever has the most room left.
+- **Compare models or get a recommendation.** Run a draft across two or three models in separate Git worktrees. Compare diffs, reported checks, duration and available cost data, then apply one reviewed result. **Auto for this draft** considers local check outcomes and your ratings for similar tasks when choosing between the current model and favorites.
+- **Background tasks and workflows.** Use `/tasks` to prioritize work across projects, track approvals and cost, and optionally verify changes with a local check and bounded repairs. Use `/workflow` to turn completed chat prompts into reusable steps with named inputs.
+- **Local code search.** Open **Search code** from the project menu to find definitions, imports and related code. Choose which excerpts to include in a draft.
+- **Project briefs.** Review the local scan of repository layout, conventions and commands, add decisions, and save a brief for reuse across chats with Memory enabled.
 - **Explicit local boundaries.** Workspace selection, model routing, outbound privacy, and approval mode remain visible and under your control.
-- **Execution you can inspect.** Consequential tool calls can pause for review. Git diffs, checkpoints taken before every file-changing turn from any client, previews, run details, and recovery actions stay beside the conversation.
+- **Execution you can inspect.** Consequential tool calls can pause for review. Review a completed turn’s Git diff and undo its changes while preserving later, non-conflicting edits. The desktop **Attention** bell brings approvals, questions, blocked work, and Worker proposals together across projects.
 - **A workbench when you need it.** The **Tools** launcher opens MCP servers (local stdio commands or remote Streamable HTTP URLs with OAuth sign-in) and Apps, Skills, Schedules, media generation, Pull requests, and Usage. `Ctrl/Cmd+K` opens a command palette for every manager, including Providers, Agents, Memory, Google Workspace, and Mobile, plus panels, chat actions, and slash commands. Markdown files in `.milim/commands` or `.claude/commands`, in the project or your home folder, add [custom slash commands](docs/wiki/desktop.md#custom-slash-commands) with `$ARGUMENTS` templates. Workers and previews extend the thread from the inspector.
 - **Direct mobile control.** The native iOS and Android companion connects to paired desktops over Tailscale, trusted LAN discovery, or a manual URL. Enabled desktop transports restore automatically after milim restarts. milim operates no relay, account service, or cloud transcript store for this path.
 
@@ -28,7 +32,7 @@ Provider-backed chat and installed account runtimes remain distinct. Provider mo
 1. Connect a hosted provider, local model server, or installed account runtime.
 2. Optionally choose a workspace and confirm the privacy and approval boundaries above the composer.
 3. Send a bounded task, approve consequential actions when required, and inspect the resulting diff or preview.
-4. Continue the same thread with another model when a second implementation or review pass is useful.
+4. Choose **Review with…** for a read-only second opinion, then **Select findings** and **Prepare fixes** to draft a follow-up for the original model in the same thread.
 
 The [quickstart](https://docs.milim.ai/quickstart) walks through this safe-change loop end to end.
 

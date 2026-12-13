@@ -1,0 +1,46 @@
+.sheet.code-search {
+  width: min(730px, 94vw);
+  height: auto;
+  gap: 12px;
+  max-height: 84vh;
+  font-size: 13px;
+}
+
+.code-search form,
+.code-search-results header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.code-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.code-search p { margin: 0; }
+.code-search button { flex: none; }
+.code-search-results { overflow-y: auto; }
+
+.code-search-results article {
+  padding: 12px 0;
+  border-top: 1px solid var(--border-primary);
+  overflow-wrap: anywhere;
+}
+
+.code-search-results header {
+  color: var(--secondary-text);
+  line-height: 1.55;
+}
+
+.code-search-results strong { color: var(--primary-text); }
+.code-search-results pre {
+  background: var(--bg-primary);
+  border-radius: 7px;
+  margin: 8px 0 0;
+  padding: 10px;
+  white-space: pre-wrap;
+  font-size: 12px;
+  line-height: 1.45;
+}

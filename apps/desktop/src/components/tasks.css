@@ -1,0 +1,37 @@
+.sheet.tasks-sheet {
+  width: min(590px, 94vw);
+  height: auto;
+  overflow-y: auto;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.tasks-toolbar, .tasks-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tasks-toolbar span { white-space: nowrap; text-transform: capitalize; }
+.tasks-options { flex-wrap: wrap; justify-content: flex-start; }
+.tasks-sheet form, .task-list article, .task-link {
+  display: grid;
+  gap: 8px;
+  padding: 14px 0;
+  border-top: 1px solid var(--border-primary);
+}
+.tasks-sheet textarea { height: auto; resize: vertical; width: 100%; }
+.tasks-sheet select {
+  padding: 5px 8px;
+  border: 1px solid var(--border-primary);
+  border-radius: 6px;
+  background: var(--bg-primary);
+  color: var(--primary-text);
+}
+.tasks-sheet span, .tasks-sheet label, .tasks-sheet summary { color: var(--secondary-text); font-size: 12px; }
+.tasks-sheet .task-failure { color: var(--error); }
+.tasks-sheet summary { cursor: pointer; padding: 5px 0; }
+.tasks-sheet pre { white-space: pre-wrap; max-height: 22vh; overflow: auto; }
+.task-link { width: 100%; text-align: left; background: transparent; border-width: 1px 0 0; cursor: pointer; color: inherit; }
+.task-link:hover { background: var(--chip-hover); }

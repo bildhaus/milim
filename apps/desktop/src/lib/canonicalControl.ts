@@ -561,6 +561,7 @@ export function projectControlRunMessages(
           };
         });
       }
+      if (typeof data.reviewFromModel === "string") message.reviewFromModel = data.reviewFromModel;
       if (message.role === "user") users.push(message);
       if (message.role === "assistant") {
         if (userDecision) {
@@ -615,6 +616,7 @@ export function projectControlRunMessages(
     // after it started changing files.
     if (workspaceCheckpoint) assistant.workspaceCheckpoint = workspaceCheckpoint;
     const terminalStatus = lastRunStatusItem(items, runId)?.data.status;
+    if (terminalStatus !== "completed" || assistant.userDecision) delete assistant.reviewFromModel;
     assistant.streamTerminalOutcome = terminalStatus === "completed"
       ? "completed"
       : typeof terminalStatus === "string" &&

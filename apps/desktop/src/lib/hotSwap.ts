@@ -184,3 +184,16 @@ export function assessHotSwap({
     nativeSessionStale: stale,
   };
 }
+
+/** Keep wrapped lines together. A prose review is selectable by paragraph. */
+export function reviewFindings(content: string): string[] {
+  const blocks = content.trim().split(/\r?\n\s*\r?\n/);
+  const items = blocks.flatMap((block) => block.split(/\r?\n(?=(?:[-*+]|\d+[.)])\s+)/));
+  const findings = items.filter((item) => /^(?:[-*+]|\d+[.)])\s+/.test(item));
+  return (findings.length ? findings : blocks).map((item) => item.trim()).filter(Boolean);
+}
+
+export function reviewFixDraft(findings: string[]): string {
+  const quoted = findings.map((finding) => finding.replace(/^/gm, "> ")).join("\n\n");
+  return `Verify these selected review findings against the current code. Fix only the confirmed issues below and run the relevant checks.\n\n${quoted}`;
+}

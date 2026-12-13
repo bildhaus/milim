@@ -945,3 +945,19 @@ assert.deepEqual(
 );
 
 console.log("canonical control projection tests passed");
+
+{
+  const review = [
+    item(1, "message", { role: "user", id: "u", content: "My custom review", reviewFromModel: "codex:gpt" }),
+    item(2, "message", { role: "assistant", id: "a", content: "1. Broken import", reviewFromModel: "codex:gpt" }),
+  ];
+  const project = (status: string) => projectControlRunMessages([
+    ...review, item(3, "run_status", { status }),
+  ], "run-1").at(-1);
+  assert.equal(project("completed")?.reviewFromModel, "codex:gpt");
+  assert.equal(project("running")?.reviewFromModel, undefined);
+  assert.equal(project("cancelled")?.reviewFromModel, undefined);
+  assert.equal(projectControlRunMessages([
+    review[1], item(3, "run_status", { status: "completed" }),
+  ], "run-1").at(-1)?.reviewFromModel, "codex:gpt", "a reloaded tail needs only the final answer");
+}

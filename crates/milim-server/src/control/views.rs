@@ -27,17 +27,25 @@ use crate::AppState;
 impl RunManager {
     pub async fn bootstrap(&self, state: &AppState) -> Result<ControlBootstrapV1> {
         let store = self.store.clone();
-        let (threads, queued, links, runs, inbox, approvals) = crate::blocking::run(move || {
-            Ok((
-                store.control_threads()?,
-                store.control_queued_turns(None)?,
-                store.control_thread_links(None)?,
-                store.control_runs(true)?,
-                store.control_pending_inbox(None)?,
-                store.control_pending_approvals()?,
-            ))
-        })
-        .await?;
+        let workers = state.threads.as_ref().map(|threads| threads.store());
+        let (threads, queued, links, runs, inbox, approvals, decisions, proposed_worker_threads) =
+            crate::blocking::run(move || {
+                Ok((
+                    store.control_threads()?,
+                    store.control_queued_turns(None)?,
+                    store.control_thread_links(None)?,
+                    store.control_runs(true)?,
+                    store.control_pending_inbox(None)?,
+                    store.control_pending_approvals()?,
+                    store.control_pending_decision_kinds(
+                        super::user_decisions::PENDING_DECISION_SCAN,
+                    )?,
+                    workers
+                        .map(|store| store.proposed_worker_threads())
+                        .transpose()?,
+                ))
+            })
+            .await?;
         let queued_counts = queued
             .iter()
             .fold(HashMap::<String, usize>::new(), |mut map, item| {
@@ -161,6 +169,17 @@ impl RunManager {
             queued_turns,
             pending_inputs,
             pending_approvals,
+            pending_decisions: Some(
+                decisions
+                    .into_iter()
+                    .filter_map(|(id, kind)| {
+                        serde_json::from_value(Value::String(kind))
+                            .ok()
+                            .map(|kind| (id, kind))
+                    })
+                    .collect(),
+            ),
+            proposed_worker_threads,
         })
     }
 
@@ -251,6 +270,7 @@ impl RunManager {
             mailbox_context: Vec::new(),
             preview_runtime: None,
             answers_decision: None,
+            review_from_model: None,
             unattended: false,
         };
         let resolver = ModelInputResolver {

@@ -67,8 +67,23 @@ fn clean(value: Option<&str>) -> Option<&str> {
 /// repeated, so a long thread does not pay for the same memory every turn.
 /// `None` when there is nothing new to inject.
 pub fn recall_context(hits: &[MemoryGraphHit], earlier_blocks: &[&str]) -> Option<String> {
-    let mut entries: Vec<String> = Vec::new();
-    let mut considered = 0;
+    context_with_brief(hits, earlier_blocks, None)
+}
+
+pub(crate) fn context_with_brief(
+    hits: &[MemoryGraphHit],
+    earlier_blocks: &[&str],
+    brief: Option<&str>,
+) -> Option<String> {
+    let mut entries = Vec::new();
+    if let Some(text) = brief {
+        let entry = format!("1. [scope=project | kind=brief | source=user] {text}");
+        let shown = format!("{entry}\n");
+        if !earlier_blocks.iter().any(|block| block.contains(&shown)) {
+            entries.push(entry);
+        }
+    }
+    let mut considered = entries.len();
     for hit in hits {
         if considered == RECALL_MAX_ITEMS {
             break;
@@ -195,6 +210,20 @@ mod tests {
             },
             score: 1.0,
         }
+    }
+
+    #[test]
+    fn project_brief_shares_recall_budget_and_leaves_room_for_small_hits() {
+        let brief = "猫".repeat(crate::MAX_PROJECT_BRIEF_CHARS);
+        let hits = [
+            hit("global", "long", &"z".repeat(5000)),
+            hit("global", "small", "fits"),
+        ];
+        let text = context_with_brief(&hits, &[], Some(&brief)).unwrap();
+        assert!(text.contains(&brief));
+        assert!(text.contains("small: fits"));
+        assert!(!text.contains("long:"));
+        assert!(estimate_tokens(&text) <= RECALL_MAX_TOKENS);
     }
 
     fn scope(kind: &str, locator: &str) -> (String, String) {

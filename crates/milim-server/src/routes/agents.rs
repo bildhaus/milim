@@ -786,7 +786,7 @@ impl RunContext {
     }
 }
 
-fn canonical_workspace(path: PathBuf) -> milim_core::Result<PathBuf> {
+pub(super) fn canonical_workspace(path: PathBuf) -> milim_core::Result<PathBuf> {
     let canonical = std::fs::canonicalize(&path).map_err(|error| {
         Error::InvalidRequest(format!("invalid workspace {}: {error}", path.display()))
     })?;
@@ -3211,6 +3211,7 @@ pub(crate) fn control_agent_stream(
     context_window_tokens: Option<u32>,
     step_hook: Arc<dyn milim_agents::AgentStepHook>,
     user_decisions: bool,
+    review: bool,
 ) -> milim_core::Result<(ControlAgentStream, Option<String>)> {
     let run_context = RunContext::from_control(st, workspace, privacy)?;
     let service = service_for_run(st, &run_context);
@@ -3263,7 +3264,11 @@ pub(crate) fn control_agent_stream(
         linked_thread_grants,
     };
     let spec = NativeRunSpec {
-        kind: NativeRunKind::Control,
+        kind: if review {
+            NativeRunKind::Review
+        } else {
+            NativeRunKind::Control
+        },
         model,
         run_id: message_id,
         thread_id: Some(thread_id),

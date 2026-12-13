@@ -40,6 +40,7 @@ import { usePaneResize } from "../ui/usePaneResize";
 import { useTheme } from "../theme/store";
 import type { GitPanelView } from "./GitPanel";
 import { useContextMenu } from "./ContextMenu";
+import { AttentionInbox } from "./AttentionInbox";
 import { HoverScrollText } from "./HoverScrollText";
 import { PaneResizeHandle } from "./PaneResizeHandle";
 import { SheetDialog } from "./SheetDialog";
@@ -2239,6 +2240,7 @@ export function Sidebar({
               <Search size={15} />
               <span>Search</span>
             </button>
+            <AttentionInbox sessions={sessions} onOpen={closeThreadBar} />
             <div className="thread-bar-new-chat">{newChatButton}</div>
             <button className="thread-bar-action" type="button" onClick={(event) => { closeThreadBar(); openThreadBarProjectMenu(event); }} aria-label="New project">
               <Folder size={15} />
@@ -2446,6 +2448,7 @@ export function Sidebar({
             >
               <Search size={15} />
             </button>
+            <AttentionInbox sessions={sessions} />
             {collapsedStatusSessions.length > 0 && (
               <div className="sidebar-rail-status" aria-label="Thread activity">
                 {collapsedStatusSessions.map((session) => {
@@ -2513,6 +2516,7 @@ export function Sidebar({
               onChange={(e) => setQuery(e.target.value)}
             />
           </label>
+          <AttentionInbox sessions={sessions} />
           <div className={"projects-actions" + (projectMenuOpen ? " open" : "")} ref={projectMenuRef}>
             <button
               className="section-icon-btn"

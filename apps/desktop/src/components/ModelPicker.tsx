@@ -57,6 +57,8 @@ export function ModelPicker({
   toolIntent,
   planMode,
   onModel,
+  onCompare,
+  onAutoRoute,
   onManageProviders,
   onManageMcp,
   onManageMemory,
@@ -79,6 +81,8 @@ export function ModelPicker({
   toolIntent?: boolean;
   planMode?: boolean;
   onModel: (selection: ModelPickerSelection) => void;
+  onCompare?: () => void;
+  onAutoRoute?: () => void;
   onManageProviders?: () => void;
   onManageMcp?: () => void;
   onManageMemory?: () => void;
@@ -139,6 +143,29 @@ export function ModelPicker({
       </div>
       <div className="mp-list" onScroll={() => effortMenu && setEffortMenu(null)}>
         <>
+            {(onAutoRoute || onCompare) && !q.trim() && (
+              <div className="mp-item">
+                {onAutoRoute && <button
+                  type="button"
+                  className="mp-auto-route"
+                  data-testid="auto-route"
+                  onClick={() => {
+                    onClose();
+                    onAutoRoute();
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span className="mp-title">
+                    <span className="mp-name">Auto for this draft</span>
+                    <span className="mp-route">Current + favorites</span>
+                  </span>
+                </button>}
+                {onCompare && (
+                  <button type="button" className="mp-foot-btn" data-testid="compare-models"
+                    onClick={() => { onClose(); onCompare(); }}>Compare models</button>
+                )}
+              </div>
+            )}
             {groups.length === 0 && (
               <div className="mp-empty" role="status">
                 {favoritesOnly ? "No favorites yet." : emptyMessage ?? "No models - add a provider."}

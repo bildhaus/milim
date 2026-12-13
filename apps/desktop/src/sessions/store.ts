@@ -304,6 +304,9 @@ export interface PendingHotSwap {
 }
 
 export interface RetryWorkspace {
+  comparisonModel?: string;
+  comparisonError?: string;
+  comparisonWinner?: string;
   sourceSessionId: string;
   sourceMessageId?: string;
   originalFolder: string;
@@ -566,6 +569,9 @@ function normalizeRetryWorkspace(value: unknown): RetryWorkspace | undefined {
   const required = ["sourceSessionId", "originalFolder", "worktreeFolder", "baseCheckpoint"] as const;
   if (required.some((key) => typeof raw[key] !== "string" || !(raw[key] as string).trim())) return undefined;
   return {
+    comparisonModel: stringValue(raw.comparisonModel),
+    comparisonError: stringValue(raw.comparisonError),
+    comparisonWinner: stringValue(raw.comparisonWinner),
     sourceSessionId: (raw.sourceSessionId as string).trim(),
     sourceMessageId: typeof raw.sourceMessageId === "string" && raw.sourceMessageId.trim()
       ? raw.sourceMessageId.trim()
@@ -2008,7 +2014,7 @@ interface SessionState {
   getNewUserChatSettings: (settings?: ThreadSettingsPatch) => ThreadSettings;
   newUserChat: (settings?: ThreadSettingsPatch, id?: string) => string;
   forkSession: (id: string, throughMessageIndex?: number) => string | null;
-  installCanonicalSession: (session: Session, activateIfId: string) => void;
+  installCanonicalSession: (session: Session, activateIfId: string | null) => void;
   importSession: (
     session: Partial<Omit<Session, "settings">> & {
       settings?: ThreadSettingsPatch;
@@ -2359,7 +2365,7 @@ export const useSessions = create<SessionState>()(
           return {
             sessions,
             activeId: st.activeId === activateIfId ? installed.id : st.activeId,
-            projects: upsertProject(st.projects, installed.settings?.folder ?? ""),
+            projects: upsertProject(st.projects, sessionProjectFolder(installed)),
             sidebar: normalizeSidebarState({ ...st.sidebar, sessionOrder: [installed.id, ...st.sidebar.sessionOrder] }, sessions),
           };
         }),

@@ -322,6 +322,7 @@ impl RunManager {
             mailbox_context: Vec::new(),
             preview_runtime: None,
             answers_decision: None,
+            review_from_model: None,
             unattended: false,
         };
         // Deliver under the target's thread lock, like a send or steer, so

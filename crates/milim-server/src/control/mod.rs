@@ -36,6 +36,7 @@ mod provider;
 mod queue;
 mod replay;
 mod run_config;
+pub mod tasks;
 mod threads;
 mod turns;
 mod user_decisions;
@@ -73,6 +74,10 @@ struct TurnSendPayloadV1 {
     /// The pending `ask_user` or `exit_plan_mode` decision this turn answers.
     #[serde(default)]
     answers_decision: Option<UserDecisionAnswerV1>,
+    /// Review this model’s work in Plan mode for one turn. The route is
+    /// provenance for an editable follow-up, never an automatic model switch.
+    #[serde(default)]
+    review_from_model: Option<String>,
     /// No person is present to answer decisions (a scheduled turn).
     #[serde(default)]
     unattended: bool,
@@ -106,12 +111,15 @@ struct AcceptedTurnV1 {
     preview_runtime: Option<ManagedPreviewRuntimeV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     answers_decision: Option<UserDecisionAnswerV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_from_model: Option<String>,
     #[serde(default)]
     unattended: bool,
 }
 
 struct ActiveRun {
     run_id: String,
+    review_from_model: Option<String>,
     steering: bool,
     stop: watch::Sender<bool>,
 }
@@ -144,6 +152,7 @@ pub struct RunManager {
     restore_admission: Arc<tokio::sync::RwLock<bool>>,
     host: RwLock<ControlHostRecord>,
     active: Mutex<HashMap<String, ActiveRun>>,
+    tasks: Mutex<Option<tasks::Board>>,
     queue_interrupts: Mutex<HashMap<String, String>>,
     command_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     thread_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -152,7 +161,8 @@ pub struct RunManager {
     attachment_uploads: Mutex<HashMap<String, PendingAttachmentUpload>>,
     /// Workspace checkpoints taken before active runs, keyed by run id, so
     /// the final assistant message can carry its undo point.
-    turn_checkpoints: Mutex<HashMap<String, Value>>,
+    turn_checkpoints: Mutex<HashMap<String, crate::routes::TurnCheckpoint>>,
+    checkpoint_locks: crate::keyed_lock::KeyedLocks,
     /// Each active native run's per-turn context message, keyed by run id,
     /// so the assistant message can carry it for byte-stable replay.
     turn_contexts: Mutex<HashMap<String, String>>,
@@ -196,6 +206,7 @@ impl RunManager {
             restore_admission: Arc::new(tokio::sync::RwLock::new(false)),
             host: RwLock::new(host),
             active: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(None),
             queue_interrupts: Mutex::new(HashMap::new()),
             command_locks: Mutex::new(HashMap::new()),
             thread_locks: Mutex::new(HashMap::new()),
@@ -203,6 +214,7 @@ impl RunManager {
             socket_tickets: Mutex::new(HashMap::new()),
             attachment_uploads: Mutex::new(HashMap::new()),
             turn_checkpoints: Mutex::new(HashMap::new()),
+            checkpoint_locks: Default::default(),
             turn_contexts: Mutex::new(HashMap::new()),
             harness_drains: Mutex::new(HashMap::new()),
             orphan_sweep_scheduled: AtomicBool::new(false),
@@ -408,6 +420,7 @@ impl RunManager {
     /// that does not finish in time is recorded as interrupted; a runtime
     /// that does not exit in time is killed, so none outlives milim.
     pub async fn shutdown(&self, timeout: Duration) {
+        self.stop_desktop_tasks();
         let deadline = tokio::time::Instant::now() + timeout;
         self.queue_interrupts
             .lock()

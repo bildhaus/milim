@@ -1,7 +1,8 @@
-//! Workspace checkpoints taken before a turn runs.
+//! Workspace snapshots at both boundaries of a turn.
 
+use crate::keyed_lock::KeyedLockLease;
 use milim_control_contract::FrozenRunConfigV1;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::RunManager;
 
@@ -18,18 +19,31 @@ impl RunManager {
         let Some(folder) = turn_checkpoint_folder(config) else {
             return;
         };
+        // A new run must not start writing while the previous run is still
+        // taking its final snapshot. Only the two boundaries hold this lock.
+        let lease = KeyedLockLease::acquire(&self.checkpoint_locks, &folder.to_string_lossy());
+        let _guard = lease.lock().await;
         let label = run_id.to_string();
         let outcome = tokio::task::spawn_blocking(move || {
             crate::routes::turn_workspace_checkpoint(&folder, &label)
         })
         .await;
         let data = match outcome {
-            Ok(Ok(checkpoint)) => {
-                let checkpoint = serde_json::to_value(checkpoint).unwrap_or(Value::Null);
-                self.turn_checkpoints
+            Ok(Ok(mut checkpoint)) => {
+                let mut active = self
+                    .turn_checkpoints
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(run_id.to_string(), checkpoint.clone());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Concurrent writers to one checkout cannot be attributed to
+                // either chat. Keep the restore points but disable turn undo.
+                for other in active
+                    .values_mut()
+                    .filter(|other| other.root == checkpoint.root)
+                {
+                    other.overlap = true;
+                    checkpoint.overlap = true;
+                }
+                active.insert(run_id.to_string(), checkpoint.clone());
                 json!({ "status": "created", "checkpoint": checkpoint })
             }
             Ok(Err(skip)) => json!({
@@ -44,6 +58,36 @@ impl RunManager {
             }),
         };
         let _ = self.persist_and_emit(thread_id, Some(run_id), "workspace_checkpoint", data);
+    }
+
+    pub(super) async fn complete_turn_workspace(&self, run_id: &str) {
+        let active = || {
+            self.turn_checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let Some(folder) = active().get(run_id).map(|item| item.folder.clone()) else {
+            return;
+        };
+        let lease = KeyedLockLease::acquire(&self.checkpoint_locks, &folder);
+        let _guard = lease.lock().await;
+        let Some(checkpoint) = active().remove(run_id) else {
+            return;
+        };
+        if checkpoint.overlap {
+            return;
+        }
+        let root = std::path::PathBuf::from(checkpoint.root);
+        let start = checkpoint.reference;
+        match tokio::task::spawn_blocking(move || {
+            crate::routes::complete_turn_checkpoint(&root, Some(start))
+        })
+        .await
+        {
+            Ok(result) if result.ok => {}
+            Ok(result) => tracing::warn!(run_id, "Turn snapshot unavailable: {}", result.message),
+            Err(error) => tracing::warn!(run_id, "Turn snapshot failed: {error}"),
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { ModelInfo, ProviderInfo } from "../src/api.js";
-import { assessHotSwap, nativeRuntimeIsStale } from "../src/lib/hotSwap.js";
+import { assessHotSwap, nativeRuntimeIsStale, reviewFindings, reviewFixDraft } from "../src/lib/hotSwap.js";
 
 const providers: ProviderInfo[] = [{
   id: "ready",
@@ -115,3 +115,17 @@ assert.equal(assessHotSwap({
   providers,
   session: stalePi,
 }).nativeSessionStale, true);
+
+const findings = reviewFindings(
+  "Findings\n1. src/a.ts:12 — guard nulls.\n   Add a case.\n2) src/b.ts:5 — stale cache.\n\nNo tests run.",
+);
+assert.deepEqual(findings, [
+  "1. src/a.ts:12 — guard nulls.\n   Add a case.",
+  "2) src/b.ts:5 — stale cache.",
+]);
+assert.deepEqual(reviewFindings("Summary\n\n- First\n- Second"), ["- First", "- Second"]);
+assert.deepEqual(reviewFindings("A wrapped\nparagraph.\n\nAnother."), ["A wrapped\nparagraph.", "Another."]);
+assert.deepEqual(reviewFindings("  "), []);
+const fix = reviewFixDraft([findings[0]]);
+assert.match(fix, /> 1\. src\/a\.ts:12 — guard nulls\.\n>    Add a case\./);
+assert(!fix.includes("src/b.ts"), "an unchecked finding must not be included in the fix draft");

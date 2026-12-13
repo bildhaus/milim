@@ -208,6 +208,17 @@ async fn turns_checkpoint_git_workspaces_and_report_skips() {
         .unwrap();
     assert_eq!(message["workspaceCheckpoint"]["ref"], reference.as_str());
 
+    std::fs::write(repo.join("notes.txt"), "after turn\n").unwrap();
+    manager.complete_turn_workspace("run-checkpoint").await;
+    let end = reference.replace("refs/milim/checkpoints/", "refs/milim/turn-ends/");
+    let snapshot = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show", &format!("{end}:notes.txt")])
+        .output()
+        .unwrap();
+    assert_eq!(snapshot.stdout, b"after turn\n");
+
     // Plan mode never changes files, so it takes no checkpoint.
     config.plan_mode = true;
     manager
@@ -228,6 +239,30 @@ async fn turns_checkpoint_git_workspaces_and_report_skips() {
     assert_eq!(items[1]["status"], "skipped");
     assert_eq!(items[1]["reason"], "not_git");
 
+    config.workspace = Some(repo.to_string_lossy().to_string());
+    for run in ["writer-a", "writer-b"] {
+        manager
+            .checkpoint_turn_workspace("thread-fixture", run, &config)
+            .await;
+    }
+    for run in ["writer-a", "writer-b"] {
+        manager.complete_turn_workspace(run).await;
+    }
+    let ends = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/milim/turn-ends/",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ends.stdout).trim(),
+        end,
+        "overlapping runs must not publish mixed diffs"
+    );
     config.tool_mode = "none".into();
     assert!(turn_checkpoint_folder(&config).is_none());
     config.adapter = "codex".into();
@@ -2924,6 +2959,7 @@ async fn inbox_steering_requires_the_exact_active_steer_capable_run() {
                 mailbox_context: Vec::new(),
                 preview_runtime: None,
                 answers_decision: None,
+                review_from_model: None,
                 unattended: false,
             })
             .unwrap(),
@@ -2940,6 +2976,7 @@ async fn inbox_steering_requires_the_exact_active_steer_capable_run() {
         "thread-fixture".into(),
         ActiveRun {
             run_id: "run-active".into(),
+            review_from_model: None,
             steering: false,
             stop: stop.clone(),
         },
@@ -3148,6 +3185,7 @@ async fn linked_threads_freeze_reads_and_support_durable_mailbox_waits() {
                 mailbox_context: Vec::new(),
                 preview_runtime: None,
                 answers_decision: None,
+                review_from_model: None,
                 unattended: false,
             },
             json!({
@@ -3291,6 +3329,7 @@ async fn linked_threads_freeze_reads_and_support_durable_mailbox_waits() {
         "target".into(),
         ActiveRun {
             run_id: "already-running".into(),
+            review_from_model: None,
             steering: false,
             stop: busy_stop,
         },
@@ -3378,6 +3417,7 @@ async fn linked_threads_freeze_reads_and_support_durable_mailbox_waits() {
         "target".into(),
         ActiveRun {
             run_id: "steerable-target-run".into(),
+            review_from_model: None,
             steering: true,
             stop: steer_stop,
         },
@@ -3860,4 +3900,132 @@ async fn command_finishes_after_its_caller_goes_away() {
         serde_json::from_str(&receipt.expect("command completed").result_json).unwrap();
     assert_eq!(result.status, ControlCommandStatusV1::Accepted);
     assert_eq!(manager.store.control_runs(false).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_tasks_verify_real_diffs_and_bound_retries() {
+    use super::tasks::Action;
+    let (manager, state) = manager_and_state();
+    let path = std::env::temp_dir().join(format!("milim-check-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&path).unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .current_dir(&path)
+            .args(args)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    std::fs::write(path.join("file.txt"), "before\n").unwrap();
+    git(&["add", "file.txt"]);
+    let mut create = create_command("tasks-chat", "mock-echo");
+    create.payload["settings"]["folder"] = json!(path);
+    manager.command(state.clone(), None, create).await.unwrap();
+    let add = |id: String| Action::Add {
+        id,
+        thread: "thread-fixture".into(),
+        folder: path.to_string_lossy().into_owned(),
+        model: "mock-echo".into(),
+        prompt: "Implement this".into(),
+        priority: 1,
+        check: Some(tasks::Check::Git),
+        retries: 1,
+    };
+    let act = |action| manager.desktop_tasks(state.clone(), action).unwrap();
+    let wait = |index: usize| async move {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let row = act(Action::List)["tasks"][index].clone();
+                if !matches!(
+                    row["status"].as_str(),
+                    Some("running" | "checking" | "queued")
+                ) {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let id = Uuid::new_v4().to_string();
+    act(add(id.clone()));
+    assert_eq!(act(add(id))["tasks"].as_array().unwrap().len(), 1);
+    let finished = wait(0).await;
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(finished["attempts"][0]["passed"], true);
+    std::fs::write(path.join("file.txt"), "bad  \n").unwrap();
+    act(add(Uuid::new_v4().to_string()));
+    act(add(Uuid::new_v4().to_string()));
+    let failed = wait(1).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(failed["attempts"][1]["passed"], false);
+    assert_eq!(wait(2).await["status"], "paused");
+    let reopened = RunManager::new(manager.store.clone(), "Fixture").unwrap();
+    assert_eq!(
+        reopened.desktop_tasks(state.clone(), Action::List).unwrap()["tasks"][2]["status"],
+        "paused"
+    );
+    assert!(serde_json::from_value::<tasks::Check>(json!("npm test && other")).is_err());
+    assert!(manager
+        .desktop_tasks(state.clone(), Action::Limit { limit: 0 })
+        .is_err());
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[tokio::test]
+async fn desktop_tasks_prioritize_and_cancel_without_stopping_other_chats() {
+    use super::tasks::Action;
+    let (manager, state) = manager_and_state();
+    manager
+        .command(
+            state.clone(),
+            None,
+            create_command("tasks-chat", "mock-echo"),
+        )
+        .await
+        .unwrap();
+    let act = |action| manager.desktop_tasks(state.clone(), action).unwrap();
+    let add = |priority| {
+        let id = Uuid::new_v4().to_string();
+        act(Action::Add {
+            id: id.clone(),
+            thread: "thread-fixture".into(),
+            model: "mock-echo".into(),
+            folder: "".into(),
+            prompt: "x".repeat(100),
+            priority,
+            check: None,
+            retries: 0,
+        });
+        id
+    };
+    add(1);
+    let low = add(0);
+    let high = add(2);
+    let list = act(Action::List);
+    assert_eq!(list["tasks"][0]["status"], "running");
+    assert_eq!(list["tasks"][1]["status"], "queued");
+    assert_eq!(list["tasks"][2]["status"], "queued");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while act(Action::List)["tasks"][2]["status"] == "queued" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        act(Action::Cancel { id: low })["tasks"][1]["status"],
+        "cancelled"
+    );
+    act(Action::Cancel { id: high });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while act(Action::List)["tasks"][2]["status"] != "cancelled" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
