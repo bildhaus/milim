@@ -62,7 +62,7 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       baseline: ${{ steps.plan.outputs.baseline }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check secret, model, and baseline
         id: plan
         shell: bash
@@ -100,7 +100,7 @@ jobs:
       MILIM_EVAL_TASKS: ${{ vars.MILIM_EVAL_GATE_TASKS || 'bugfix-paginate,run-tests-inventory,ci-log-timezone,multiturn-list-then-fix,multiturn-undo-last-change,approval-denied-generated-write' }}
       MILIM_EVAL_ARTIFACT_NAME: eval-results-gate
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Debug desktop build
         uses: ./.github/actions/desktop-debug-build
         with:
@@ -125,7 +125,7 @@ jobs:
       # evals/README.md).
       - name: Upload eval results
         if: ${{ always() }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-results-gate
           path: |
