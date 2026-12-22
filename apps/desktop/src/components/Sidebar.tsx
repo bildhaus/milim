@@ -1544,7 +1544,7 @@ export function Sidebar({
         id: "existing-folder",
         label: "Use an existing folder",
         icon: <Folder size={13} />,
-        action: () => useExistingFolder(),
+        action: () => pickExistingFolder(),
       },
     ], "Project actions", trigger, placement === "bottom" ? "above" : "below");
   }
@@ -1583,7 +1583,7 @@ export function Sidebar({
     closeThreadBar();
   }
 
-  async function useExistingFolder() {
+  async function pickExistingFolder() {
     if (!inTauri) {
       setProjectMenuOpen(false);
       return;
@@ -2534,7 +2534,7 @@ export function Sidebar({
                   <Plus size={13} />
                   <span>Start from scratch</span>
                 </button>
-                <button type="button" role="menuitem" onClick={() => void useExistingFolder()}>
+                <button type="button" role="menuitem" onClick={() => void pickExistingFolder()}>
                   <Folder size={13} />
                   <span>Use an existing folder</span>
                 </button>
