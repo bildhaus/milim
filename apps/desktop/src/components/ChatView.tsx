@@ -19,20 +19,15 @@ import {
   type ArtifactFileStatus,
   type ArtifactOpenTarget,
   type ArtifactWritePreview,
-  type ChatApprovalRequest,
   type ChatArtifact,
   type ChatAttachment,
   type ChatMessage,
   type ChatStreamPart,
-  type ChildThreadInfo,
   type CodexLoginEvent,
   type ControlPendingInputV1,
   type ControlQueuedTurnV1,
   type ControlTimelineItemV1,
   type CustomSlashCommand,
-  type DelegationPolicy,
-  type HarnessEvent,
-  type MediaGenerationResult,
   type MemoryNotice,
   type ModelInfo,
   type PreviewAppFile,
@@ -96,8 +91,6 @@ import {
   retryWorkerTask,
   runWorkspaceGitAction,
   saveArtifactFile,
-  searchGraphMemory,
-  selectSkills,
   sendControlCommand,
   sendControlCommandWithRetry,
   setComputerUse,
@@ -107,12 +100,8 @@ import {
   stopChildThread,
   stopWorker,
   stopWorkerRun,
-  streamAgentRun,
-  streamChat,
-  streamChildThreadEvents,
   streamCodexDeviceLogin,
   streamControlEvents,
-  streamHarnessRun,
   streamWorkerRunEvents,
   wireMessageContent,
 } from "../api";
@@ -154,7 +143,6 @@ import {
 } from "../lib/artifactRevisions";
 import {
   appendWorkerRunSynthesisOnce,
-  rememberWorkerThreadEvent,
   workerRunReadyForSynthesis,
   workerRunSynthesisId,
 } from "../lib/workerRuns";
@@ -258,11 +246,9 @@ import {
 } from "../lib/modelPicker";
 import { assessHotSwap, type HotSwapAssessment } from "../lib/hotSwap";
 import {
-  approvalWaitDuration,
   combineCostSources,
   costSnapshotForAmount,
   estimateResponseCostUsd,
-  responseMetricsForTurn,
   summarizeMilimUsage,
   summarizeThreadMetricsBreakdown,
 } from "../lib/usageMetrics";
@@ -276,39 +262,22 @@ import {
   previewRuntimeKeyForThread,
 } from "../lib/previewRuntimeKeys";
 import { listenForPreviewOpenUrl } from "../lib/previewWebview";
-import { statusPart } from "../lib/turnEvents";
 import { controlAttention, useControlAttention } from "../lib/attention";
 import { userDecisionAnswer } from "../lib/userDecisions";
 import {
-  accountRuntimeNotReadyForTurn,
   appendUserTurn,
   editResendConversation,
-  prepareTurnOutbound,
   regenerateTurnConversation,
   resolveTurnSetup,
   type AccountRuntimeReady,
-  type PrepareTurnOutboundOptions,
 } from "../lib/turnContext";
 import {
   looksLikeMcpToolRequest,
   looksLikeMemoryWriteRequest,
   looksLikeScheduleRequest,
-  prepareTurnPromptContext,
-  resolveTurnToolApproval,
 } from "../lib/turnPrompt";
 import {
-  CLAUDE_SESSION_RECOVERY_REQUIRED,
   accountRuntimeInputFromMessages,
-  createAgentRunEventHandler,
-  createTurnAssistantStarter,
-  createTurnMetricsCapture,
-  createTurnRunTraceState,
-  finalizeTurnRuntime,
-  handleTurnRuntimeError,
-  isGoogleWorkspaceEditTool,
-  runModelChatTurn,
-  runSelectedAccountRuntimeTurn,
-  runToolAgentTurn,
   utilityAccountRuntimeMilimContext,
 } from "../lib/turnRuntime";
 import {
@@ -320,19 +289,20 @@ import {
 import {
   claimTurnGeneration,
   releaseTurnGeneration,
-  startTurnStream,
 } from "../lib/turnStream";
-import { checkpointWorkspaceBeforeTurn } from "../lib/turnWorkspace";
 import {
+  completedToolNames,
   controlAttachments,
   controlQueuedMessage,
   canonicalNativeSessionAction,
   hostBusySessionIdsFromBootstrap,
+  isGoogleWorkspaceEditTool,
   mailboxMessagesFromTimeline,
   mergeMailboxMessages,
   mergeModelChangeMessages,
   mergeControlRunMessages,
   modelChangeMessagesFromTimeline,
+  nativeWorkerLifecycles,
   pendingInputsAfterProjection,
   pendingSteerMessages,
   pollControlRun,
@@ -340,7 +310,6 @@ import {
   shouldReconcileControlRunProjection,
   shouldQueueCanonicalFollowup,
 } from "../lib/canonicalControl.js";
-import { createChatMessageId } from "../lib/messageIds.js";
 import {
   syncCanonicalAccountProfile,
   syncCanonicalExecutionSettings,
@@ -710,10 +679,10 @@ type RunTurnResult = {
 type RunTurnOptions = {
   /** Edit and resend: the stored user message this turn replaces. */
   replaceMessageId?: string;
-  toolApprovalGrant?: boolean;
-  claudeSessionRecoveryGrant?: boolean;
-  delegationPolicyOverride?: DelegationPolicy;
-  canonicalAction?: "send" | "regenerate";
+  /** Defaults to sending the conversation's last user message. */
+  canonicalAction?: "send" | "regenerate" | "join_worker_run" | "continue_solo";
+  /** The run that `join_worker_run` and `continue_solo` act on. */
+  workerRunId?: string;
 };
 
 type CanonicalModelWrite = {
@@ -721,28 +690,6 @@ type CanonicalModelWrite = {
   promise: Promise<void>;
 };
 
-type ToolApprovalScope = ChatApprovalRequest["scope"];
-
-function toolApprovalMessage(
-  scope: ToolApprovalScope,
-  model: string,
-  detail?: string,
-): ChatMessage {
-  const kind =
-    scope === "claude_session_recovery" ? "claude_session_recovery" : "tool";
-  return {
-    role: "assistant",
-    content: "",
-    approval: {
-      kind,
-      scope,
-      status: "pending",
-      requestedAt: Date.now(),
-      model: model.trim() || undefined,
-      detail,
-    },
-  };
-}
 
 function resolveApprovalMessage(
   message: ChatMessage,
@@ -767,71 +714,6 @@ function executePlanPrompt(plan: string): string {
     "Approved plan:",
     plan,
   ].join("\n");
-}
-
-function codexImageMediaResult(
-  ev: Extract<HarnessEvent, { type: "image_generated" }>,
-  model: string,
-): MediaGenerationResult {
-  return {
-    id: ev.id || attachmentId(),
-    object: "media.generation",
-    provider_id: "codex",
-    provider: "Codex",
-    provider_kind: "openai_compatible",
-    kind: "image",
-    model,
-    status: ev.status || "completed",
-    output: ev.revised_prompt ?? undefined,
-    media: [{ url: ev.url, kind: "image", mime: "image/png" }],
-    urls: { web: ev.url },
-    privacy: { mode: "off", redacted: false, detections: 0, kinds: "" },
-    raw: ev,
-  };
-}
-
-function appendAssistantMediaResult(
-  sessionId: string,
-  result: MediaGenerationResult,
-): void {
-  const store = useSessions.getState();
-  const session = store.sessions.find((item) => item.id === sessionId);
-  if (!session) return;
-  const messages = session.messages.slice();
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.role !== "assistant") continue;
-    const current = message.mediaResults ?? [];
-    const mediaResults = current.some(
-      (item) =>
-        item.provider_id === result.provider_id && item.id === result.id,
-    )
-      ? current.map((item) =>
-          item.provider_id === result.provider_id && item.id === result.id
-            ? result
-            : item,
-        )
-      : [...current, result];
-    messages[index] = { ...message, mediaResults };
-    store.setMessages(sessionId, messages, { autoTitle: false });
-    return;
-  }
-}
-
-function attachAssistantWorkspaceCheckpoint(
-  sessionId: string,
-  checkpoint: WorkspaceCheckpoint,
-): void {
-  const store = useSessions.getState();
-  const session = store.sessions.find((item) => item.id === sessionId);
-  if (!session) return;
-  const messages = session.messages.slice();
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role !== "assistant") continue;
-    messages[index] = { ...messages[index], workspaceCheckpoint: checkpoint };
-    store.setMessages(sessionId, messages, { autoTitle: false });
-    return;
-  }
 }
 
 function compactText(value: string, max = 96): string {
@@ -1210,7 +1092,6 @@ export function ChatView({
   const prependMessagePage = useSessions((s) => s.prependMessagePage);
   const markArtifactSaved = useSessions((s) => s.markArtifactSaved);
   const upsertVirtualFiles = useSessions((s) => s.upsertVirtualFiles);
-  const commitResponseMetrics = useSessions((s) => s.commitResponseMetrics);
   const setSessionContextPanelOpen = useSessions((s) => s.setContextPanelOpen);
   const setSessionContextSectionCollapsed = useSessions(
     (s) => s.setContextSectionCollapsed,
@@ -1268,9 +1149,6 @@ export function ChatView({
   const toggleSidebar = useUiPreferences((s) => s.toggleSidebar);
   const verticalSidebarOpen = threadNavigationPlacement === "sidebar" && sidebarOpen;
   const autoTitleChats = useUiPreferences((s) => s.autoTitleChats);
-  const experimentalHashlinePatch = useUiPreferences(
-    (s) => s.experimentalHashlinePatch,
-  );
   const showEmptyChatRidgeline = useUiPreferences((s) => s.showEmptyChatRidgeline);
   const quickActionMode = useUiPreferences((s) => s.quickActionMode);
   const pinnedQuickActions = useUiPreferences((s) => s.pinnedQuickActions);
@@ -1430,7 +1308,6 @@ export function ChatView({
     runTurn,
   });
   useGoalRuns(inTauri && sessionsHydrated);
-  const persistingTurnIdsRef = useRef<Set<string>>(new Set());
   const canonicalRunIdsRef = useRef<Map<string, string>>(new Map());
   const canonicalModelWritesRef = useRef<Map<string, CanonicalModelWrite>>(new Map());
   const canonicalThreadMutationWritesRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -1847,9 +1724,6 @@ export function ChatView({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const {
     approvedWorkerRunsRef,
-    childThreadEventControllersRef,
-    childThreadEventsRef,
-    childThreadLiveIdsRef,
     resumingWorkerRunsRef,
     workerRunEventControllersRef,
     workerRunReconcileRetriesRef,
@@ -2173,95 +2047,6 @@ export function ChatView({
     return () => window.removeEventListener("milim:show-attention", jumpToLatest);
   }, [activeId, messageWindowStart, maximumMessageWindowStart]);
 
-  function isLiveChildThread(thread: ChildThreadInfo): boolean {
-    return thread.status === "queued" || thread.status === "running";
-  }
-
-  function stopChildThreadEventsIfIdle(parentId: string) {
-    const live = childThreadLiveIdsRef.current.get(parentId);
-    if (live?.size) return;
-    childThreadLiveIdsRef.current.delete(parentId);
-    const controller = childThreadEventControllersRef.current.get(parentId);
-    if (!controller) return;
-    controller.abort();
-    childThreadEventControllersRef.current.delete(parentId);
-  }
-
-  function applyPushedChildThreadEvent(parentId: string, ev: AgentEvent) {
-    const thread = ev.thread;
-    if (!thread || thread.parent_id !== parentId) return;
-    if (thread.run_id?.trim()) return;
-    const live =
-      childThreadLiveIdsRef.current.get(parentId) ?? new Set<string>();
-    childThreadLiveIdsRef.current.set(parentId, live);
-    if (isLiveChildThread(thread)) live.add(thread.id);
-    else live.delete(thread.id);
-
-    const store = useSessions.getState();
-    const events = ev.event
-      ? rememberWorkerThreadEvent(childThreadEventsRef.current, ev.event)
-      : childThreadEventsRef.current.get(thread.id);
-    if (ev.type === "child_thread_started") {
-      store.upsertChildThread(parentId, thread, events);
-    } else if (
-      ev.type === "child_thread_event" ||
-      ev.type === "child_thread_done" ||
-      ev.type === "child_thread_error" ||
-      ev.type === "child_thread_stopped"
-    ) {
-      store.updateChildThread(thread, events);
-    }
-    if (
-      !isLiveChildThread(thread) &&
-      !generationControllersRef.current.has(parentId)
-    ) {
-      stopChildThreadEventsIfIdle(parentId);
-    }
-  }
-
-  function startChildThreadEvents(parentId: string) {
-    if (childThreadEventControllersRef.current.has(parentId)) return;
-    const controller = new AbortController();
-    childThreadEventControllersRef.current.set(parentId, controller);
-    childThreadLiveIdsRef.current.set(
-      parentId,
-      childThreadLiveIdsRef.current.get(parentId) ?? new Set(),
-    );
-    void (async () => {
-      let afterSeq = 0;
-      let retry = 0;
-      while (!controller.signal.aborted) {
-        try {
-          await streamChildThreadEvents(
-            parentId,
-            (event) => {
-              if (event.event?.seq)
-                afterSeq = Math.max(afterSeq, event.event.seq);
-              retry = 0;
-              applyPushedChildThreadEvent(parentId, event);
-            },
-            controller.signal,
-            afterSeq,
-          );
-        } catch (error) {
-          if (!controller.signal.aborted)
-            console.warn("child thread event stream failed", error);
-        }
-        if (controller.signal.aborted) break;
-        const live = childThreadLiveIdsRef.current.get(parentId);
-        if (!live?.size && !generationControllersRef.current.has(parentId))
-          break;
-        await waitForEventReconnect(controller.signal, retry);
-        retry = Math.min(retry + 1, 4);
-      }
-    })().finally(() => {
-        if (
-          childThreadEventControllersRef.current.get(parentId) === controller
-        ) {
-          childThreadEventControllersRef.current.delete(parentId);
-        }
-      });
-  }
 
   function applyWorkerRunEvent(event: AgentEvent) {
     const store = useSessions.getState();
@@ -2315,26 +2100,29 @@ export function ChatView({
         store.setWorkerRunPending(sessionId, canonical.run.id, false);
         return;
       }
-      setMessages(sessionId, nextMessages, { autoTitle: false });
       const settings = store.getSettings(sessionId);
       if (settings.goal.status === "waiting_for_worker_approval") {
+        setMessages(sessionId, nextMessages, { autoTitle: false });
         await runGoalInRust(sessionId, settings.model, {
           context: workerRunSynthesisMessage(canonical).content,
         });
         store.setWorkerRunPending(sessionId, canonical.run.id, false);
         return;
       }
-      const resumed = runTurn(
-        nextMessages,
+      const result = await runTurn(
+        currentMessages,
         settings.model,
-        { delegationPolicyOverride: "off" },
+        { canonicalAction: "join_worker_run", workerRunId: canonical.run.id },
         sessionId,
       );
-      store.setWorkerRunPending(sessionId, canonical.run.id, false);
-      void resumed.then((result) => {
-        if (result.status === "done")
-          void drainQueuedMessages(sessionId, settings.model);
-      });
+      if (result.status === "skipped" && result.error) {
+        retryWorkerRunReconciliation(canonical);
+        return;
+      }
+      // A failed join stays pending; Rust joins each run once.
+      if (result.status !== "error")
+        store.setWorkerRunPending(sessionId, canonical.run.id, false);
+      if (result.status === "done") void drainQueuedMessages(sessionId, settings.model);
     } catch (error) {
       console.warn("worker run reconciliation failed", error);
       retryWorkerRunReconciliation(record);
@@ -2487,7 +2275,6 @@ export function ChatView({
       if (running.has(id)) return;
       controller.abort();
       generationControllersRef.current.delete(id);
-      stopChildThreadEventsIfIdle(id);
     });
   }, [generatingSessionIds]);
 
@@ -3474,12 +3261,13 @@ export function ChatView({
       approvedWorkerRunsRef.current.delete(runId);
       if (record)
         store.setWorkerRunPending(record.run.parent_thread_id, runId, false);
-      store.upsertWorkerRun(await stopWorkerRun(runId));
       const conversation = regenerateTurnConversation(messages);
       if (conversation)
         await runTurnAndDrain(conversation, undefined, {
-          delegationPolicyOverride: "off",
+          canonicalAction: "continue_solo",
+          workerRunId: runId,
         });
+      else store.upsertWorkerRun(await stopWorkerRun(runId));
     } catch (error) {
       setChatNotice({
         tone: "error",
@@ -4928,30 +4716,6 @@ export function ChatView({
     }
   }
 
-  function requestClaudeSessionRecoveryCard(
-    sessionId: string,
-    convo: ChatMessage[],
-    selectedModel: string,
-    detail: string,
-  ) {
-    const next = [
-      ...convo.filter(
-        (message) =>
-          !(
-            message.approval?.kind === "claude_session_recovery" &&
-            message.approval.status === "pending"
-          ),
-      ),
-      toolApprovalMessage("claude_session_recovery", selectedModel, detail),
-    ];
-    setMessages(sessionId, next, { autoTitle: autoTitleChats });
-    setChatNotice({
-      tone: "warning",
-      message:
-        "Claude session recovery needs approval before milim stops a local Claude CLI process.",
-    });
-  }
-
   function updateApprovalAt(
     messageIndex: number,
     status: "approved" | "denied",
@@ -5007,29 +4771,16 @@ export function ChatView({
       return;
     const selectedModel = approval.model || requireChatModel();
     if (!selectedModel) return;
-    const approvedMessages = updateApprovalAt(messageIndex, "approved");
-    if (approval.kind === "claude_session_recovery") {
-      setChatNotice({
-        tone: "warning",
-        message:
-          "Claude session recovery approved. milim will try to stop the matching local Claude CLI process and retry.",
-      });
-      void runTurnAndDrain(approvedMessages, selectedModel, {
-        claudeSessionRecoveryGrant: true,
-      });
-      return;
-    }
+    updateApprovalAt(messageIndex, "approved");
     if (approval.scope === "goal") {
       void runGoalInRust(activeId, selectedModel);
       return;
     }
-    setChatNotice({
-      tone: "info",
-      message: "Tool access approved for this reply.",
-    });
-    void runTurnAndDrain(approvedMessages, selectedModel, {
-      toolApprovalGrant: true,
-    });
+    // Cards like this come from older versions. The turn runs again and asks
+    // for each tool it needs.
+    const conversation = regenerateTurnConversation(messages);
+    if (conversation)
+      void runTurnAndDrain(conversation, selectedModel, { canonicalAction: "regenerate" });
   }
 
   function denyToolApproval(messageIndex: number, message: ChatMessage) {
@@ -5978,7 +5729,8 @@ export function ChatView({
     const store = useSessions.getState();
     const managedPreviewRuntime = managedPreviewRuntimeForSession(store, sessionId);
     const last = convo[convo.length - 1];
-    if (!last || last.role !== "user") {
+    const action = options.canonicalAction ?? "send";
+    if (!last || (action === "send" && last.role !== "user")) {
       return {
         status: "error",
         messages: sessionMessages(sessionId, convo),
@@ -5986,7 +5738,7 @@ export function ChatView({
       };
     }
     // What to show again if the turn is refused.
-    const baseMessages = options.canonicalAction === "regenerate"
+    const baseMessages = action !== "send"
       ? convo
       : options.replaceMessageId
         ? sessionMessages(sessionId)
@@ -5995,7 +5747,7 @@ export function ChatView({
       await settleCanonicalThread(sessionId, selectedModel);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (options.canonicalAction !== "regenerate") {
+      if (action === "send") {
         setMessages(sessionId, baseMessages, { autoTitle: false });
       }
       notifyThread(sessionId, { tone: "error", message });
@@ -6019,19 +5771,29 @@ export function ChatView({
     // retry: the runtime may have accepted the turn.
     let sendUnconfirmed = false;
     let activeRunId: string | null = null;
-    if (options.canonicalAction !== "regenerate") {
+    if (action === "send") {
       setMessages(sessionId, convo, { autoTitle: autoTitleChats });
     }
     try {
       const command = await sendControlCommandWithRetry({
         command_id: createControlCommandId(),
         kind:
-          options.canonicalAction === "regenerate"
+          action === "regenerate"
             ? "turn.regenerate"
-            : "turn.send",
+            : action === "continue_solo"
+              ? "worker.continue_solo"
+              : "turn.send",
         thread_id: sessionId,
         payload:
-          options.canonicalAction === "regenerate"
+          action === "continue_solo"
+            ? { run_id: options.workerRunId ?? "" }
+            : action === "join_worker_run"
+            ? {
+                text: "",
+                worker_run_id: options.workerRunId ?? "",
+                ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
+              }
+            : action === "regenerate"
             ? {
                 ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
               }
@@ -6049,7 +5811,7 @@ export function ChatView({
         sendUnconfirmed = isAmbiguousControlFailure(error);
         throw error;
       });
-      if (last.reviewFromModel && (command.status === "accepted" || command.status === "queued")) {
+      if (action === "send" && last.reviewFromModel && (command.status === "accepted" || command.status === "queued")) {
         store.setPendingHotSwap(sessionId, undefined);
       }
       if (command.status === "queued") {
@@ -6064,10 +5826,14 @@ export function ChatView({
         throw new Error(command.message || `Control command ${command.status}.`);
       }
       accepted = true;
-      if (options.canonicalAction === "regenerate") {
+      if (action === "regenerate" || action === "continue_solo") {
         // The server has retired the previous reply (persisted or a failed
         // run's placeholder); drop it locally so the new run replaces it.
         setMessages(sessionId, convo, { autoTitle: false });
+      }
+      if (action === "continue_solo" && options.workerRunId) {
+        // Rust stopped the proposed run; its card must stop offering choices.
+        void getWorkerRun(options.workerRunId).then(store.upsertWorkerRun).catch(() => {});
       }
       if (options.replaceMessageId) {
         // Native sessions saw the replaced messages; Rust started new ones.
@@ -6096,11 +5862,27 @@ export function ChatView({
           && capabilities.steering
         ),
       });
+      let seenTools = 0;
+      let seenNativeWorkers = 0;
       const terminal = await pollControlRun(
         sessionId,
         runId,
         controller.signal,
         (items) => {
+          const tools = completedToolNames(items, runId);
+          for (const name of tools.slice(seenTools)) {
+            if (isGoogleWorkspaceEditTool(name))
+              window.dispatchEvent(new Event("milim-google-workspace-refresh"));
+            if (/(?:^|_)mcp_server_save$/.test(name))
+              void listTools().then(setComposerTools).catch(() => {});
+          }
+          seenTools = tools.length;
+          const lifecycles = nativeWorkerLifecycles(items, runId);
+          for (const lifecycle of lifecycles.slice(seenNativeWorkers))
+            store.upsertWorkerRun(
+              nativeWorkerRunRecord(lifecycle, sessionId, runId, selectedModel),
+            );
+          seenNativeWorkers = lifecycles.length;
           if (runtimeKind) syncCanonicalNativeSession(sessionId, runtimeKind, runId, items);
           const projected = projectControlRunMessages(items, runId);
           if (!projected.length) return;
@@ -6122,6 +5904,7 @@ export function ChatView({
       );
       await flushDeferredUserStateWrites("milim.sessions");
       if (terminal.status === "completed") {
+        void maybeGenerateAiThreadTitle(sessionId, selectedModel).catch(() => {});
         return { status: "done", messages: sessionMessages(sessionId) };
       }
       if (terminal.status === "cancelled" || terminal.status === "aborted") {
@@ -6141,7 +5924,7 @@ export function ChatView({
       // Only a definite rejection removes the optimistic user message. After
       // an unconfirmed send the runtime may be running the turn, so the
       // message stays and the notice says its delivery is unknown.
-      if (!accepted && !sendUnconfirmed && options.canonicalAction !== "regenerate") {
+      if (!accepted && !sendUnconfirmed && action === "send") {
         setMessages(sessionId, baseMessages, { autoTitle: false });
       }
       notifyThread(sessionId, {
@@ -6203,8 +5986,6 @@ export function ChatView({
         error: turnSetup.error,
       };
     }
-    const turnSettings = turnSetup.settings;
-    const turnActiveAgent = turnSetup.activeAgent;
     const turnModel = turnSetup.model;
     const latestUserAttachments = [...convo]
       .reverse()
@@ -6223,604 +6004,7 @@ export function ChatView({
         error: imageInputError,
       };
     }
-    const turnInstructions = turnSettings.instructions;
-    const turnFolder = turnSettings.folder;
-    const turnSandbox = turnSettings.sandbox;
-    const turnComputerUse = turnSettings.computerUse;
-    const turnMemory = turnSettings.memory;
-    const turnPrivacy = turnSettings.privacy;
-    const turnActiveAgentId = turnSettings.activeAgentId ?? null;
-    const turnToolApproval = turnSettings.toolApproval;
-    const turnDelegationPolicy =
-      options.delegationPolicyOverride ?? turnSettings.delegationPolicy;
-    const pendingHotSwap = useSessions
-      .getState()
-      .sessions.find((item) => item.id === id)?.pendingHotSwap;
-    const hotSwapReview =
-      pendingHotSwap?.toModel === turnSetup.model &&
-      pendingHotSwap.action === "review";
-    const turnPlanMode = turnSettings.planMode || hotSwapReview;
-    const turnReasoningEffort = reasoningEffortForThread(
-      turnSettings.reasoningEffortOverrides,
-      useSettings.getState().reasoningEffortByModel,
-      turnModel,
-      pickerModels,
-    );
-    const turnTitle = turnSetup.title;
-    const codexModel = turnSetup.codexModel;
-    const claudeModel = turnSetup.claudeModel;
-    const opencodeModel = turnSetup.opencodeModel;
-    const piModel = turnSetup.piModel;
-    const canonicalEligible =
-      options.toolApprovalGrant == null &&
-      options.claudeSessionRecoveryGrant == null &&
-      options.delegationPolicyOverride == null;
-    if (canonicalEligible) {
-      return runCanonicalControlTurn(convo, options, id, turnModel);
-    }
-    const store = useSessions.getState();
-    if (persistingTurnIdsRef.current.has(id)) {
-      return {
-        status: "skipped",
-        messages: sessionMessages(id, convo),
-        error: "This turn is still being saved.",
-      };
-    }
-    persistingTurnIdsRef.current.add(id);
-    try {
-      setMessages(id, convo, { autoTitle: autoTitleChats });
-      await flushDeferredUserStateWrites("milim.sessions");
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      setChatNotice({
-        tone: "error",
-        message: `milim could not save this turn, so it was not sent: ${detail}`,
-      });
-      return {
-        status: "error",
-        messages: sessionMessages(id, convo),
-        error: detail,
-      };
-    } finally {
-      persistingTurnIdsRef.current.delete(id);
-    }
-    const controller = claimTurnGeneration({
-      sessionId: id,
-      store,
-      generationControllersRef,
-    });
-    if (!controller) {
-      return {
-        status: "skipped",
-        messages: sessionMessages(id, convo),
-        error: "A turn is already running.",
-      };
-    }
-    let notReady: Awaited<ReturnType<typeof accountRuntimeNotReadyForTurn>>;
-    try {
-      notReady = await accountRuntimeNotReadyForTurn({
-        codexModel,
-        claudeModel,
-        opencodeModel,
-        piModel,
-        conversation: convo,
-        ensureCodexAccount,
-        ensureClaudeAccount,
-        ensureOpenCodeAccount,
-        ensurePiAccount,
-      });
-    } catch (e) {
-      releaseTurnGeneration({
-        sessionId: id,
-        store,
-        generationControllersRef,
-      });
-      throw e;
-    }
-    if (notReady) {
-      releaseTurnGeneration({
-        sessionId: id,
-        store,
-        generationControllersRef,
-      });
-      setMessages(id, notReady.messages, { autoTitle: autoTitleChats });
-      return {
-        status: notReady.status,
-        messages: sessionMessages(id, convo),
-        error: notReady.error,
-      };
-    }
-    const startedAt = Date.now();
-    let resultStatus: RunTurnResult["status"] = "done";
-    let resultError: string | undefined;
-    const turnId = attachmentId();
-    const assistantMessageId = createChatMessageId();
-    setChatNotice(null);
-
-    const { streamBatcher, append, appendThinking } = startTurnStream({
-      sessionId: id,
-      messageId: assistantMessageId,
-      store,
-      controller,
-    });
-    const assistantStart = createTurnAssistantStarter({
-      conversation: convo,
-      planMode: turnSettings.planMode,
-      setMessages: (nextMessages) =>
-        setMessages(id, nextMessages, { autoTitle: autoTitleChats }),
-      assistantMessageId,
-    });
-    const beginAssistant = assistantStart.beginAssistant;
-    const metricsCapture = createTurnMetricsCapture();
-    let promptContext: Awaited<ReturnType<typeof prepareTurnPromptContext>>;
-    try {
-      promptContext = await prepareTurnPromptContext({
-        sessionId: id,
-        threadTitle: turnTitle,
-        folder: turnFolder,
-        globalInstructions: useSettings.getState().globalInstructions,
-        instructions: turnInstructions,
-        planMode: turnPlanMode,
-        memory: turnMemory,
-        conversation: convo,
-        activeAgent: turnActiveAgent ?? null,
-        skills,
-        turnId,
-        codexModel,
-        claudeModel,
-        accountRuntimeKind: codexModel
-          ? "codex"
-          : claudeModel
-            ? "claude"
-            : opencodeModel
-              ? "opencode"
-              : piModel
-                ? "pi"
-                : undefined,
-        model: turnModel,
-        sandbox: turnSandbox,
-        computerUse: turnComputerUse,
-        privacy: turnPrivacy,
-        managedPreviewRuntime: managedPreviewRuntimeForSession(store, id),
-        previewSurface:
-          sidePanelVisible &&
-          (inspectorTab === "preview" || inspectorTab === "code") &&
-          previewRuntimeKeyForThread(id, turnFolder) === activePreviewRuntimeKey
-            ? activePreviewSurface
-            : null,
-        activeAgentId: turnActiveAgentId,
-        toolApproval: turnToolApproval,
-        toolApprovalGrant: false,
-        experimentalHashlinePatch,
-        delegationPolicy: turnDelegationPolicy,
-        workerModel: turnSettings.workerModel,
-        messageContent: wireMessageContent,
-        searchMemory: searchGraphMemory,
-        selectSkills,
-        virtualProjectFiles: turnFolder.trim()
-          ? []
-          : sessionVirtualProjectFiles(
-              store.sessions.find((session) => session.id === id),
-            ),
-        tools: composerTools,
-      });
-    } catch (e) {
-      releaseTurnGeneration({
-        sessionId: id,
-        store,
-        generationControllersRef,
-      });
-      throw e;
-    }
-    const { useTools, accountRuntimeMayUseTools, runMemoryContext } =
-      promptContext;
-    const toolApprovalDecision = resolveTurnToolApproval({
-      useTools,
-      accountRuntimeMayUseTools,
-      toolApproval: turnToolApproval,
-      planMode: turnPlanMode,
-      requestedGrant: options.toolApprovalGrant,
-    });
-    if (toolApprovalDecision.status === "denied") {
-      generationControllersRef.current.delete(id);
-      store.setSessionGenerating(id, false);
-      setMessages(id, convo, { autoTitle: autoTitleChats });
-      setChatNotice({ tone: "info", message: "Tool run canceled." });
-      return {
-        status: "skipped",
-        messages: sessionMessages(id, convo),
-        error: toolApprovalDecision.error,
-      };
-    }
-    const toolApprovalGrant = toolApprovalDecision.grant;
-    const toolContext = {
-      ...promptContext.toolContext,
-      tool_approval_grant: toolApprovalGrant,
-    };
-    let startCheckpoint: string | undefined;
-    const createWorkspaceCheckpoint = () =>
-      checkpointWorkspaceBeforeTurn({
-        sessionId: id,
-        turnId,
-        folder: turnFolder,
-        planMode: turnPlanMode,
-        useTools,
-        accountRuntimeMayUseTools,
-        setWorkspace,
-        runWorkspaceGitAction,
-        attachCheckpoint: (sessionId, checkpoint) => {
-          startCheckpoint = checkpoint.ref;
-          attachAssistantWorkspaceCheckpoint(sessionId, checkpoint);
-        },
-        appendStreamEvent: (targetId, part) =>
-          store.appendStreamEvent(targetId, assistantMessageId, part),
-      });
-
-    const { runRef, snapshot } = createTurnRunTraceState((run) =>
-      store.commitRun(id, assistantMessageId, run),
-    );
-    const commitLiveTurnMetrics = () => {
-      if (!assistantStart.state.started) return;
-      commitResponseMetrics(
-        id,
-        assistantMessageId,
-        responseMetricsForTurn({
-          startedAt,
-          endedAt: Date.now(),
-          pausedMs: approvalWaitDuration(runRef.current),
-          model: turnModel,
-          providers,
-          codexModel,
-          claudeModel,
-          usage: metricsCapture.state.usage,
-          costUsd: metricsCapture.state.costUsd,
-          costSource: metricsCapture.state.costSource,
-          limits: metricsCapture.state.limits,
-        }),
-      );
-    };
-    const captureAgentUsageDelta = (usage?: TokenUsage) => {
-      const totalUsage = metricsCapture.captureUsageDelta(usage);
-      if (!totalUsage) return;
-      commitLiveTurnMetrics();
-    };
-    const captureHarnessRuntimeMetrics = (
-      event: Parameters<typeof metricsCapture.captureRuntimeMetrics>[0],
-    ) => {
-      metricsCapture.captureRuntimeMetrics(event);
-      if (event.usage || typeof event.cost_usd === "number") commitLiveTurnMetrics();
-    };
-    const onToolCompleted = (name: string) => {
-      if (isGoogleWorkspaceEditTool(name)) {
-        window.dispatchEvent(new Event("milim-google-workspace-refresh"));
-      }
-    };
-    const onEvent = createAgentRunEventHandler({
-      runRef,
-      append,
-      appendThinking,
-      flush: () => streamBatcher.flush(),
-      discardStreamed: (contentBytes, reasoningBytes) =>
-        store.discardStreamContent(id, assistantMessageId, contentBytes, reasoningBytes),
-      appendStreamEvent: (part) =>
-        store.appendStreamEvent(id, assistantMessageId, part),
-      completeStreamEvent: (name, part, callId) =>
-        store.completeStreamEvent(id, assistantMessageId, name, part, callId),
-      appendMemoryNotice: (notice) =>
-        store.appendMemoryNotice(id, assistantMessageId, notice),
-      upsertChildThread: (thread) => store.upsertChildThread(id, thread),
-      updateChildThread: (thread) => store.updateChildThread(thread),
-      upsertWorkerRun: (record) => {
-        store.upsertWorkerRun(record);
-        startWorkerRunEvents(record);
-      },
-      onToolCompleted,
-      captureUsage: metricsCapture.captureUsage,
-      captureUsageDelta: captureAgentUsageDelta,
-      snapshot,
-    });
-    const onAgentEvent = (event: AgentEvent) => {
-      onEvent(event);
-      if (event.type === "tool_result" && event.name === "mcp_server_save") {
-        void listTools().then(setComposerTools).catch(() => {});
-      }
-    };
-    const prepareOutbound = (
-      contextMessages: ChatMessage[],
-      conversation: ChatMessage[],
-      options?: PrepareTurnOutboundOptions,
-    ) =>
-      prepareTurnOutbound({
-        sessionId: id,
-        contextMessages,
-        conversation,
-        model: turnModel,
-        models: pickerModels,
-        folder: turnFolder,
-        toolContext: promptContext.toolContext,
-        reasoningEffort: turnReasoningEffort,
-        compactionInFlightRef,
-        setChatNotice,
-        createCompactionCheckpoint,
-        clearAccountRuntime: (targetId) => store.clearAccountRuntime(targetId),
-        skipAutoCompaction: options?.skipAutoCompaction,
-        signal: options?.signal,
-        reservedContextMessages: options?.reservedContextMessages,
-        fixedCategories: options?.fixedCategories,
-      });
-
-    try {
-      if (codexModel || claudeModel || opencodeModel || piModel) {
-        const accountRuntime = useSessions
-          .getState()
-          .sessions.find((session) => session.id === id)?.accountRuntime;
-        const accountResult = await runSelectedAccountRuntimeTurn({
-          codexModel,
-          claudeModel,
-          opencodeModel,
-          piModel,
-          accountRuntime,
-          promptContext,
-          conversation: assistantStart.state.activeConversation,
-          prepareOutbound,
-          beginAssistant,
-          checkpointWorkspace: createWorkspaceCheckpoint,
-          workspace: turnFolder.trim() || undefined,
-          reasoningEffort: turnReasoningEffort,
-          toolApproval: turnToolApproval,
-          toolApprovalGrant,
-          planMode: turnPlanMode,
-          allowClaudeSessionRecovery: options.claudeSessionRecoveryGrant,
-          append,
-          appendThinking,
-          flush: () => streamBatcher.flush(),
-          appendStreamEvent: (part) =>
-            store.appendStreamEvent(id, assistantMessageId, part),
-          completeStreamEvent: (name, part) =>
-            store.completeStreamEvent(id, assistantMessageId, name, part),
-          captureRuntimeMetrics: captureHarnessRuntimeMetrics,
-          captureProviderLimit: metricsCapture.captureProviderLimit,
-          onToolCompleted,
-          onNativeWorker:
-            turnDelegationPolicy === "auto" &&
-            (turnToolApproval === "guarded" || turnPlanMode)
-              ? (lifecycle) =>
-                  store.upsertWorkerRun(
-                    nativeWorkerRunRecord(
-                      lifecycle,
-                      id,
-                      assistantMessageId,
-                      turnModel,
-                    ),
-                  )
-              : undefined,
-          setCodexThreadId: (threadId) =>
-            store.setAccountRuntime(id, { codexThreadId: threadId }),
-          appendImage: (ev) => {
-            appendAssistantMediaResult(
-              id,
-              codexImageMediaResult(ev, codexModel ?? ""),
-            );
-            store.appendStreamEvent(
-              id,
-              assistantMessageId,
-              statusPart(
-                "Generated image",
-                ev.revised_prompt ? compactText(ev.revised_prompt) : undefined,
-              ),
-            );
-          },
-          ensureClaudeSessionId: () =>
-            useSessions.getState().ensureClaudeSessionId(id),
-          setOpenCodeSessionId: (sessionId) =>
-            store.setAccountRuntime(id, { opencodeSessionId: sessionId }),
-          setPiSessionId: (sessionId) =>
-            store.setAccountRuntime(id, { piSessionId: sessionId }),
-          streamHarnessRun,
-          signal: controller.signal,
-          models: pickerModels,
-          runRef,
-          snapshot,
-        });
-        if (accountResult?.status === "skipped") {
-          resultStatus = "skipped";
-          resultError = accountResult.error;
-          if (
-            accountResult.error?.startsWith(CLAUDE_SESSION_RECOVERY_REQUIRED)
-          ) {
-            const detail = accountResult.error
-              .slice(CLAUDE_SESSION_RECOVERY_REQUIRED.length + 1)
-              .trim();
-            requestClaudeSessionRecoveryCard(
-              id,
-              sessionMessages(id).filter(
-                (message) => message.id !== assistantMessageId,
-              ),
-              turnModel,
-              detail,
-            );
-            resultError = undefined;
-          }
-        }
-      } else if (useTools) {
-        startChildThreadEvents(id);
-        const agentResult = await runToolAgentTurn({
-          promptContext,
-          conversation: assistantStart.state.activeConversation,
-          prepareOutbound,
-          beginAssistant,
-          checkpointWorkspace: createWorkspaceCheckpoint,
-          streamAgentRun,
-          agentId: turnActiveAgentId,
-          model: turnModel,
-          onEvent: onAgentEvent,
-          signal: controller.signal,
-          runMemoryContext,
-          toolContext,
-          reasoningEffort: turnReasoningEffort,
-          runRef,
-          snapshot,
-          workspace: turnFolder.trim() || undefined,
-          sourceSessionId: APP_SESSION_ID,
-          models: pickerModels,
-        });
-        if (agentResult.status === "error") {
-          resultStatus = "error";
-          resultError = agentResult.error || "Agent run failed.";
-        }
-      } else {
-        await runModelChatTurn({
-          promptContext,
-          conversation: assistantStart.state.activeConversation,
-          prepareOutbound,
-          beginAssistant,
-          streamChat,
-          model: turnModel,
-          append,
-          signal: controller.signal,
-          appendThinking,
-          captureUsage: metricsCapture.captureUsage,
-          reasoningEffort: turnReasoningEffort,
-          models: pickerModels,
-          runRef,
-          snapshot,
-          workspace: turnFolder.trim() || undefined,
-        });
-      }
-      if (resultStatus === "done") await streamBatcher.drain();
-      else streamBatcher.flush();
-    } catch (e) {
-      const errorResult = handleTurnRuntimeError({
-        error: e,
-        assistantStarted: assistantStart.state.started,
-        append,
-        flush: () => streamBatcher.flush(),
-        setChatNotice,
-        appendStreamEvent: (part) =>
-          store.appendStreamEvent(id, assistantMessageId, part),
-        runRef,
-        snapshot,
-        signal: controller.signal,
-      });
-      resultStatus = errorResult.status;
-      resultError = errorResult.error;
-    } finally {
-      const endedAt = Date.now();
-      if (startCheckpoint) {
-        try {
-          const result = await runWorkspaceGitAction("complete_turn", {
-            checkpoint: startCheckpoint,
-            folder: turnFolder,
-          });
-          if (!result.ok) throw new Error(result.message);
-        } catch (error) {
-          store.appendStreamEvent(
-            id,
-            assistantMessageId,
-            statusPart("Turn snapshot unavailable", String(error), "warning"),
-          );
-        }
-      }
-      const pendingApprovals = runRef.current?.steps.filter(
-        (step) =>
-          step.approval?.status === "pending" ||
-          step.approval?.status === "decided" ||
-          step.approval?.status === "delivered",
-      ) ?? [];
-      for (const step of pendingApprovals) {
-        const approval = step.approval;
-        if (!approval) continue;
-        approval.status = "canceled";
-        approval.resolvedAt = endedAt;
-        store.completeStreamEvent(
-          id,
-          assistantMessageId,
-          `approval:${approval.id}`,
-          {
-            kind: "event",
-            eventType: "status",
-            label: "Tool approval canceled",
-            detail: step.arguments,
-            icon: "tool",
-            name: `approval:${approval.id}`,
-            status: "done",
-            approvalId: approval.id,
-            approvalStatus: "canceled",
-          },
-        );
-      }
-      if (pendingApprovals.length) snapshot();
-      const runtimeKind = accountRuntimeKind(turnModel);
-      if (
-        assistantStart.state.started &&
-        runtimeKind &&
-        runRef.current?.context &&
-        (resultStatus === "error" || resultStatus === "aborted")
-      ) {
-        store.clearAccountRuntimeKind(id, runtimeKind);
-      } else if (resultStatus === "done" && assistantStart.state.started) {
-        if (codexModel) {
-          store.setAccountRuntime(id, {
-            codexLastSyncedMessageId: assistantMessageId,
-          });
-        } else if (claudeModel) {
-          store.setAccountRuntime(id, {
-            claudeLastSyncedMessageId: assistantMessageId,
-          });
-        } else if (opencodeModel) {
-          store.setAccountRuntime(id, {
-            opencodeLastSyncedMessageId: assistantMessageId,
-          });
-        } else if (piModel) {
-          store.setAccountRuntime(id, {
-            piLastSyncedMessageId: assistantMessageId,
-          });
-        }
-      }
-      if (assistantStart.state.started && pendingHotSwap?.toModel === turnModel) {
-        store.setPendingHotSwap(id, undefined);
-      }
-      const finalMetrics = assistantStart.state.started
-        ? responseMetricsForTurn({
-            startedAt,
-            endedAt,
-            pausedMs: approvalWaitDuration(runRef.current, endedAt),
-            model: turnModel,
-            providers,
-            codexModel,
-            claudeModel,
-            usage: metricsCapture.state.usage,
-            costUsd: metricsCapture.state.costUsd,
-            costSource: metricsCapture.state.costSource,
-            limits: metricsCapture.state.limits,
-          })
-        : undefined;
-      finalizeTurnRuntime({
-        sessionId: id,
-        model: turnModel,
-        status: resultStatus,
-        flush: () => streamBatcher.flush(),
-        metrics: finalMetrics,
-        commitResponseMetrics: (targetId, metrics) =>
-          commitResponseMetrics(targetId, assistantMessageId, metrics),
-        finalizeMessageArtifacts: (targetId) =>
-          store.finalizeMessageArtifacts(targetId, assistantMessageId),
-        clearController: (targetId) =>
-          generationControllersRef.current.delete(targetId),
-        setSessionGenerating: store.setSessionGenerating,
-        setSessionUnread: store.setSessionUnread,
-        activeSessionId: useSessions.getState().activeId,
-        stopChildThreadEventsIfIdle,
-        maybeGenerateAiThreadTitle,
-        flushUserState: () => flushDeferredUserStateWrites("milim.sessions"),
-        signal: controller.signal,
-      });
-    }
-    return {
-      status: resultStatus,
-      messages: sessionMessages(id, assistantStart.state.activeConversation),
-      error: resultError,
-    };
+    return runCanonicalControlTurn(convo, options, id, turnModel);
   }
 
   function send() {

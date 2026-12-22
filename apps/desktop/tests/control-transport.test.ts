@@ -346,7 +346,7 @@ ok(
   "turn.send should retry an ambiguous failure with the same command_id",
 );
 ok(
-  /if \(!accepted && !sendUnconfirmed && options\.canonicalAction !== "regenerate"\) \{\s*setMessages\(sessionId, baseMessages/.test(turn),
+  /if \(!accepted && !sendUnconfirmed && action === "send"\) \{\s*setMessages\(sessionId, baseMessages/.test(turn),
   "the optimistic user message should be rolled back only after a definite rejection",
 );
 equal((turn.match(/setChatNotice\(/g) ?? []).length, 1, "only the run-failure notice, which checks the active thread itself, may call setChatNotice directly");

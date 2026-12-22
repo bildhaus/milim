@@ -53,10 +53,6 @@ const harnessRun =
   api.match(
     /export async function streamHarnessRun\([\s\S]*?\n\): Promise<void> \{/,
   )?.[0] ?? "";
-const providerRun =
-  api.match(
-    /export async function streamChat\([\s\S]*?\n\): Promise<void> \{[\s\S]*?\n\}\n\nfunction reasoningEffortBody/,
-  )?.[0] ?? "";
 
 assert.match(api, /const ACCOUNT_RUNTIME_PICKER_TIMEOUT_MS = 8_000;/);
 assert.match(api, /const ACCOUNT_RUNTIME_PICKER_RETRY_DELAY_MS = 500;/);
@@ -182,7 +178,7 @@ assert.match(
 );
 assert.equal(
   (api.match(/reasoningEffortBody\(reasoningEffort\)/g) ?? []).length,
-  2,
+  1,
 );
 assert.match(
   api,
@@ -201,9 +197,4 @@ assert.doesNotMatch(api, /export async function streamCodexRun/);
 assert.doesNotMatch(api, /export async function streamClaudeRun/);
 assert.doesNotMatch(api, /export async function streamOpenCodeRun/);
 assert.doesNotMatch(api, /export async function streamPiRun/);
-assert.ok(providerRun, "Provider chat stream should exist");
-assert.match(providerRun, /toolContext\?: AgentToolContext/);
-assert.match(providerRun, /\{ workspace: toolContext\.workspace \}/);
-assert.match(providerRun, /\{ privacy_mode: toolContext\.privacy_mode \}/);
-assert.doesNotMatch(providerRun, /tool_approval_policy: toolContext/);
 assert.match(api, /\/codex\/login\/chatgpt-device/);

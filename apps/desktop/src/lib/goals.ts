@@ -1,4 +1,3 @@
-import type { ChatMessage } from "../api";
 
 export type GoalStatus =
   | "idle"
@@ -94,19 +93,6 @@ export function goalConfigured(goal: GoalSettings): boolean {
 export function goalChipVisible(goal: GoalSettings): boolean {
   const completeUnread = goal.status === "complete" && (goal.updatedAt ?? 0) > (goal.lastSeenAt ?? 0);
   return goal.status === "running" || goal.status === "waiting_for_worker_approval" || goal.status === "paused" || goal.status === "blocked" || goal.status === "error" || completeUnread;
-}
-
-export function goalInstructionMessage(goal: GoalSettings): ChatMessage | null {
-  const objective = goal.objective.trim();
-  if (!objective) return null;
-  const lines = [
-    "Active autonomous goal for this thread.",
-    `Objective: ${objective}`,
-    goal.successCriteria.trim() ? `Success criteria: ${goal.successCriteria.trim()}` : "",
-    goal.constraints.trim() ? `Constraints: ${goal.constraints.trim()}` : "",
-    "Work toward this goal in the visible assistant turn. Do not output goal-controller JSON in the visible reply.",
-  ].filter(Boolean);
-  return { role: "system", content: lines.join("\n") };
 }
 
 export type GoalDraft = {

@@ -59,27 +59,13 @@ assert.ok(
   "every account-runtime compaction must share the call that carries the captured run context",
 );
 
-const runTurn = section(
-  chatView,
-  "async function runTurn(",
-  "function send()",
-);
-const persistIndex = runTurn.indexOf("setMessages(id, convo");
-const flushIndex = runTurn.indexOf(
-  'await flushDeferredUserStateWrites("milim.sessions")',
-);
-const claimIndex = runTurn.indexOf("claimTurnGeneration({");
-assert.ok(
-  persistIndex >= 0 && persistIndex < flushIndex && flushIndex < claimIndex,
-  "submitted conversation must durably flush before generation is claimed",
-);
-assert.match(runTurn, /persistingTurnIdsRef\.current\.has\(id\)/);
-assert.match(runTurn, /milim could not save this turn, so it was not sent/);
+const runTurn = section(chatView, "async function runTurn(", "function send()");
 assert.match(
   runTurn,
-  /runtimeKind[\s\S]*runRef\.current\?\.context[\s\S]*resultStatus === "error"[\s\S]*resultStatus === "aborted"[\s\S]*clearAccountRuntimeKind\(id, runtimeKind\)/,
-  "failed or canceled native turns must discard their divergent runtime session",
+  /return runCanonicalControlTurn\(/,
+  "every turn must run in Rust; the window has no runner of its own",
 );
+assert.doesNotMatch(chatView, /stream(?:Chat|AgentRun|HarnessRun)\(/);
 
 const canonicalModelWrite = section(
   chatView,
@@ -147,17 +133,6 @@ assert.match(
   "Rust must see the thread's saved model and settings before it runs a goal",
 );
 
-const childReplay = section(
-  chatView,
-  "function applyPushedChildThreadEvent(",
-  "function startChildThreadEvents(",
-);
-assert.match(childReplay, /rememberWorkerThreadEvent/);
-assert.doesNotMatch(
-  childReplay,
-  /childThreadEventsRef\.current\.delete\(thread\.id\)/,
-);
-
 const workerResume = section(
   chatView,
   "async function maybeResumeAfterWorkerRun(",
@@ -165,6 +140,11 @@ const workerResume = section(
 );
 assert.match(workerResume, /appendWorkerRunSynthesisOnce/);
 assert.match(workerResume, /if \(!nextMessages\)/);
+assert.match(
+  workerResume,
+  /canonicalAction: "join_worker_run"/,
+  "Rust must join finished Worker results so a reload cannot lose the turn",
+);
 
 assert.match(
   chatView,

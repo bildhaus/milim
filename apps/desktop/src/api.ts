@@ -196,15 +196,6 @@ export interface PreviewSurfaceTarget {
   capabilities: PreviewSurfaceCapability[];
 }
 
-export function previewSurfaceCanInspect(
-  surface?: PreviewSurfaceTarget | null,
-): boolean {
-  return Boolean(
-    surface?.status === "ready" &&
-      surface.capabilities.includes("dom_snapshot"),
-  );
-}
-
 export interface TokenUsage {
   prompt_tokens: number;
   completion_tokens: number;
@@ -1853,83 +1844,6 @@ export async function getMobileLanStatus(): Promise<MobileLanStatus> {
 export async function setMobileLanEnabled(enabled: boolean): Promise<MobileLanStatus> {
   if (!inTauri) return await getMobileLanStatus();
   return await invoke<MobileLanStatus>("set_mobile_lan_enabled", { enabled });
-}
-
-/// Stream a chat completion, invoking `onToken` for each content delta.
-export async function streamChat(
-  model: string,
-  messages: ChatMessage[],
-  onToken: (t: string) => void,
-  signal?: AbortSignal,
-  onReasoning?: (t: string) => void,
-  onUsage?: (usage: TokenUsage) => void,
-  reasoningEffort?: ReasoningEffort,
-  toolContext?: AgentToolContext,
-): Promise<void> {
-  const resp = await authFetch(`${BASE}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      messages: wireMessages(messages),
-      stream: true,
-      stream_options: { include_usage: true },
-      ...reasoningEffortBody(reasoningEffort),
-      ...(toolContext?.workspace !== undefined
-        ? { workspace: toolContext.workspace }
-        : {}),
-      ...(toolContext?.privacy_mode !== undefined
-        ? { privacy_mode: toolContext.privacy_mode }
-        : {}),
-    }),
-    signal,
-  });
-  if (!resp.ok || !resp.body) {
-    throw new Error(
-      await responseErrorMessage(resp, `chat HTTP ${resp.status}`),
-    );
-  }
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (data === "[DONE]") return;
-      let json: any;
-      try {
-        json = JSON.parse(data);
-      } catch {
-        // ignore keepalives / partial frames
-        continue;
-      }
-
-      const error = json.error?.message ?? json.error;
-      if (error) throw new Error(String(error));
-      const usage = parseTokenUsage(json.usage);
-      if (usage) onUsage?.(usage);
-      const delta: string | undefined = json.choices?.[0]?.delta?.content;
-      const reasoningRaw: string | undefined =
-        json.choices?.[0]?.delta?.reasoning_content ??
-        json.choices?.[0]?.delta?.reasoning;
-      const reasoning =
-        reasoningRaw && reasoningRaw.trim() && reasoningRaw !== delta
-          ? reasoningRaw
-          : undefined;
-      if (reasoning) onReasoning?.(reasoning);
-      if (delta) onToken(delta);
-    }
-  }
 }
 
 function reasoningEffortBody(reasoningEffort?: ReasoningEffort): {
@@ -3873,29 +3787,6 @@ export interface ThreadEvent {
   kind: string;
   payload: unknown;
   created_at: string;
-}
-
-export async function streamChildThreadEvents(
-  parentId: string,
-  onEvent: (ev: AgentEvent) => void,
-  signal?: AbortSignal,
-  afterSeq?: number,
-): Promise<void> {
-  const url = new URL(`${BASE}/threads/${encodeURIComponent(parentId)}/events`);
-  if (typeof afterSeq === "number" && Number.isFinite(afterSeq))
-    url.searchParams.set(
-      "after_seq",
-      String(Math.max(0, Math.floor(afterSeq))),
-    );
-  const resp = await authFetch(url.toString(), signal ? { signal } : undefined);
-  if (!resp.ok || !resp.body)
-    throw new Error(
-      await responseErrorMessage(
-        resp,
-        `child thread events HTTP ${resp.status}`,
-      ),
-    );
-  await streamJsonSse(resp, onEvent);
 }
 
 export async function stopChildThread(id: string): Promise<ChildThreadInfo> {
@@ -6082,25 +5973,5 @@ export async function deleteSkill(id: string): Promise<boolean> {
     return Boolean(j.deleted);
   } catch {
     return false;
-  }
-}
-
-export async function selectSkills(
-  query: string,
-  limit = 3,
-  ids?: string[],
-): Promise<SkillInfo[]> {
-  try {
-    if (!query.trim()) return [];
-    const r = await authFetch(`${BASE}/skills/select`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query, limit, ids }),
-    });
-    if (!r.ok) return [];
-    const j = await r.json();
-    return (j.skills ?? []) as SkillInfo[];
-  } catch {
-    return [];
   }
 }

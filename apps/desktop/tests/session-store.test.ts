@@ -59,7 +59,6 @@ const {
   formatThreadMetrics,
   formatThreadMetricsBreakdown,
   latestProviderLimits,
-  responseMetricsForTurn,
   summarizeMilimUsage,
   summarizeResponseMetrics,
   formatUsageCost,
@@ -1214,99 +1213,17 @@ equal(
   0,
   "known free-model pricing should remain a complete zero-cost estimate",
 );
-const freeMetrics = responseMetricsForTurn({
+const freeMetrics = {
   startedAt: 10,
   endedAt: 40,
   model: "openrouter/free",
-  providers: freeProviders,
   usage,
-});
-equal(freeMetrics.costUsd, 0, "free-model response metrics should retain zero cost");
-equal(freeMetrics.costSource, "estimate", "free-model response metrics should retain pricing provenance");
+  costUsd: 0,
+  costSource: "estimate" as const,
+};
 const freeSummary = summarizeResponseMetrics([{ role: "assistant", content: "free", metrics: freeMetrics }]);
 equal(freeSummary.costUsd, 0, "free turns should contribute a zero-dollar total");
 equal(freeSummary.costPartial, undefined, "known free turns should not mark spend as incomplete");
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "openrouter/test",
-    providers: pricedProviders,
-    usage,
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "openrouter/test",
-    provider: "OpenRouter",
-    usage,
-    costUsd: 0.002,
-    costSource: "estimate",
-  },
-  "turn response metrics should derive duration, provider, and estimated cost",
-);
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "openrouter/test",
-    providers: pricedProviders,
-    usage: { ...usage, cost_usd: 0.1745104 },
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "openrouter/test",
-    provider: "OpenRouter",
-    usage: { ...usage, cost_usd: 0.1745104 },
-    costUsd: 0.1745104,
-    costSource: "provider",
-  },
-  "provider-reported usage cost should override the catalog estimate",
-);
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "codex:gpt-5",
-    providers: pricedProviders,
-    codexModel: "gpt-5",
-    usage,
-    costUsd: 0.5,
-    limits: [],
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "codex:gpt-5",
-    provider: "Codex",
-    usage,
-    costUsd: 0.5,
-    costSource: "provider",
-  },
-  "account-runtime turn metrics should use runtime provider and explicit cost only",
-);
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "opencode:opencode/north-mini-code-free",
-    providers: pricedProviders,
-    usage,
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "opencode:opencode/north-mini-code-free",
-    provider: "Local OpenCode CLI",
-    usage,
-  },
-  "OpenCode runtime metrics should retain native provenance without provider pricing",
-);
 equal(
   formatResponseMetrics({
     startedAt: 10,
@@ -1389,17 +1306,6 @@ equal(
   }, 40),
   20,
   "live approval waits should be clamped to the display clock",
-);
-equal(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 100,
-    pausedMs: 50,
-    model: "openrouter/test",
-    providers: pricedProviders,
-  }).durationMs,
-  40,
-  "turn duration should exclude approval wait time",
 );
 const usageSummary = summarizeMilimUsage(
   [

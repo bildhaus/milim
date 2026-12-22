@@ -54,10 +54,6 @@ assert.match(chatView, /openUrl\(request\.threadId, request\.url\)/);
 assert.match(chatView, /setSessionBrowserSession\(threadId, next\)/);
 assert.match(chatView, /key=\{activePreviewRuntimeKey\}/);
 assert.match(chatView, /threadId=\{activeId\}/);
-assert.match(
-  chatView,
-  /previewRuntimeKeyForThread\(id, turnFolder\) === activePreviewRuntimeKey/,
-);
 assert.match(chatView, /previewSourcesByThreadRef\.current\.get\(activeId\)/);
 assert.match(chatView, /title=\{inspectorLauncherLabel\}/);
 assert.match(chatView, /`Open Code: \$\{/);
