@@ -191,6 +191,15 @@ impl RunManager {
         Ok(output)
     }
 
+    pub(super) fn task_is_active(&self, thread: &str) -> Result<bool> {
+        self.edit_tasks(false, |board| {
+            Ok(board
+                .tasks
+                .iter()
+                .any(|task| task.thread == thread && task.stop.is_some()))
+        })
+    }
+
     pub(super) fn stop_desktop_tasks(&self) {
         if let Some(board) = self
             .tasks
@@ -225,6 +234,7 @@ impl RunManager {
                 settings["goal"]["status"].as_str(),
                 Some("running" | "waiting_for_worker_approval")
             )
+            || self.goal_is_running(thread)
         {
             return Err(invalid(
                 "Use an unarchived regular chat outside Plan or Goal mode.",

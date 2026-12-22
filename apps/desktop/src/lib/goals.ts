@@ -8,7 +8,6 @@ export type GoalStatus =
   | "complete"
   | "blocked"
   | "error";
-export type GoalDecisionStatus = "continue" | "complete" | "blocked";
 
 export interface GoalSettings {
   objective: string;
@@ -22,12 +21,6 @@ export interface GoalSettings {
   updatedAt: number | null;
   lastSeenAt: number | null;
   developerMaxTurns: number | null;
-}
-
-export interface GoalDecision {
-  status: GoalDecisionStatus;
-  reason: string;
-  next: string;
 }
 
 export const DEFAULT_GOAL_SETTINGS: GoalSettings = {
@@ -53,7 +46,6 @@ const GOAL_STATUSES: GoalStatus[] = [
   "blocked",
   "error",
 ];
-const DECISION_STATUSES: GoalDecisionStatus[] = ["continue", "complete", "blocked"];
 
 function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -117,138 +109,49 @@ export function goalInstructionMessage(goal: GoalSettings): ChatMessage | null {
   return { role: "system", content: lines.join("\n") };
 }
 
-function clip(text: string, limit: number): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= limit) return trimmed;
-  return `${trimmed.slice(0, limit - 3)}...`;
-}
+export type GoalDraft = {
+  objective: string;
+  successCriteria: string;
+  constraints: string;
+  developerMaxTurns: number | null;
+};
 
-function transcriptForDecision(messages: ChatMessage[]): string {
-  return messages
-    .slice(-10)
-    .map((message) => {
-      const role = message.role === "assistant" ? "Assistant" : message.role === "system" ? "System" : "User";
-      return `${role}: ${clip(message.content, 1200)}`;
-    })
-    .join("\n\n");
-}
-
-export function goalDecisionMessages(goal: GoalSettings, messages: ChatMessage[]): ChatMessage[] {
-  return [
-    {
-      role: "system",
-      content: [
-        "You are milim's autonomous goal controller.",
-        "Decide whether the active goal should continue, complete, or stop as blocked.",
-        "Return only strict JSON with exactly these keys: status, reason, next.",
-        "status must be one of: continue, complete, blocked.",
-        "For continue, next is the next synthetic user turn. For complete or blocked, next may be empty.",
-      ].join("\n"),
-    },
-    {
-      role: "user",
-      content: [
-        `Objective: ${goal.objective.trim()}`,
-        goal.successCriteria.trim() ? `Success criteria: ${goal.successCriteria.trim()}` : "",
-        goal.constraints.trim() ? `Constraints: ${goal.constraints.trim()}` : "",
-        "",
-        "Recent transcript:",
-        transcriptForDecision(messages),
-        "",
-        'Return JSON like {"status":"continue","reason":"...","next":"..."}',
-      ].filter(Boolean).join("\n"),
-    },
-  ];
-}
-
-export function goalContinuationPrompt(goal: GoalSettings, next: string): string {
-  return next.trim() || `Continue working toward the active goal: ${goal.objective.trim()}`;
-}
-
-function extractGoalDecisionJson(raw: string): string {
-  const trimmed = raw.trim();
-  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) return extractGoalDecisionJson(fence[1]);
-  const start = trimmed.indexOf("{");
-  if (start < 0) return trimmed;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === "\"") inString = false;
-      continue;
-    }
-    if (ch === "\"") inString = true;
-    else if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return trimmed.slice(start, i + 1);
-    }
-  }
-  return trimmed;
-}
-
-export function parseGoalDecision(raw: string): GoalDecision {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(extractGoalDecisionJson(raw));
-  } catch {
-    return { status: "blocked", reason: "Goal decision was not valid JSON.", next: "" };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { status: "blocked", reason: "Goal decision JSON was not an object.", next: "" };
-  }
-  const record = parsed as Record<string, unknown>;
-  const status = record.status;
-  if (!DECISION_STATUSES.includes(status as GoalDecisionStatus)) {
-    return { status: "blocked", reason: "Goal decision status was invalid.", next: "" };
-  }
-  return {
-    status: status as GoalDecisionStatus,
-    reason: stringValue(record.reason).trim() || "No reason provided.",
-    next: stringValue(record.next),
-  };
-}
-
-export function applyGoalDecision(goal: GoalSettings, decision: GoalDecision): GoalSettings {
-  const turns = goal.turns + 1;
-  if (decision.status === "complete") {
-    return normalizeGoalSettings({
-      ...goal,
-      status: "complete",
-      turns,
-      lastReason: decision.reason,
-      nextPrompt: "",
-    });
-  }
-  if (decision.status === "blocked") {
-    return normalizeGoalSettings({
-      ...goal,
-      status: "blocked",
-      turns,
-      lastReason: decision.reason,
-      nextPrompt: decision.next,
-    });
-  }
-  if (goal.developerMaxTurns && turns >= goal.developerMaxTurns) {
-    return normalizeGoalSettings({
-      ...goal,
-      status: "paused",
-      turns,
-      lastReason: "Developer max-turn cap reached.",
-      nextPrompt: decision.next,
-    });
-  }
+/** Apply an edited draft to a thread's goal. */
+export function draftToGoal(
+  draft: GoalDraft,
+  current: GoalSettings,
+): GoalSettings {
+  const contentChanged =
+    draft.objective !== current.objective ||
+    draft.successCriteria !== current.successCriteria ||
+    draft.constraints !== current.constraints;
+  const finished =
+    current.status === "complete" ||
+    current.status === "blocked" ||
+    current.status === "error";
+  const status = !draft.objective.trim()
+    ? "idle"
+    : current.status === "running"
+      ? "paused"
+      : contentChanged && finished
+        ? "paused"
+        : current.status;
   return normalizeGoalSettings({
-    ...goal,
-    status: "running",
-    turns,
-    lastReason: decision.reason,
-    nextPrompt: decision.next,
+    ...current,
+    // A new objective after a finished goal is a new goal: its turn cap and
+    // first prompt start over.
+    ...(finished && draft.objective !== current.objective
+      ? { turns: 0, startedAt: null, nextPrompt: "" }
+      : {}),
+    objective: draft.objective,
+    successCriteria: draft.successCriteria,
+    constraints: draft.constraints,
+    developerMaxTurns: draft.developerMaxTurns,
+    status,
+    lastReason:
+      current.status === "running"
+        ? "Goal paused for edits."
+        : current.lastReason,
+    updatedAt: Date.now(),
   });
 }

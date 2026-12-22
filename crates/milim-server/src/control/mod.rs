@@ -26,6 +26,7 @@ mod client_state;
 mod commands;
 mod delta;
 mod events;
+pub mod goals;
 mod harness;
 mod journal;
 mod linked_threads;
@@ -41,6 +42,7 @@ mod threads;
 mod turns;
 mod user_decisions;
 mod views;
+mod worker_results;
 
 #[cfg(test)]
 pub(crate) use harness::canonical_harness_headers;
@@ -81,6 +83,14 @@ struct TurnSendPayloadV1 {
     /// No person is present to answer decisions (a scheduled turn).
     #[serde(default)]
     unattended: bool,
+    /// Edit and resend: this turn takes the place of the named user message
+    /// and everything after it.
+    #[serde(default)]
+    replace_message_id: Option<String>,
+    /// Continue from this finished Worker run instead of a user message. The
+    /// server supplies the text and turns delegation off.
+    #[serde(default)]
+    worker_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +125,8 @@ struct AcceptedTurnV1 {
     review_from_model: Option<String>,
     #[serde(default)]
     unattended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_run_id: Option<String>,
 }
 
 struct ActiveRun {
@@ -153,6 +165,7 @@ pub struct RunManager {
     host: RwLock<ControlHostRecord>,
     active: Mutex<HashMap<String, ActiveRun>>,
     tasks: Mutex<Option<tasks::Board>>,
+    goals: Mutex<Option<goals::Goals>>,
     queue_interrupts: Mutex<HashMap<String, String>>,
     command_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     thread_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -207,6 +220,7 @@ impl RunManager {
             host: RwLock::new(host),
             active: Mutex::new(HashMap::new()),
             tasks: Mutex::new(None),
+            goals: Mutex::new(None),
             queue_interrupts: Mutex::new(HashMap::new()),
             command_locks: Mutex::new(HashMap::new()),
             thread_locks: Mutex::new(HashMap::new()),
@@ -421,6 +435,7 @@ impl RunManager {
     /// that does not exit in time is killed, so none outlives milim.
     pub async fn shutdown(&self, timeout: Duration) {
         self.stop_desktop_tasks();
+        self.stop_goals();
         let deadline = tokio::time::Instant::now() + timeout;
         self.queue_interrupts
             .lock()

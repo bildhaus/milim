@@ -46,10 +46,8 @@ const {
 } = await import("../src/sessions/store.js");
 const {
   DEFAULT_GOAL_SETTINGS,
-  applyGoalDecision,
   goalChipVisible,
   normalizeGoalSettings,
-  parseGoalDecision,
 } = await import("../src/lib/goals.js");
 const {
   approvalWaitDuration,
@@ -763,70 +761,11 @@ equal(
   "paused",
   "hydration should convert running goals to paused",
 );
-deepEqual(
-  parseGoalDecision("{bad json"),
-  { status: "blocked", reason: "Goal decision was not valid JSON.", next: "" },
-  "invalid goal decision JSON should block the goal",
-);
-deepEqual(
-  parseGoalDecision(
-    '{"status":"continue","reason":"More work remains.","next":"Do step two."}',
-  ),
-  { status: "continue", reason: "More work remains.", next: "Do step two." },
-  "strict goal decision JSON should parse",
-);
-deepEqual(
-  parseGoalDecision(
-    '```json\n{"status":"complete","reason":"Done.","next":""}\n```',
-  ),
-  { status: "complete", reason: "Done.", next: "" },
-  "fenced goal decision JSON should parse",
-);
-deepEqual(
-  parseGoalDecision(
-    'Decision:\n{"status":"blocked","reason":"Missing {external} input.","next":""}\nThanks.',
-  ),
-  { status: "blocked", reason: "Missing {external} input.", next: "" },
-  "prose-wrapped goal decision JSON should parse",
-);
-deepEqual(
-  parseGoalDecision('{"status":"continue","reason":"unfinished","next":"'),
-  { status: "blocked", reason: "Goal decision was not valid JSON.", next: "" },
-  "incomplete goal decision JSON should block the goal",
-);
-let loopGoal = normalizeGoalSettings({
+const loopGoal = normalizeGoalSettings({
   ...DEFAULT_GOAL_SETTINGS,
   objective: "Loop test",
-  status: "running",
-});
-loopGoal = applyGoalDecision(loopGoal, {
-  status: "continue",
-  reason: "More work remains.",
-  next: "Do step two.",
-});
-equal(
-  loopGoal.status,
-  "running",
-  "continue decision should keep the goal running",
-);
-equal(loopGoal.turns, 1, "continue decision should increment turns");
-loopGoal = applyGoalDecision(loopGoal, {
-  status: "continue",
-  reason: "One more step remains.",
-  next: "Do final step.",
-});
-equal(
-  loopGoal.nextPrompt,
-  "Do final step.",
-  "continue decision should store the next prompt",
-);
-loopGoal = applyGoalDecision(loopGoal, {
   status: "complete",
-  reason: "All criteria satisfied.",
-  next: "",
 });
-equal(loopGoal.status, "complete", "complete decision should stop the loop");
-equal(loopGoal.turns, 3, "complete decision should increment the final turn");
 equal(
   goalChipVisible(
     normalizeGoalSettings({ ...loopGoal, updatedAt: 10, lastSeenAt: null }),

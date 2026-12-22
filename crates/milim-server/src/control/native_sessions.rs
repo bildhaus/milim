@@ -104,6 +104,38 @@ impl RunManager {
         current_runtime_session(&self.store, thread_id, adapter, profile_id)
     }
 
+    /// Drop every account runtime binding of a thread whose earlier messages
+    /// changed, for every account.
+    pub(super) fn clear_native_sessions(&self, thread_id: &str) -> Result<()> {
+        let thread = self
+            .store
+            .control_thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        let value = super::parse_value(&thread.session_json)?;
+        let Some(runtime) = value.get("accountRuntime").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        for (field, session) in runtime {
+            let base = field.split(':').next().unwrap_or_default();
+            let is_session = ["codex", "claude", "opencode", "pi"]
+                .iter()
+                .any(|adapter| runtime_session_field_base(adapter).ok() == Some(base));
+            let Some(session) = session.as_str().filter(|_| is_session) else {
+                continue;
+            };
+            if let Some(updated) = self.store.control_compare_and_set_runtime_session(
+                thread_id,
+                field,
+                Some(session),
+                None,
+                None,
+            )? {
+                self.emit_thread_changed(&updated, "thread.updated");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn persist_native_session_cursor(
         &self,
         thread_id: &str,

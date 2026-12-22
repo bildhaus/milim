@@ -61,6 +61,7 @@
     "allow-user-sessions-manifest-get",
     "allow-user-session-messages-page",
     "allow-desktop-tasks",
+    "allow-desktop-goals",
     "allow-user-session-snapshot",
     "allow-user-chat-search",
     "allow-user-sessions-set",

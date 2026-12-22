@@ -8,9 +8,12 @@ import { useAgents } from "../../agents/store";
 import type { ChatMessage } from "../../api";
 import {
   DEFAULT_GOAL_SETTINGS,
+  draftToGoal,
   normalizeGoalSettings,
+  type GoalDraft,
   type GoalSettings,
 } from "../../lib/goals";
+import { desktopGoals } from "../../lib/goalRuns";
 import { sendMilimNotification } from "../../lib/nativeNotifications";
 import {
   drainQueuedMessages as drainQueuedMessagesFromQueue,
@@ -18,12 +21,6 @@ import {
 import { useSessions } from "../../sessions/store";
 import { useUiPreferences } from "../../ui/store";
 import { playInterfaceSound } from "../../ui/sounds";
-
-export type GoalLoopState = {
-  sessionId: string;
-  stopped: boolean;
-  decisionController?: AbortController;
-};
 
 export function useChatConversationController<
   TOptions extends object,
@@ -56,7 +53,6 @@ export function useChatConversationController<
 }) {
   const activeId = useSessions((state) => state.activeId);
   const generationControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const goalLoopRef = useRef<GoalLoopState | null>(null);
   const queueDrainRef = useRef<
     Map<string, Promise<ConversationTurnResult | undefined>>
   >(new Map());
@@ -83,53 +79,21 @@ export function useChatConversationController<
   }
 
   function pauseGoalRun(reason = "Goal paused.", sessionId = activeId) {
-    const loop = goalLoopRef.current;
-    if (loop?.sessionId === sessionId) {
-      loop.stopped = true;
-      loop.decisionController?.abort();
-    }
-    generationControllersRef.current.get(sessionId)?.abort();
     const current = sessionGoal(sessionId);
     if (current.status === "running") {
+      // Rust stops the turn in progress; the pause shows here at once.
+      void desktopGoals({ kind: "pause", thread: sessionId, reason }).catch((error) =>
+        callbacksRef.current.setChatNotice({
+          tone: "error",
+          message: `Could not pause the goal: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      );
       updateGoalState(
         sessionId,
         { status: "paused", lastReason: reason },
         current,
       );
     }
-  }
-
-  function draftToGoal(
-    draft: GoalDraft,
-    current: GoalSettings,
-  ): GoalSettings {
-    const contentChanged =
-      draft.objective !== current.objective ||
-      draft.successCriteria !== current.successCriteria ||
-      draft.constraints !== current.constraints;
-    const status = !draft.objective.trim()
-      ? "idle"
-      : current.status === "running"
-        ? "paused"
-        : contentChanged &&
-            (current.status === "complete" ||
-              current.status === "blocked" ||
-              current.status === "error")
-          ? "paused"
-          : current.status;
-    return normalizeGoalSettings({
-      ...current,
-      objective: draft.objective,
-      successCriteria: draft.successCriteria,
-      constraints: draft.constraints,
-      developerMaxTurns: draft.developerMaxTurns,
-      status,
-      lastReason:
-        current.status === "running"
-          ? "Goal paused for edits."
-          : current.lastReason,
-      updatedAt: Date.now(),
-    });
   }
 
   function saveGoalDraft(
@@ -150,6 +114,9 @@ export function useChatConversationController<
     useSessions
       .getState()
       .updateSettings(sessionId, { goal: DEFAULT_GOAL_SETTINGS });
+    void desktopGoals({ kind: "forget", thread: sessionId }).catch((error) =>
+      console.warn("goal state could not be cleared", error),
+    );
     setGoalPrefill(null);
     setGoalPanelOpen(false);
   }
@@ -290,7 +257,6 @@ export function useChatConversationController<
         store.setSessionGenerating(id, false);
       });
       generationControllersRef.current.clear();
-      goalLoopRef.current?.decisionController?.abort();
     },
     [],
   );
@@ -300,7 +266,6 @@ export function useChatConversationController<
     drainQueuedMessages,
     deleteGoal,
     generationControllersRef,
-    goalLoopRef,
     openGoalPanel,
     pauseGoalRun,
     queueDrainRef,
@@ -320,11 +285,4 @@ type ConversationTurnResult = {
 type ConversationNotice = {
   message: string;
   tone: "info" | "warning" | "error";
-};
-
-type GoalDraft = {
-  objective: string;
-  successCriteria: string;
-  constraints: string;
-  developerMaxTurns: number | null;
 };

@@ -225,6 +225,7 @@ impl RunManager {
             accepted.config.plan_mode,
             accepted.config.sandbox,
             accepted.config.computer_use,
+            super::run_config::hashline_patch_enabled(&self.store),
             accepted.config.memory,
             &accepted.config.delegation_policy,
             &accepted.config.worker_model,
@@ -1019,6 +1020,7 @@ mod tests {
             answers_decision: None,
             review_from_model: None,
             unattended: false,
+            worker_run_id: None,
         };
         // A provider turn embeds with its own model; an account runtime's
         // model cannot embed, so its turn uses the default embedder.

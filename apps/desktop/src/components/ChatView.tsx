@@ -250,15 +250,10 @@ import {
 } from "../lib/threadExport";
 import {
   DEFAULT_GOAL_SETTINGS,
-  applyGoalDecision,
   goalConfigured,
-  goalContinuationPrompt,
-  goalDecisionMessages,
   normalizeGoalSettings,
-  parseGoalDecision,
-  type GoalDecision,
-  type GoalSettings,
 } from "../lib/goals";
+import { startGoalInRust, useGoalRuns } from "./chat/useGoalRuns";
 import {
   followScrollTop,
   peekEnteringMessageIds,
@@ -336,9 +331,6 @@ import {
   pendingToolApprovals,
   toolApprovalPrompts,
 } from "../lib/toolApproval";
-import {
-  hasQueuedMessages,
-} from "../lib/turnQueue";
 import {
   claimTurnGeneration,
   releaseTurnGeneration,
@@ -1229,12 +1221,12 @@ type RunTurnResult = {
 };
 
 type RunTurnOptions = {
-  goal?: GoalSettings;
+  /** Edit and resend: the stored user message this turn replaces. */
+  replaceMessageId?: string;
   toolApprovalGrant?: boolean;
   claudeSessionRecoveryGrant?: boolean;
   delegationPolicyOverride?: DelegationPolicy;
   canonicalAction?: "send" | "regenerate";
-  legacyRuntime?: boolean;
 };
 
 type CanonicalModelWrite = {
@@ -2083,7 +2075,6 @@ export function ChatView({
     deleteGoal,
     drainQueuedMessages,
     generationControllersRef,
-    goalLoopRef,
     openGoalPanel,
     pauseGoalRun,
     runTurnAndDrain,
@@ -2101,6 +2092,7 @@ export function ChatView({
     sessionMessages,
     runTurn,
   });
+  useGoalRuns(inTauri && sessionsHydrated);
   const persistingTurnIdsRef = useRef<Set<string>>(new Set());
   const canonicalRunIdsRef = useRef<Map<string, string>>(new Map());
   const canonicalModelWritesRef = useRef<Map<string, CanonicalModelWrite>>(new Map());
@@ -2989,12 +2981,9 @@ export function ChatView({
       setMessages(sessionId, nextMessages, { autoTitle: false });
       const settings = store.getSettings(sessionId);
       if (settings.goal.status === "waiting_for_worker_approval") {
-        const runningGoal = updateGoalState(sessionId, {
-          status: "running",
-          lastReason: "Worker results joined. Goal resumed.",
+        await runGoalInRust(sessionId, settings.model, {
+          context: workerRunSynthesisMessage(canonical).content,
         });
-        goalLoopRef.current = { sessionId, stopped: false };
-        void runGoalLoop(sessionId, settings.model, runningGoal, true);
         store.setWorkerRunPending(sessionId, canonical.run.id, false);
         return;
       }
@@ -5642,36 +5631,38 @@ export function ChatView({
     return next;
   }
 
-  function startApprovedGoalRun(
+  /** Save what a server-owned turn reads from the thread before starting it. */
+  async function settleCanonicalThread(sessionId: string, selectedModel: string) {
+    if (canonicalThreadModelsRef.current.get(sessionId) !== selectedModel.trim()) {
+      await writeCanonicalThreadModel(sessionId, selectedModel);
+    } else {
+      await canonicalModelWritesRef.current.get(sessionId)?.promise;
+    }
+    await canonicalThreadMutationWritesRef.current.get(sessionId);
+    await flushDeferredUserStateWrites();
+  }
+
+  /** Hand the thread's saved goal to Rust, which runs it from here on. */
+  async function runGoalInRust(
     sessionId: string,
     selectedModel: string,
-    compatibilityGrant = false,
+    options: { context?: string; attachments?: ChatAttachment[] } = {},
   ) {
-    if (goalLoopRef.current && !goalLoopRef.current.stopped) return;
-    const savedGoal = sessionGoal(sessionId);
-    if (!goalConfigured(savedGoal)) {
-      openGoalPanel();
-      setChatNotice({
-        tone: "info",
-        message: "Add a goal objective before running.",
+    try {
+      await settleCanonicalThread(sessionId, selectedModel);
+      await startGoalInRust({
+        thread: sessionId,
+        goal: sessionGoal(sessionId),
+        context: options.context,
+        attachments: controlAttachments(options.attachments),
       });
-      return;
+      notifyThread(sessionId, { tone: "info", message: "Goal running." });
+    } catch (error) {
+      notifyThread(sessionId, {
+        tone: "error",
+        message: `Could not run the goal: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
-    const now = Date.now();
-    const runningGoal = normalizeGoalSettings({
-      ...savedGoal,
-      status: "running",
-      lastReason:
-        savedGoal.status === "paused" ? "Goal resumed." : "Goal run started.",
-      startedAt: savedGoal.startedAt ?? now,
-      updatedAt: now,
-    });
-    useSessions.getState().updateSettings(sessionId, { goal: runningGoal });
-    goalLoopRef.current = { sessionId, stopped: false };
-    setGoalPrefill(null);
-    setGoalPanelOpen(false);
-    setChatNotice({ tone: "info", message: "Goal running." });
-    void runGoalLoop(sessionId, selectedModel, runningGoal, compatibilityGrant || undefined);
   }
 
   function approveToolApproval(messageIndex: number, message: ChatMessage) {
@@ -5693,7 +5684,7 @@ export function ChatView({
       return;
     }
     if (approval.scope === "goal") {
-      startApprovedGoalRun(activeId, selectedModel, true);
+      void runGoalInRust(activeId, selectedModel);
       return;
     }
     setChatNotice({
@@ -5726,218 +5717,6 @@ export function ChatView({
     setChatNotice({ tone: "info", message: "Tool access denied." });
   }
 
-  async function requestGoalDecision(
-    sessionId: string,
-    turnModel: string,
-    currentGoal: GoalSettings,
-    latestMessages: ChatMessage[],
-  ): Promise<GoalDecision> {
-    const controller = new AbortController();
-    const loop = goalLoopRef.current;
-    if (loop?.sessionId === sessionId) loop.decisionController = controller;
-    try {
-      const decisionSettings = useSessions.getState().getSettings(sessionId);
-      const decisionWorkspace = decisionSettings.folder.trim();
-      const decisionToolContext: AgentToolContext = {
-        workspace: decisionWorkspace || null,
-        privacy_mode: decisionSettings.privacy,
-      };
-      const decisionMilimContext = utilityAccountRuntimeMilimContext({
-        toolContext: decisionToolContext,
-        toolApproval: "review",
-        planMode: false,
-      });
-      const decisionMessages = goalDecisionMessages(
-        currentGoal,
-        latestMessages,
-      );
-      const decisionReasoningEffort = reasoningEffortForThread(
-        decisionSettings.reasoningEffortOverrides,
-        useSettings.getState().reasoningEffortByModel,
-        turnModel,
-        pickerModels,
-      );
-      const runtimeInput = accountRuntimeInputFromMessages(decisionMessages);
-      let content = "";
-      const selectedHarness = utilityHarnessForModel(turnModel);
-      if (selectedHarness) {
-        const guarded = selectedHarness.id === "pi";
-        const result = await collectHarnessUtilityRun(
-          selectedHarness.id,
-          {
-            model: selectedHarness.model,
-            prompt: runtimeInput.prompt,
-            images: runtimeInput.images,
-            cwd: decisionWorkspace || undefined,
-            ...(selectedHarness.id === "opencode"
-              ? {}
-              : { reasoning_effort: decisionReasoningEffort }),
-            persist_session: false,
-            tool_approval_policy: guarded ? "guarded" : "review",
-            tool_approval_grant: false,
-            plan_mode: guarded,
-            milim_context: guarded
-              ? utilityAccountRuntimeMilimContext({
-                  toolContext: decisionToolContext,
-                  toolApproval: "guarded",
-                  planMode: true,
-                })
-              : decisionMilimContext,
-          },
-          {
-            accountProfileId: accountProfileForModel(
-              decisionSettings.accountProfiles,
-              turnModel,
-            ),
-            signal: controller.signal,
-          },
-        );
-        content = result.content;
-      } else {
-        content = await completeChat(turnModel, decisionMessages, {
-          signal: controller.signal,
-          maxTokens: 500,
-          temperature: 0,
-          toolContext: decisionToolContext,
-        });
-      }
-      return parseGoalDecision(content);
-    } finally {
-      if (goalLoopRef.current?.decisionController === controller) {
-        goalLoopRef.current.decisionController = undefined;
-      }
-    }
-  }
-
-  function goalConversation(
-    sessionId: string,
-    currentGoal: GoalSettings,
-    nextPrompt?: string,
-  ): ChatMessage[] {
-    const latest = sessionMessages(sessionId);
-    const last = latest[latest.length - 1];
-    if (last?.role === "user") return latest;
-    return [
-      ...latest,
-      {
-        role: "user",
-        content: goalContinuationPrompt(
-          currentGoal,
-          nextPrompt ?? currentGoal.nextPrompt,
-        ),
-      },
-    ];
-  }
-
-  async function runGoalLoop(
-    sessionId: string,
-    selectedModel: string,
-    initialGoal: GoalSettings,
-    toolApprovalGrant?: boolean,
-  ) {
-    const loop = goalLoopRef.current;
-    let currentGoal = initialGoal;
-    try {
-      for (;;) {
-        if (!loop || loop.stopped) return;
-        currentGoal = sessionGoal(sessionId);
-        if (currentGoal.status !== "running") return;
-        if (
-          currentGoal.developerMaxTurns &&
-          currentGoal.turns >= currentGoal.developerMaxTurns
-        ) {
-          updateGoalState(
-            sessionId,
-            {
-              status: "paused",
-              lastReason: "Developer max-turn cap reached.",
-            },
-            currentGoal,
-          );
-          return;
-        }
-
-        const turnResult = await runTurn(
-          goalConversation(sessionId, currentGoal),
-          selectedModel,
-          {
-            goal: currentGoal,
-            toolApprovalGrant,
-          },
-          sessionId,
-        );
-        if (loop.stopped) return;
-        if (turnResult.status === "aborted") {
-          updateGoalState(sessionId, {
-            status: "paused",
-            lastReason: "Goal paused.",
-          });
-          return;
-        }
-        if (turnResult.status !== "done") {
-          updateGoalState(sessionId, {
-            status: turnResult.status === "skipped" ? "paused" : "error",
-            lastReason:
-              turnResult.error || "Goal run stopped before the turn completed.",
-          });
-          return;
-        }
-        if (loop.stopped) {
-          updateGoalState(sessionId, {
-            status: "paused",
-            lastReason: "Goal paused.",
-          });
-          return;
-        }
-        const proposedRun = useSessions.getState().workerRuns.find(
-          (record) =>
-            record.run.parent_thread_id === sessionId &&
-            record.run.status === "proposed",
-        );
-        if (proposedRun) {
-          updateGoalState(sessionId, {
-            status: "waiting_for_worker_approval",
-            lastReason: "Goal waiting for worker approval.",
-          });
-          return;
-        }
-        if (hasQueuedMessages(sessionId)) {
-          updateGoalState(sessionId, {
-            status: "paused",
-            lastReason: "Goal paused for queued user messages.",
-          });
-          await drainQueuedMessages(sessionId, selectedModel);
-          return;
-        }
-
-        const decision = await requestGoalDecision(
-          sessionId,
-          selectedModel,
-          currentGoal,
-          turnResult.messages,
-        );
-        const afterDecisionGoal = sessionGoal(sessionId);
-        currentGoal = updateGoalState(
-          sessionId,
-          applyGoalDecision(afterDecisionGoal, decision),
-          afterDecisionGoal,
-        );
-        if (currentGoal.status !== "running") return;
-      }
-    } catch (e) {
-      if (loop?.stopped) return;
-      const aborted = e instanceof DOMException && e.name === "AbortError";
-      updateGoalState(sessionId, {
-        status: aborted ? "paused" : "error",
-        lastReason: aborted
-          ? "Goal paused."
-          : `Goal controller failed: ${e instanceof Error ? e.message : String(e)}`,
-      });
-    } finally {
-      if (goalLoopRef.current === loop) goalLoopRef.current = null;
-    }
-  }
-
   function startGoalRun(
     draft?: GoalPanelDraft,
     initialAttachments: ChatAttachment[] = [],
@@ -5952,7 +5731,7 @@ export function ChatView({
     const selectedModel = requireChatModel();
     if (!selectedModel) return false;
     const sessionId = activeId;
-    if (goalLoopRef.current && !goalLoopRef.current.stopped) return false;
+    if (sessionGoal(sessionId).status === "running" && !draft) return false;
     const savedGoal = draft
       ? saveGoalDraft(draft, sessionId)
       : sessionGoal(sessionId);
@@ -5964,17 +5743,9 @@ export function ChatView({
       });
       return false;
     }
-    if (initialAttachments.length > 0) {
-      setMessages(
-        sessionId,
-        appendUserTurn(
-          sessionMessages(sessionId),
-          savedGoal.objective,
-          initialAttachments,
-        ),
-      );
-    }
-    startApprovedGoalRun(sessionId, selectedModel);
+    setGoalPrefill(null);
+    setGoalPanelOpen(false);
+    void runGoalInRust(sessionId, selectedModel, { attachments: initialAttachments });
     return true;
   }
 
@@ -6878,16 +6649,14 @@ export function ChatView({
         error: "A canonical turn must end with a user message.",
       };
     }
-    const baseMessages =
-      options.canonicalAction === "regenerate" ? convo : convo.slice(0, -1);
+    // What to show again if the turn is refused.
+    const baseMessages = options.canonicalAction === "regenerate"
+      ? convo
+      : options.replaceMessageId
+        ? sessionMessages(sessionId)
+        : convo.slice(0, -1);
     try {
-      if (canonicalThreadModelsRef.current.get(sessionId) !== selectedModel.trim()) {
-        await writeCanonicalThreadModel(sessionId, selectedModel);
-      } else {
-        await canonicalModelWritesRef.current.get(sessionId)?.promise;
-      }
-      await canonicalThreadMutationWritesRef.current.get(sessionId);
-      await flushDeferredUserStateWrites();
+      await settleCanonicalThread(sessionId, selectedModel);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (options.canonicalAction !== "regenerate") {
@@ -6938,6 +6707,7 @@ export function ChatView({
                 ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
                 ...(last.answersDecision ? { answers_decision: last.answersDecision } : {}),
                 ...(last.reviewFromModel ? { review_from_model: last.reviewFromModel } : {}),
+                ...(options.replaceMessageId ? { replace_message_id: options.replaceMessageId } : {}),
               },
       }).catch((error: unknown) => {
         sendUnconfirmed = isAmbiguousControlFailure(error);
@@ -6962,6 +6732,10 @@ export function ChatView({
         // The server has retired the previous reply (persisted or a failed
         // run's placeholder); drop it locally so the new run replaces it.
         setMessages(sessionId, convo, { autoTitle: false });
+      }
+      if (options.replaceMessageId) {
+        // Native sessions saw the replaced messages; Rust started new ones.
+        store.clearAccountRuntime(sessionId);
       }
       const runId = command.run_id;
       activeRunId = runId;
@@ -7142,8 +6916,6 @@ export function ChatView({
     const opencodeModel = turnSetup.opencodeModel;
     const piModel = turnSetup.piModel;
     const canonicalEligible =
-      !options.legacyRuntime &&
-      !options.goal &&
       options.toolApprovalGrant == null &&
       options.claudeSessionRecoveryGrant == null &&
       options.delegationPolicyOverride == null;
@@ -7257,7 +7029,6 @@ export function ChatView({
         conversation: convo,
         activeAgent: turnActiveAgent ?? null,
         skills,
-        goal: options.goal,
         turnId,
         codexModel,
         claudeModel,
@@ -8068,7 +7839,15 @@ export function ChatView({
     }
     const convo = editResendConversation(messages, index, text);
     if (!convo) return;
-    void runTurnAndDrain(convo, undefined, { legacyRuntime: true });
+    const replaceMessageId = messages[index].canonicalId?.trim() || messages[index].id?.trim();
+    if (!replaceMessageId) {
+      setChatNotice({
+        tone: "error",
+        message: "This legacy message has no stable ID, so milim cannot edit it safely.",
+      });
+      return;
+    }
+    void runTurnAndDrain(convo, undefined, { replaceMessageId });
   }
 
   async function stopSessionRun(sessionId: string) {

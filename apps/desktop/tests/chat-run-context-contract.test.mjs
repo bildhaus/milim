@@ -59,24 +59,6 @@ assert.ok(
   "every account-runtime compaction must share the call that carries the captured run context",
 );
 
-const goalDecision = section(
-  chatView,
-  "async function requestGoalDecision(",
-  "function goalConversation(",
-);
-assert.match(
-  goalDecision,
-  /const decisionSettings = useSessions\.getState\(\)\.getSettings\(sessionId\)/,
-);
-assert.match(goalDecision, /privacy_mode: decisionSettings\.privacy/);
-assert.ok(
-  (goalDecision.match(/milim_context:/g) ?? []).length === 1,
-  "the canonical harness goal decision must carry immutable context",
-);
-assert.match(goalDecision, /: decisionMilimContext/);
-assert.match(goalDecision, /toolContext: decisionToolContext/);
-assert.doesNotMatch(goalDecision, /cwd: folder\.trim\(\)/);
-
 const runTurn = section(
   chatView,
   "async function runTurn(",
@@ -112,17 +94,22 @@ const canonicalTurn = section(
   "async function runCanonicalControlTurn(",
   "async function runTurn(",
 );
-const modelWriteIndex = canonicalTurn.indexOf(
+const settle = section(
+  chatView,
+  "async function settleCanonicalThread(",
+  "/** Hand the thread's saved goal to Rust",
+);
+const modelWriteIndex = settle.indexOf(
   "await writeCanonicalThreadModel(sessionId, selectedModel)",
 );
-const canonicalFlushIndex = canonicalTurn.indexOf(
-  "await flushDeferredUserStateWrites()",
-);
+const canonicalFlushIndex = settle.indexOf("await flushDeferredUserStateWrites()");
+const settleIndex = canonicalTurn.indexOf("await settleCanonicalThread(");
 const canonicalClaimIndex = canonicalTurn.indexOf("claimTurnGeneration({");
 assert.ok(
   modelWriteIndex >= 0 &&
     modelWriteIndex < canonicalFlushIndex &&
-    canonicalFlushIndex < canonicalClaimIndex,
+    settleIndex >= 0 &&
+    settleIndex < canonicalClaimIndex,
   "canonical sends must commit the selected model and persisted task state before generation",
 );
 
@@ -154,15 +141,10 @@ for (const [name, body] of [
     `${name} must use the shared pre-claim persistence path`,
   );
 }
-const goalLoop = section(
-  chatView,
-  "async function runGoalLoop(",
-  "function startGoalRun(",
-);
 assert.match(
-  goalLoop,
-  /await runTurn\(/,
-  "goal continuation must use the shared pre-claim persistence path",
+  section(chatView, "async function runGoalInRust(", "function approveToolApproval("),
+  /await settleCanonicalThread\([\s\S]*await startGoalInRust\(/,
+  "Rust must see the thread's saved model and settings before it runs a goal",
 );
 
 const childReplay = section(

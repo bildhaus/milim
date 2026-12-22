@@ -272,6 +272,7 @@ impl RunManager {
             answers_decision: None,
             review_from_model: None,
             unattended: false,
+            worker_run_id: None,
         };
         let resolver = ModelInputResolver {
             privacy: &state.privacy,

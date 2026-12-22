@@ -521,6 +521,7 @@ impl RunManager {
             return Err(Error::NotFound(format!("thread {id}")));
         }
         let _ = crate::approval_allowances::revoke(&self.store, id, None);
+        self.forget_goal(id)?;
         self.emit(
             "thread.deleted",
             Some(id),
@@ -629,6 +630,78 @@ impl RunManager {
                 "linked": add,
             }),
         })
+    }
+
+    /// Remove a user message and everything after it, for a turn that edits
+    /// and resends it. Everything is checked before anything is removed. The
+    /// caller holds the thread lock.
+    pub(super) fn truncate_from_message(&self, thread_id: &str, message_id: &str) -> Result<()> {
+        if self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(thread_id)
+        {
+            return Err(Error::InvalidRequest(
+                "stop the active turn before editing a message".into(),
+            ));
+        }
+        let messages = self
+            .store
+            .control_messages(thread_id)?
+            .iter()
+            .map(|raw| super::parse_value(raw))
+            .collect::<Result<Vec<_>>>()?;
+        let id_of = |message: &Value| {
+            message
+                .get("canonicalId")
+                .or_else(|| message.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let start = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "user" && id_of(message).as_deref() == Some(message_id)
+            })
+            .ok_or_else(|| Error::NotFound(format!("user message {message_id}")))?;
+        let removed = &messages[start..];
+        let mut retired = removed
+            .iter()
+            .map(|message| {
+                id_of(message).ok_or_else(|| {
+                    Error::InvalidRequest(
+                        "a later message has no stable id, so this one cannot be edited".into(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // A run that saved no reply is shown under a placeholder id.
+        for run_id in removed
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["runId"].as_str())
+        {
+            if !removed
+                .iter()
+                .any(|message| message["role"] == "assistant" && message["runId"] == run_id)
+            {
+                retired.push(super::turns::stream_placeholder_message_id(run_id));
+            }
+        }
+        // Native sessions still hold the removed messages; the next turn
+        // starts new ones from the transcript that is left.
+        self.clear_native_sessions(thread_id)?;
+        for id in retired {
+            self.store.control_delete_message(thread_id, &id)?;
+            self.persist_and_emit(
+                thread_id,
+                None,
+                "message_deleted",
+                json!({ "message_id": id, "reason": "edit" }),
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn delete_message(

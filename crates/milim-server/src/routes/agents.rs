@@ -3197,6 +3197,7 @@ pub(crate) fn control_agent_stream(
     plan_mode: bool,
     sandbox: bool,
     computer_use: bool,
+    hashline_patch: bool,
     memory_enabled: bool,
     delegation_policy: &str,
     worker_model: &str,
@@ -3221,6 +3222,7 @@ pub(crate) fn control_agent_stream(
         interactive_approval: approval == ToolApprovalPolicy::Review,
         sandbox_enabled: sandbox,
         computer_use_enabled: computer_use,
+        experimental_hashline_patch: hashline_patch,
         plan_mode,
         ..Default::default()
     };
