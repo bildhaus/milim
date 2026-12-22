@@ -1,6 +1,9 @@
 import {
-  lazy,
+  type CSSProperties,
+  type KeyboardEvent,
+  type SetStateAction,
   Suspense,
+  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -8,144 +11,133 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type ReactNode,
-  type SetStateAction,
 } from "react";
 import { useAgents } from "../agents/store";
 import {
-  inTauri,
-  artifactFileStatus,
-  applyWorkerDiff,
-  claudeRuntimeModel,
-  completeChat,
-  completeChatWithMetrics,
-  requestComposerCompletion,
-  codexRuntimeModel,
-  inferAttachmentMime,
-  isAmbiguousControlFailure,
-  createControlCommandId,
-  getControlBootstrap,
-  getControlEffectiveRunPreview,
-  getControlTimeline,
-  getClaudeStatus,
-  getOpenCodeStatus,
-  getPiStatus,
-  getCodexAccount,
-  getWorkspaceGitStatus,
-  getWorkerRun,
-  getWorkerDiff,
-  isClaudeModel,
-  accountRuntimeKind,
-  isCliPathWarningMessage,
-  isCodexModel,
-  isOpenCodeModel,
-  isPiModel,
-  listWorkspaceFiles,
-  listCustomSlashCommands,
-  expandCustomSlashCommand,
-  listModelsDetailed,
-  listProviders,
-  listTools,
-  listWorkerRuns,
-  openArtifactLocation,
-  openDiagnosticsFolder,
-  openExternalUrl,
-  pickAttachmentFiles,
-  previewArtifactFile,
-  readWorkspaceAttachmentFile,
-  resolveToolApproval,
-  retryWorkerTask,
-  deleteWorkerRun,
-  runWorkspaceGitAction,
-  saveArtifactFile,
-  sendControlCommand,
-  sendControlCommandWithRetry,
-  searchGraphMemory,
-  selectSkills,
-  setComputerUse,
-  setPrivacyMode,
-  setWorkspace,
-  startWorkerRun,
-  stopChildThread,
-  stopWorkerRun,
-  stopWorker,
-  streamControlEvents,
-  streamAgentRun,
-  streamChat,
-  streamChildThreadEvents,
-  streamWorkerRunEvents,
-  streamHarnessRun,
-  streamCodexDeviceLogin,
-  opencodeRuntimeModel,
-  piRuntimeModel,
-  wireMessageContent,
   type AgentEvent,
   type AgentToolContext,
-  type AccountNativeWorkerLifecycle,
   type ArtifactFileStatus,
   type ArtifactOpenTarget,
   type ArtifactWritePreview,
+  type ChatApprovalRequest,
   type ChatArtifact,
   type ChatAttachment,
-  type CustomSlashCommand,
-  type ChatApprovalRequest,
   type ChatMessage,
-  type UserDecisionResponseV1,
   type ChatStreamPart,
+  type ChildThreadInfo,
+  type CodexLoginEvent,
   type ControlPendingInputV1,
   type ControlQueuedTurnV1,
   type ControlTimelineItemV1,
-  type ThreadLinkV1,
-  type ChildThreadInfo,
+  type CustomSlashCommand,
   type DelegationPolicy,
-  type CodexLoginEvent,
   type HarnessEvent,
   type MediaGenerationResult,
   type MemoryNotice,
   type ModelInfo,
   type PreviewAppFile,
-  type PreviewAppStatus,
   type PreviewAppStartOptions,
-  type ReviewComment,
   type ReasoningEffort,
+  type ReviewComment,
   type RunTrace,
   type SavedArtifactFile,
+  type ThreadLinkV1,
   type TokenUsage,
-  type WorkspaceFileSuggestion,
+  type UserDecisionResponseV1,
+  type WorkerRunRecord,
   type WorkspaceCheckpoint,
+  type WorkspaceFileSuggestion,
   type WorkspaceGitActionResult,
   type WorkspaceGitStatus,
-  type Worker,
-  type WorkerRunRecord,
+  accountRuntimeKind,
+  applyWorkerDiff,
+  artifactFileStatus,
+  claudeRuntimeModel,
+  codexRuntimeModel,
+  completeChat,
+  completeChatWithMetrics,
+  createControlCommandId,
+  deleteWorkerRun,
+  expandCustomSlashCommand,
+  getClaudeStatus,
+  getCodexAccount,
+  getControlBootstrap,
+  getControlEffectiveRunPreview,
+  getControlTimeline,
+  getOpenCodeStatus,
+  getPiStatus,
+  getWorkerDiff,
+  getWorkerRun,
+  getWorkspaceGitStatus,
+  inTauri,
+  inferAttachmentMime,
+  isAmbiguousControlFailure,
+  isClaudeModel,
+  isCliPathWarningMessage,
+  isCodexModel,
+  isOpenCodeModel,
+  isPiModel,
+  listCustomSlashCommands,
+  listModelsDetailed,
+  listProviders,
+  listTools,
+  listWorkerRuns,
+  listWorkspaceFiles,
+  openArtifactLocation,
+  openDiagnosticsFolder,
+  openExternalUrl,
+  opencodeRuntimeModel,
+  piRuntimeModel,
+  pickAttachmentFiles,
+  previewArtifactFile,
+  readWorkspaceAttachmentFile,
+  requestComposerCompletion,
+  resolveToolApproval,
+  retryWorkerTask,
+  runWorkspaceGitAction,
+  saveArtifactFile,
+  searchGraphMemory,
+  selectSkills,
+  sendControlCommand,
+  sendControlCommandWithRetry,
+  setComputerUse,
+  setPrivacyMode,
+  setWorkspace,
+  startWorkerRun,
+  stopChildThread,
+  stopWorker,
+  stopWorkerRun,
+  streamAgentRun,
+  streamChat,
+  streamChildThreadEvents,
+  streamCodexDeviceLogin,
+  streamControlEvents,
+  streamHarnessRun,
+  streamWorkerRunEvents,
+  wireMessageContent,
 } from "../api";
 import { loadSessionMessagePage } from "../persistence/userStateStorage.js";
 import {
   DEFAULT_THREAD_SETTINGS,
+  type HotSwapAction,
+  type NativeSessionMode,
+  type QueuedMessage,
+  type Session,
+  type SessionVirtualFile,
+  type ThreadSettingsPatch,
   getSessionComposerDraft,
   getSessionComposerState,
-  updateSessionComposerState,
-  useSessionComposerState,
   inspectorStateForSession,
   normalizeVirtualFilePath,
   sessionVirtualProjectFiles,
+  updateSessionComposerState,
+  useSessionComposerState,
   useSessions,
-  type QueuedMessage,
-  type Session,
-  type SessionBrowserSession,
-  type SessionBrowserTab,
-  type SessionPreviewRuntime,
-  type SessionVirtualFile,
-  type HotSwapAction,
-  type NativeSessionMode,
-  type ThreadSettingsPatch,
 } from "../sessions/store";
 import { consumeComposerDraft } from "../lib/composerDraft";
 import { runWorkflow } from "../lib/workflows";
 import { branchBoundary, branchCanonicalSession, canonicalMessageIndex, completeSessionForExport } from "../lib/threadHistory";
 import {
-  artifactPreviewAutoOpenKey,
   extractLivePreviewArtifactFromContent,
   extractLocalhostUrlFromRunTrace,
   hasPreviewPackageJson,
@@ -155,11 +147,10 @@ import {
   previewRuntimeFiles,
 } from "../lib/artifacts";
 import {
+  type ArtifactRevision,
   artifactOccurrenceKey,
   artifactRevisionChoiceByOccurrence,
   artifactRevisionGroups,
-  type ArtifactRevision,
-  type ArtifactRevisionGroup,
 } from "../lib/artifactRevisions";
 import {
   appendWorkerRunSynthesisOnce,
@@ -171,11 +162,7 @@ import {
   browserFileAttachment,
   MAX_DESKTOP_ATTACHMENTS,
 } from "../lib/attachmentInput";
-import {
-  buildEmptyStarterStrip,
-  type EmptyStarterStrip,
-  type EmptyStarterSuggestionIcon,
-} from "../lib/emptyStarterSuggestions";
+import { buildEmptyStarterStrip } from "../lib/emptyStarterSuggestions";
 import {
   composerActionLabel as composerActionText,
   composerNoticeAction,
@@ -213,7 +200,7 @@ import {
   type UtilityHarness,
 } from "../lib/harnessUtility";
 import { reasoningEffortForThread, reasoningEffortOverridesWithSelection } from "../lib/reasoningEffort";
-import { managedPreviewRuntimeForTurn, type ManagedPreviewRuntimeContext } from "../lib/managedPreviewRuntime";
+
 import {
   generationOverridesWithSelection,
   generationSettingsForModel,
@@ -227,7 +214,6 @@ import {
   nextRecentThreadSwitcherIndex,
   recentThreadSwitcherItems,
   rememberRecentThread,
-  type RecentThreadSwitcherItem,
 } from "../lib/recentThreads";
 import {
   AI_THREAD_TITLE_SYSTEM_PROMPT,
@@ -383,14 +369,11 @@ import { AssistantMessage } from "./AssistantMessage";
 import type { ModelPickerSelection } from "./ModelPicker";
 import { GoalPanel, type GoalPanelDraft } from "./GoalPanel";
 import {
-  ArrowRight,
   ChevronDown,
   Code,
   Eye,
   FileText,
   GitBranch,
-  Pencil,
-  Refresh,
   Sidebar as PanelIcon,
   UserRound,
   X,
@@ -421,7 +404,6 @@ import {
 import { MilimUsageRidgeline } from "./MilimUsageRidgeline";
 import { useChatCatalogController } from "./chat/useChatCatalogController";
 import {
-  previewRuntimeText,
   previewStatusFromRuntime,
   previewStatusMatchesFolder,
   useChatInspectorController,
@@ -433,6 +415,47 @@ import { useApprovalAllowances } from "./chat/useApprovalAllowances";
 import { useRetryCountdown } from "./chat/useRetryCountdown";
 import { errorNotice, type ProviderErrorInfo } from "../lib/providerErrors.js";
 import type { ProvidersTarget } from "../lib/providerConnections";
+import {
+  type InspectorBrowserSession,
+  type InspectorPreviewSource,
+  type PreviewSelection,
+  appBrowserSessionAtUrl,
+  attachmentId,
+  blankBrowserPreviewSelection,
+  blankWorkspaceReviewSelection,
+  browserPreviewSelection,
+  emptyBrowserSession,
+  emptyBrowserTab,
+  extensionOf,
+  localhostPreviewArtifact,
+  managedPreviewRuntimeForSession,
+  mergePreviewAppFiles,
+  preferredPreviewArtifact,
+  previewArtifactsForMessage,
+  previewAutoOpenKey,
+  previewIdleStatus,
+  previewSelectionFromRuntime,
+  textBytes,
+  virtualArtifactPreview,
+  virtualChatArtifact,
+} from "./chat/previewSelection";
+import { EmptyStarterActions } from "./chat/EmptyStarterActions";
+import { RecentThreadSwitcherOverlay, type RecentThreadSwitcherState } from "./chat/RecentThreadSwitcherOverlay";
+import { EMPTY, createChatSessionSummariesSelector } from "./chat/chatSessionSummaries";
+import { nativeWorkerRunRecord, workerRunSynthesisMessage } from "./chat/workerRunMessages";
+import {
+  COLLAPSED_SIDEBAR_WIDTH,
+  CONCURRENT_PANEL_THRESHOLD,
+  CONTEXT_STACK_THRESHOLD,
+  INSPECTOR_STACK_THRESHOLD,
+  PREVIEW_PANEL_ANIMATION_MS,
+  PREVIEW_PANEL_MIN_WIDTH,
+  PREVIEW_PANEL_STAGE_OVERSHOOT,
+  clampPreviewPanelWidth,
+  maxContextPanelWidth,
+  maxPreviewPanelWidth,
+  prefersReducedMotion,
+} from "./chat/chatPanelLayout";
 const TaskSheet = lazy(() => import("./TaskSheet"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 
@@ -478,7 +501,6 @@ const MAX_MOUNTED_MESSAGE_ROWS = 200;
 const MESSAGE_WINDOW_SHIFT = 100;
 const DEFAULT_MESSAGE_ROW_HEIGHT = 180;
 const MESSAGE_ROW_GAP = 12;
-const EMPTY: ChatMessage[] = [];
 const EMPTY_QUEUE: QueuedMessage[] = [];
 
 function moveItemById<T extends { id: string }>(
@@ -497,12 +519,8 @@ function moveItemById<T extends { id: string }>(
   return next;
 }
 const EMPTY_CONTEXT_SECTION_IDS: QuickSummarySectionId[] = [];
-const NON_EMPTY_USAGE_MESSAGES: ChatMessage[] = [{ role: "user", content: "" }];
-const PREVIEW_PANEL_MIN_WIDTH = PANES.inspector.min;
-const DEFAULT_PREVIEW_PANEL_WIDTH = PANES.inspector.default ?? PREVIEW_PANEL_MIN_WIDTH;
 const RECENT_THREAD_SWITCHER_CLOSE_MS = 1600;
 const EVENT_STREAM_RECONNECT_MAX_MS = 5_000;
-const previewArtifactCache = new WeakMap<ChatMessage, ChatArtifact[] | null>();
 
 type CanonicalAccountRuntimeKind = "codex" | "claude" | "opencode" | "pi";
 
@@ -653,114 +671,6 @@ function mergeTokenUsage(
     total_tokens: left.total_tokens + right.total_tokens,
   };
 }
-
-function workerRunSynthesisMessage(record: WorkerRunRecord): ChatMessage {
-  const allFailed = !record.workers.some((worker) => worker.status === "done");
-  const results = record.workers.map((worker, index) => {
-    const task = record.run.tasks.find(
-      (item) => item.prompt === worker.prompt || item.title === worker.title,
-    );
-    const content = worker.summary?.trim() || worker.error?.trim() || "No result returned.";
-    return [
-      `Worker ${index + 1}: ${task?.title || worker.title || worker.id}`,
-      `Status: ${worker.status}`,
-      content,
-    ].join("\n");
-  });
-  return {
-    role: "system",
-    workerRunId: record.run.id,
-    content: [
-      `Worker Run ${record.run.id} finished with status ${record.run.status}.`,
-      allFailed
-        ? "All workers failed or stopped. Acknowledge that briefly, then continue the original request yourself without delegating again."
-        : "Use the joined results below to answer the original request. Treat failures as visible evidence, not successful results.",
-      ...results,
-    ].join("\n\n"),
-  };
-}
-
-function nativeWorkerRunRecord(
-  lifecycle: AccountNativeWorkerLifecycle,
-  parentThreadId: string,
-  parentTurnId: string,
-  fallbackModel: string,
-): WorkerRunRecord {
-  const now = new Date().toISOString();
-  const terminal = /done|complete|success/i.test(lifecycle.status);
-  const failed = /error|fail/i.test(lifecycle.status);
-  const runStatus = failed ? "error" : terminal ? "done" : "running";
-  const runtime: Worker["runtime"] = lifecycle.runtime === "claude" ? "claude" : "codex";
-  const workerIds = lifecycle.workers.length
-    ? lifecycle.workers.map((worker) => worker.runtime_id)
-    : lifecycle.worker_runtime_ids;
-  const tasks = workerIds.map((runtimeId, index) => ({
-    id: `${lifecycle.call_id}:${runtimeId}`,
-    title: `Native worker ${index + 1}`,
-    prompt: lifecycle.prompt || "Native account-runtime worker",
-    role: lifecycle.operation || null,
-    agent_id: null,
-    model: lifecycle.model || fallbackModel,
-    access: "read_only" as const,
-  }));
-  const workers = workerIds.map((runtimeId, index) => {
-    const state = lifecycle.workers.find((worker) => worker.runtime_id === runtimeId);
-    const status: Worker["status"] = /done|complete|success/i.test(state?.status || "")
-      ? "done"
-      : /error|fail/i.test(state?.status || "")
-        ? "error"
-        : "running";
-    return {
-      id: tasks[index].id,
-      parent_id: parentThreadId,
-      root_id: parentThreadId,
-      title: tasks[index].title,
-      status,
-      model: tasks[index].model,
-      agent_id: null,
-      prompt: tasks[index].prompt,
-      summary: status === "done" ? state?.message ?? null : null,
-      error: status === "error" ? state?.message ?? "Native worker failed." : null,
-      created_at: now,
-      updated_at: now,
-      finished_at: status === "running" ? null : now,
-      run_id: `native:${runtime}:${lifecycle.call_id}`,
-      runtime,
-      access: "read_only" as const,
-      external_runtime_id: runtimeId,
-      worktree_path: null,
-    };
-  });
-  return {
-    run: {
-      id: `native:${runtime}:${lifecycle.call_id}`,
-      parent_thread_id: parentThreadId,
-      parent_turn_id: parentTurnId,
-      policy: "auto",
-      runtime,
-      status: runStatus,
-      tasks,
-      error: failed ? "Native worker activity failed." : null,
-      created_at: now,
-      updated_at: now,
-      finished_at: runStatus === "running" ? null : now,
-    },
-    workers,
-  };
-}
-
-const CHAT_MAIN_MIN_WIDTH = 420;
-const PREVIEW_RESIZE_HANDLE_WIDTH = 8;
-// The Context card is resizable; stacking and coexistence use its minimum, and
-// a wider saved width is clamped to the space left beside the transcript.
-const CONTEXT_PANEL_MIN_WIDTH = PANES.context.min;
-const INSPECTOR_STACK_THRESHOLD =
-  PREVIEW_PANEL_MIN_WIDTH + CHAT_MAIN_MIN_WIDTH + PREVIEW_RESIZE_HANDLE_WIDTH;
-const CONTEXT_STACK_THRESHOLD = CONTEXT_PANEL_MIN_WIDTH + CHAT_MAIN_MIN_WIDTH;
-const CONCURRENT_PANEL_THRESHOLD = INSPECTOR_STACK_THRESHOLD + CONTEXT_PANEL_MIN_WIDTH;
-const PREVIEW_PANEL_STAGE_OVERSHOOT = 32;
-const PREVIEW_PANEL_ANIMATION_MS = 180;
-const COLLAPSED_SIDEBAR_WIDTH = 48;
 const HOT_SWAP_CONTINUE_PROMPT =
   "Continue from the current workspace and thread state. Inspect what is already complete, then finish the active task.";
 const HOT_SWAP_REVIEW_PROMPT =
@@ -779,429 +689,6 @@ type HotSwapPreflightRequest = {
   fixDraft?: string;
 };
 const APP_SESSION_ID = crypto.randomUUID();
-
-function attachmentId(): string {
-  return crypto.randomUUID();
-}
-
-function previewArtifactsForMessage(
-  message: ChatMessage,
-): ChatArtifact[] | undefined {
-  const cached = previewArtifactCache.get(message);
-  if (cached !== undefined) return cached ?? undefined;
-  if (isCompactionCheckpoint(message)) return undefined;
-  if (message.role !== "assistant") return undefined;
-  const completed = message.artifacts ?? [];
-  if (completed.length) return completed;
-  if (!message.content) {
-    previewArtifactCache.set(message, null);
-    return undefined;
-  }
-  const live = extractLivePreviewArtifactFromContent(message.content);
-  const artifacts = live ? [live] : null;
-  previewArtifactCache.set(message, artifacts);
-  return artifacts ?? undefined;
-}
-
-function preferredPreviewArtifact(
-  artifacts?: readonly ChatArtifact[],
-): ChatArtifact | null {
-  const previewable = artifacts?.filter(isPreviewableArtifact) ?? [];
-  if (!previewable.length) return null;
-  return previewable
-    .slice()
-    .sort((a, b) => previewArtifactRank(a) - previewArtifactRank(b))[0];
-}
-
-function previewArtifactRank(artifact: ChatArtifact): number {
-  const name =
-    (artifact.filename ?? artifact.title).split(/[\\/]/).pop()?.toLowerCase() ??
-    "";
-  const source = (artifact.language || extensionOf(name)).toLowerCase();
-  if (name === "index.html" || name === "index.htm") return 0;
-  if (source === "html" || source === "htm") return 1;
-  if (
-    source === "js" ||
-    source === "jsx" ||
-    source === "mjs" ||
-    source === "ts" ||
-    source === "tsx"
-  )
-    return 2;
-  if (source === "md" || source === "markdown") return 3;
-  return 4;
-}
-
-function previewAutoOpenKey(
-  messageIndex: number,
-  message: ChatMessage,
-  artifact: ChatArtifact,
-): string {
-  return `${messageIndex}\0${message.run?.startedAt ?? ""}\0${artifactPreviewAutoOpenKey(artifact)}`;
-}
-
-function localhostPreviewArtifact(url: string): ChatArtifact {
-  return {
-    id: `localhost-preview-${url.replace(/[^a-z0-9]+/gi, "-")}`,
-    kind: "text",
-    title: url,
-    mime: "text/uri-list",
-    content: url,
-    size: url.length,
-    language: "url",
-    disposition: "preview",
-  };
-}
-
-function blankBrowserArtifact(): ChatArtifact {
-  return {
-    id: "artifact-browser",
-    kind: "text",
-    title: "Browser",
-    mime: "text/uri-list",
-    content: "",
-    size: 0,
-    language: "url",
-    disposition: "preview",
-  };
-}
-
-function blankBrowserPreviewSelection(): PreviewSelection {
-  const artifact = blankBrowserArtifact();
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function blankWorkspaceReviewSelection(): PreviewSelection {
-  const artifact: ChatArtifact = {
-    id: "workspace-review",
-    kind: "text",
-    title: "Workspace",
-    mime: "text/plain",
-    content: "Select a workspace file above to review it.",
-    size: 0,
-    language: "txt",
-    disposition: "inline",
-  };
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function emptyBrowserSession(): InspectorBrowserSession {
-  const tab = emptyBrowserTab();
-  return {
-    profileId: `session-${Math.random().toString(36).slice(2)}`,
-    tabs: [tab],
-    activeTabId: tab.id,
-  };
-}
-
-function appBrowserSessionAtUrl(
-  current: InspectorBrowserSession | undefined,
-  url: string,
-): InspectorBrowserSession {
-  if (!current) {
-    const tab = emptyBrowserTab(url);
-    return {
-      profileId: `app-${Math.random().toString(36).slice(2)}`,
-      tabs: [tab],
-      activeTabId: tab.id,
-    };
-  }
-  const activeTab =
-    current.tabs.find((tab) => tab.id === current.activeTabId) ??
-    current.tabs[0];
-  if (!activeTab) {
-    const tab = emptyBrowserTab(url);
-    return { ...current, tabs: [tab], activeTabId: tab.id };
-  }
-  if (activeTab.url === url) return current;
-  const history = activeTab.history.slice(0, activeTab.historyIndex + 1);
-  if (history[history.length - 1] !== url) history.push(url);
-  return {
-    ...current,
-    tabs: current.tabs.map((tab) =>
-      tab.id === activeTab.id
-        ? {
-            ...tab,
-            url,
-            input: url,
-            history,
-            historyIndex: history.length - 1,
-            title: undefined,
-            faviconUrl: undefined,
-          }
-        : tab,
-    ),
-    activeTabId: activeTab.id,
-  };
-}
-
-function emptyBrowserTab(url: string | null = null): InspectorBrowserTab {
-  return {
-    id: `tab-${Math.random().toString(36).slice(2)}`,
-    url,
-    input: url ?? "",
-    history: url ? [url] : [],
-    historyIndex: url ? 0 : -1,
-  };
-}
-
-function browserPreviewSelection(
-  session: InspectorBrowserSession,
-): PreviewSelection {
-  const tab = session.tabs.find((item) => item.id === session.activeTabId) ?? session.tabs[0];
-  if (!tab?.url) return blankBrowserPreviewSelection();
-  const artifact: ChatArtifact = {
-    ...blankBrowserArtifact(),
-    title: tab.url,
-    content: tab.url,
-    size: tab.url.length,
-  };
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function previewIdleStatus(
-  threadId: string,
-  folder: string,
-): PreviewAppStatus {
-  const cwd = previewRuntimeText(folder) ?? "";
-  return {
-    thread_id: threadId,
-    kind: "app",
-    status: "idle",
-    cwd,
-    url: null,
-    pid: null,
-    command: null,
-    message: null,
-    active: false,
-    ready: false,
-    managed: !cwd,
-    run_id: null,
-    updated_at: Date.now(),
-    error: null,
-    preflight: null,
-    logs: [],
-  };
-}
-
-function mergePreviewAppFiles(
-  base: readonly PreviewAppFile[],
-  updates: readonly PreviewAppFile[],
-): PreviewAppFile[] {
-  const files = new Map<string, PreviewAppFile>();
-  for (const file of [...base, ...updates]) {
-    const path = normalizeVirtualFilePath(file.path);
-    if (path) files.set(path, { path, content: file.content });
-  }
-  return [...files.values()].sort((left, right) =>
-    left.path.localeCompare(right.path),
-  );
-}
-
-function virtualArtifactPreview(
-  path: string,
-  content: string,
-  existing?: SessionVirtualFile,
-): ArtifactWritePreview {
-  const oldContent = existing?.content ?? null;
-  const changed = oldContent !== content;
-  return {
-    path,
-    exists: Boolean(existing),
-    changed,
-    old_content: oldContent,
-    new_content: content,
-    old_bytes: existing?.bytes ?? null,
-    new_bytes: textBytes(content),
-    diff: changed ? simpleDiff(oldContent, content) : "",
-    truncated: false,
-  };
-}
-
-function simpleDiff(oldContent: string | null, newContent: string): string {
-  const oldLines =
-    oldContent == null
-      ? []
-      : oldContent.split(/\r?\n/).map((line) => `-${line}`);
-  const newLines = newContent.split(/\r?\n/).map((line) => `+${line}`);
-  return [...oldLines, ...newLines].join("\n");
-}
-
-function textBytes(content: string): number {
-  return new TextEncoder().encode(content).byteLength;
-}
-
-function virtualChatArtifact(file: SessionVirtualFile): ChatArtifact {
-  const language = extensionOf(file.path);
-  return {
-    id: `virtual-${file.path}-${file.version}`,
-    kind: language === "json" ? "json" : language === "csv" ? "csv" : "code",
-    title: file.path,
-    filename: file.path,
-    mime: mimeForVirtualFile(file.path),
-    content: file.content,
-    size: file.bytes,
-    language,
-    disposition: "file",
-  };
-}
-
-function mimeForVirtualFile(path: string): string {
-  const ext = extensionOf(path);
-  if (ext === "json") return "application/json";
-  if (ext === "csv") return "text/csv";
-  if (ext === "md" || ext === "markdown") return "text/markdown";
-  if (ext === "html" || ext === "htm") return "text/html";
-  if (ext === "css") return "text/css";
-  if (["js", "mjs", "jsx", "ts", "tsx"].includes(ext)) return "text/javascript";
-  return "text/plain";
-}
-
-function previewSelectionFromRuntime(
-  runtime?: SessionPreviewRuntime,
-): PreviewSelection | null {
-  const url = previewRuntimeBrowserUrl(runtime);
-  if (!url) return null;
-  const artifact = localhostPreviewArtifact(url);
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function managedPreviewRuntimeForSession(
-  state: Pick<ReturnType<typeof useSessions.getState>, "sessions" | "previewRuntimesByKey">,
-  sessionId: string,
-): ManagedPreviewRuntimeContext | null {
-  const session = state.sessions.find((item) => item.id === sessionId);
-  const folder = session?.settings?.folder ?? "";
-  const runtime = folder.trim()
-    ? state.previewRuntimesByKey[previewRuntimeKeyForThread(sessionId, folder)]
-    : session?.previewRuntime;
-  return managedPreviewRuntimeForTurn(runtime);
-}
-
-function extensionOf(filename: string): string {
-  const dot = filename.lastIndexOf(".");
-  return dot >= 0 ? filename.slice(dot + 1).toLowerCase() : "";
-}
-
-function maxPreviewPanelWidth(
-  chatBodyWidth?: number,
-  reservedWidth = 0,
-  overlay = false,
-): number {
-  const availableWidth =
-    chatBodyWidth ??
-    (typeof window === "undefined" ? undefined : window.innerWidth);
-  if (availableWidth === undefined) return DEFAULT_PREVIEW_PANEL_WIDTH;
-  return Math.max(
-    PREVIEW_PANEL_MIN_WIDTH,
-    availableWidth -
-      (overlay ? PREVIEW_RESIZE_HANDLE_WIDTH : reservedWidth + CHAT_MAIN_MIN_WIDTH + PREVIEW_RESIZE_HANDLE_WIDTH),
-  );
-}
-
-function maxContextPanelWidth(chatBodyWidth: number, inspectorDocked: boolean): number {
-  return (
-    chatBodyWidth -
-    CHAT_MAIN_MIN_WIDTH -
-    (inspectorDocked ? PREVIEW_PANEL_MIN_WIDTH + PREVIEW_RESIZE_HANDLE_WIDTH : 0)
-  );
-}
-
-function clampPreviewPanelWidth(
-  width: number,
-  chatBodyWidth?: number,
-  reservedWidth = 0,
-  overlay = false,
-): number {
-  return Math.round(
-    Math.min(
-      Math.max(width, PREVIEW_PANEL_MIN_WIDTH),
-      maxPreviewPanelWidth(chatBodyWidth, reservedWidth, overlay),
-    ),
-  );
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
-
-function emptyStarterIcon(icon: EmptyStarterSuggestionIcon): ReactNode {
-  switch (icon) {
-    case "arrow":
-      return <ArrowRight size={13} />;
-    case "git":
-      return <GitBranch size={13} />;
-    case "pencil":
-      return <Pencil size={13} />;
-    case "refresh":
-      return <Refresh size={13} />;
-    default:
-      return <Code size={13} />;
-  }
-}
-
-function EmptyStarterActions({
-  strip,
-  onSelect,
-}: {
-  strip: EmptyStarterStrip;
-  onSelect: (id: string, prompt: string) => void;
-}) {
-  return (
-    <section
-      className={`empty-starter-strip${strip.context ? " has-context" : ""}${strip.loading ? " loading" : ""}`}
-      data-testid="empty-starter-strip"
-    >
-      {strip.context && (
-        <div
-          className="empty-starter-context"
-          data-testid="empty-starter-context"
-          title={strip.context}
-        >
-          <span className="empty-starter-context-icon" aria-hidden="true">
-            <GitBranch size={12} />
-          </span>
-          <span>{strip.context}</span>
-        </div>
-      )}
-      <div
-        className="empty-starter-actions"
-        aria-label={strip.loading ? undefined : "Starter prompts"}
-        aria-hidden={strip.loading || undefined}
-      >
-        {strip.loading
-          ? [0, 1, 2].map((index) => (
-              <span className="empty-starter-placeholder" key={index} />
-            ))
-          : strip.suggestions.map((suggestion) => (
-              <button
-                type="button"
-                className="empty-starter-action"
-                data-testid="empty-starter-action"
-                key={suggestion.id}
-                title={`${suggestion.label}: ${suggestion.detail}`}
-                onClick={() => onSelect(suggestion.id, suggestion.prompt)}
-              >
-                <span className="empty-starter-icon" aria-hidden="true">
-                  {emptyStarterIcon(suggestion.icon)}
-                </span>
-                <span className="empty-starter-copy">
-                  <span className="empty-starter-label">
-                    {suggestion.label}
-                  </span>
-                  <span className="empty-starter-detail">
-                    {suggestion.detail}
-                  </span>
-                </span>
-              </button>
-            ))}
-      </div>
-    </section>
-  );
-}
 
 type ChatNotice = {
   message: string;
@@ -1269,156 +756,6 @@ function resolveApprovalMessage(
       status,
       resolvedAt: Date.now(),
     },
-  };
-}
-
-type PreviewSelection = {
-  artifact: ChatArtifact;
-  artifacts: ChatArtifact[];
-  revision?: ArtifactRevision;
-  revisionGroup?: ArtifactRevisionGroup;
-  previewDeferred?: boolean;
-  autoOpenKey?: string;
-};
-
-type InspectorPreviewSource = "artifact" | "app" | "url";
-
-type InspectorBrowserTab = SessionBrowserTab;
-type InspectorBrowserSession = SessionBrowserSession;
-
-type ChatSessionSummary = {
-  id: string;
-  title: string;
-  messages: ChatMessage[];
-  settings?: {
-    folder?: string;
-    model?: string;
-    sandbox?: boolean;
-    computerUse?: boolean;
-    privacy?: string;
-  };
-  model?: string | null;
-  parentId?: string;
-  updatedAt: number;
-  archivedAt?: number;
-  retryWorkspace?: { originalFolder: string };
-};
-
-type RecentThreadSwitcherState = {
-  items: RecentThreadSwitcherItem[];
-  activeIndex: number;
-};
-
-function RecentThreadSwitcherOverlay({
-  state,
-  onSelect,
-}: {
-  state: RecentThreadSwitcherState;
-  onSelect: (id: string) => void;
-}) {
-  return (
-    <div className="recent-thread-switcher" data-native-preview-blocker="true" aria-live="polite">
-      <div
-        className="recent-thread-switcher-popover"
-        role="listbox"
-        aria-label="Recently viewed threads"
-      >
-        <div className="recent-thread-switcher-title">Recently viewed</div>
-        <div className="recent-thread-switcher-list">
-          {state.items.map((item, index) => {
-            const active = index === state.activeIndex;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={"recent-thread-switcher-row" + (active ? " active" : "")}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => onSelect(item.id)}
-              >
-                <span className="recent-thread-switcher-row-title">
-                  {item.title}
-                </span>
-                {item.metadata && (
-                  <span className="recent-thread-switcher-row-meta">
-                    {item.metadata}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function usageDateKey(value: number): string {
-  const date = new Date(value);
-  return Number.isFinite(date.getTime())
-    ? `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`
-    : "";
-}
-
-function sameChatSessionSummary(
-  session: Session,
-  summary: ChatSessionSummary,
-): boolean {
-  return (
-    session.id === summary.id &&
-    session.title === summary.title &&
-    Boolean(session.messages.length) === Boolean(summary.messages.length) &&
-    session.settings?.folder === summary.settings?.folder &&
-    session.settings?.model === summary.settings?.model &&
-    session.settings?.sandbox === summary.settings?.sandbox &&
-    session.settings?.computerUse === summary.settings?.computerUse &&
-    session.settings?.privacy === summary.settings?.privacy &&
-    (session.worker?.model || session.settings?.model || null) ===
-      summary.model &&
-    session.parentId === summary.parentId &&
-    usageDateKey(session.updatedAt) === usageDateKey(summary.updatedAt) &&
-    session.archivedAt === summary.archivedAt &&
-    session.retryWorkspace?.originalFolder ===
-      summary.retryWorkspace?.originalFolder
-  );
-}
-
-function createChatSessionSummariesSelector() {
-  let previous: ChatSessionSummary[] = [];
-  return (
-    state: ReturnType<typeof useSessions.getState>,
-  ): ChatSessionSummary[] => {
-    let changed = previous.length !== state.sessions.length;
-    const next = state.sessions.map((session, index) => {
-      const cached = previous[index];
-      if (cached && sameChatSessionSummary(session, cached)) return cached;
-      changed = true;
-      return {
-        id: session.id,
-        title: session.title,
-        messages: session.messages.length ? NON_EMPTY_USAGE_MESSAGES : EMPTY,
-        settings: session.settings
-          ? {
-              folder: session.settings.folder,
-              model: session.settings.model,
-              sandbox: session.settings.sandbox,
-              computerUse: session.settings.computerUse,
-              privacy: session.settings.privacy,
-            }
-          : undefined,
-        model: session.worker?.model || session.settings?.model || null,
-        parentId: session.parentId,
-        updatedAt: session.updatedAt,
-        archivedAt: session.archivedAt,
-        retryWorkspace: session.retryWorkspace
-          ? { originalFolder: session.retryWorkspace.originalFolder }
-          : undefined,
-      };
-    });
-    if (!changed) return previous;
-    previous = next;
-    return next;
   };
 }
 
@@ -5656,7 +4993,6 @@ export function ChatView({
         context: options.context,
         attachments: controlAttachments(options.attachments),
       });
-      notifyThread(sessionId, { tone: "info", message: "Goal running." });
     } catch (error) {
       notifyThread(sessionId, {
         tone: "error",

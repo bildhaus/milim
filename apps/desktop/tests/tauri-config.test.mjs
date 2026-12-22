@@ -113,7 +113,7 @@ const nativePreviewBlockerFiles = [
   ["App.tsx", 2],
   [join("components", "SheetDialog.tsx"), 1],
   [join("components", "ContextMenu.tsx"), 1],
-  [join("components", "ChatView.tsx"), 1],
+  [join("components", "chat", "RecentThreadSwitcherOverlay.tsx"), 1],
   [join("components", "ModelPicker.tsx"), 1],
   [join("components", "TopBar.tsx"), 1],
   [join("settings", "SettingsSurface.tsx"), 1],
@@ -413,7 +413,7 @@ for (const needle of [
 }
 
 for (const needle of [
-  "blankBrowserArtifact",
+  "blankBrowserPreviewSelection()",
   'data-testid="open-artifact-browser"',
 ]) {
   if (!chatView.includes(needle)) {
