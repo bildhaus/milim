@@ -389,6 +389,10 @@ When a request is ambiguous in a way that would make a wrong guess costly, a pro
 
 Goals are thread-level autonomous runs, not saved agent profiles. A goal stores objective, success criteria, constraints, status, last reason, next prompt, turn count, timestamps, and an optional developer max-turn cap. After each visible turn, a controller asks the model whether to continue, complete, or stop as blocked.
 
+Rust runs the loop, so a goal keeps going while the window is hidden or reloads. Each step is a normal turn with the chat's current model, approval mode, privacy, and run limits, and tool calls that need approval wait for you as usual. The controller call has no tools and leaves nothing in the transcript; a reply it cannot read stops the goal as blocked.
+
+A goal pauses instead of competing with you: when you pause or stop the turn, send or queue a message, are asked a question, or a turn ends early or reaches a run limit. It waits when a turn proposes Workers and resumes with their results. Quitting or restarting milim pauses a running goal; it never resumes by itself. Editing a goal pauses it, and one chat cannot run a goal and a background task at the same time.
+
 ## Instructions and compaction
 
 | Feature | Behavior |
