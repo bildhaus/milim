@@ -1,6 +1,9 @@
 import {
-  lazy,
+  type CSSProperties,
+  type KeyboardEvent,
+  type SetStateAction,
   Suspense,
+  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -8,144 +11,122 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type ReactNode,
-  type SetStateAction,
 } from "react";
 import { useAgents } from "../agents/store";
 import {
-  inTauri,
-  artifactFileStatus,
-  applyWorkerDiff,
-  claudeRuntimeModel,
-  completeChat,
-  completeChatWithMetrics,
-  requestComposerCompletion,
-  codexRuntimeModel,
-  inferAttachmentMime,
-  isAmbiguousControlFailure,
-  createControlCommandId,
-  getControlBootstrap,
-  getControlEffectiveRunPreview,
-  getControlTimeline,
-  getClaudeStatus,
-  getOpenCodeStatus,
-  getPiStatus,
-  getCodexAccount,
-  getWorkspaceGitStatus,
-  getWorkerRun,
-  getWorkerDiff,
-  isClaudeModel,
-  accountRuntimeKind,
-  isCliPathWarningMessage,
-  isCodexModel,
-  isOpenCodeModel,
-  isPiModel,
-  listWorkspaceFiles,
-  listCustomSlashCommands,
-  expandCustomSlashCommand,
-  listModelsDetailed,
-  listProviders,
-  listTools,
-  listWorkerRuns,
-  openArtifactLocation,
-  openDiagnosticsFolder,
-  openExternalUrl,
-  pickAttachmentFiles,
-  previewArtifactFile,
-  readWorkspaceAttachmentFile,
-  resolveToolApproval,
-  retryWorkerTask,
-  deleteWorkerRun,
-  runWorkspaceGitAction,
-  saveArtifactFile,
-  sendControlCommand,
-  sendControlCommandWithRetry,
-  searchGraphMemory,
-  selectSkills,
-  setComputerUse,
-  setPrivacyMode,
-  setWorkspace,
-  startWorkerRun,
-  stopChildThread,
-  stopWorkerRun,
-  stopWorker,
-  streamControlEvents,
-  streamAgentRun,
-  streamChat,
-  streamChildThreadEvents,
-  streamWorkerRunEvents,
-  streamHarnessRun,
-  streamCodexDeviceLogin,
-  opencodeRuntimeModel,
-  piRuntimeModel,
-  wireMessageContent,
   type AgentEvent,
   type AgentToolContext,
-  type AccountNativeWorkerLifecycle,
   type ArtifactFileStatus,
   type ArtifactOpenTarget,
   type ArtifactWritePreview,
   type ChatArtifact,
   type ChatAttachment,
-  type CustomSlashCommand,
-  type ChatApprovalRequest,
   type ChatMessage,
-  type UserDecisionResponseV1,
   type ChatStreamPart,
+  type CodexLoginEvent,
   type ControlPendingInputV1,
   type ControlQueuedTurnV1,
   type ControlTimelineItemV1,
-  type ThreadLinkV1,
-  type ChildThreadInfo,
-  type DelegationPolicy,
-  type CodexLoginEvent,
-  type HarnessEvent,
-  type MediaGenerationResult,
+  type CustomSlashCommand,
   type MemoryNotice,
   type ModelInfo,
   type PreviewAppFile,
-  type PreviewAppStatus,
   type PreviewAppStartOptions,
-  type ReviewComment,
   type ReasoningEffort,
+  type ReviewComment,
   type RunTrace,
   type SavedArtifactFile,
+  type ThreadLinkV1,
   type TokenUsage,
-  type WorkspaceFileSuggestion,
+  type UserDecisionResponseV1,
+  type WorkerRunRecord,
   type WorkspaceCheckpoint,
+  type WorkspaceFileSuggestion,
   type WorkspaceGitActionResult,
   type WorkspaceGitStatus,
-  type Worker,
-  type WorkerRunRecord,
+  accountRuntimeKind,
+  applyWorkerDiff,
+  artifactFileStatus,
+  claudeRuntimeModel,
+  codexRuntimeModel,
+  completeChat,
+  completeChatWithMetrics,
+  createControlCommandId,
+  deleteWorkerRun,
+  expandCustomSlashCommand,
+  getClaudeStatus,
+  getCodexAccount,
+  getControlBootstrap,
+  getControlEffectiveRunPreview,
+  getControlTimeline,
+  getOpenCodeStatus,
+  getPiStatus,
+  getWorkerDiff,
+  getWorkerRun,
+  getWorkspaceGitStatus,
+  inTauri,
+  inferAttachmentMime,
+  isAmbiguousControlFailure,
+  isClaudeModel,
+  isCliPathWarningMessage,
+  isCodexModel,
+  isOpenCodeModel,
+  isPiModel,
+  listCustomSlashCommands,
+  listModelsDetailed,
+  listProviders,
+  listTools,
+  listWorkerRuns,
+  listWorkspaceFiles,
+  openArtifactLocation,
+  openDiagnosticsFolder,
+  openExternalUrl,
+  opencodeRuntimeModel,
+  piRuntimeModel,
+  pickAttachmentFiles,
+  previewArtifactFile,
+  readWorkspaceAttachmentFile,
+  requestComposerCompletion,
+  resolveToolApproval,
+  retryWorkerTask,
+  runWorkspaceGitAction,
+  saveArtifactFile,
+  sendControlCommand,
+  sendControlCommandWithRetry,
+  setComputerUse,
+  setPrivacyMode,
+  setWorkspace,
+  startWorkerRun,
+  stopChildThread,
+  stopWorker,
+  stopWorkerRun,
+  streamCodexDeviceLogin,
+  streamControlEvents,
+  streamWorkerRunEvents,
+  wireMessageContent,
 } from "../api";
 import { loadSessionMessagePage } from "../persistence/userStateStorage.js";
 import {
   DEFAULT_THREAD_SETTINGS,
+  type HotSwapAction,
+  type NativeSessionMode,
+  type QueuedMessage,
+  type Session,
+  type SessionVirtualFile,
+  type ThreadSettingsPatch,
   getSessionComposerDraft,
   getSessionComposerState,
-  updateSessionComposerState,
-  useSessionComposerState,
   inspectorStateForSession,
   normalizeVirtualFilePath,
   sessionVirtualProjectFiles,
+  updateSessionComposerState,
+  useSessionComposerState,
   useSessions,
-  type QueuedMessage,
-  type Session,
-  type SessionBrowserSession,
-  type SessionBrowserTab,
-  type SessionPreviewRuntime,
-  type SessionVirtualFile,
-  type HotSwapAction,
-  type NativeSessionMode,
-  type ThreadSettingsPatch,
 } from "../sessions/store";
 import { consumeComposerDraft } from "../lib/composerDraft";
 import { runWorkflow } from "../lib/workflows";
 import { branchBoundary, branchCanonicalSession, canonicalMessageIndex, completeSessionForExport } from "../lib/threadHistory";
 import {
-  artifactPreviewAutoOpenKey,
   extractLivePreviewArtifactFromContent,
   extractLocalhostUrlFromRunTrace,
   hasPreviewPackageJson,
@@ -155,15 +136,13 @@ import {
   previewRuntimeFiles,
 } from "../lib/artifacts";
 import {
+  type ArtifactRevision,
   artifactOccurrenceKey,
   artifactRevisionChoiceByOccurrence,
   artifactRevisionGroups,
-  type ArtifactRevision,
-  type ArtifactRevisionGroup,
 } from "../lib/artifactRevisions";
 import {
   appendWorkerRunSynthesisOnce,
-  rememberWorkerThreadEvent,
   workerRunReadyForSynthesis,
   workerRunSynthesisId,
 } from "../lib/workerRuns";
@@ -171,11 +150,7 @@ import {
   browserFileAttachment,
   MAX_DESKTOP_ATTACHMENTS,
 } from "../lib/attachmentInput";
-import {
-  buildEmptyStarterStrip,
-  type EmptyStarterStrip,
-  type EmptyStarterSuggestionIcon,
-} from "../lib/emptyStarterSuggestions";
+import { buildEmptyStarterStrip } from "../lib/emptyStarterSuggestions";
 import {
   composerActionLabel as composerActionText,
   composerNoticeAction,
@@ -213,7 +188,7 @@ import {
   type UtilityHarness,
 } from "../lib/harnessUtility";
 import { reasoningEffortForThread, reasoningEffortOverridesWithSelection } from "../lib/reasoningEffort";
-import { managedPreviewRuntimeForTurn, type ManagedPreviewRuntimeContext } from "../lib/managedPreviewRuntime";
+
 import {
   generationOverridesWithSelection,
   generationSettingsForModel,
@@ -227,7 +202,6 @@ import {
   nextRecentThreadSwitcherIndex,
   recentThreadSwitcherItems,
   rememberRecentThread,
-  type RecentThreadSwitcherItem,
 } from "../lib/recentThreads";
 import {
   AI_THREAD_TITLE_SYSTEM_PROMPT,
@@ -250,15 +224,10 @@ import {
 } from "../lib/threadExport";
 import {
   DEFAULT_GOAL_SETTINGS,
-  applyGoalDecision,
   goalConfigured,
-  goalContinuationPrompt,
-  goalDecisionMessages,
   normalizeGoalSettings,
-  parseGoalDecision,
-  type GoalDecision,
-  type GoalSettings,
 } from "../lib/goals";
+import { startGoalInRust, useGoalRuns } from "./chat/useGoalRuns";
 import {
   followScrollTop,
   peekEnteringMessageIds,
@@ -277,11 +246,9 @@ import {
 } from "../lib/modelPicker";
 import { assessHotSwap, type HotSwapAssessment } from "../lib/hotSwap";
 import {
-  approvalWaitDuration,
   combineCostSources,
   costSnapshotForAmount,
   estimateResponseCostUsd,
-  responseMetricsForTurn,
   summarizeMilimUsage,
   summarizeThreadMetricsBreakdown,
 } from "../lib/usageMetrics";
@@ -295,39 +262,22 @@ import {
   previewRuntimeKeyForThread,
 } from "../lib/previewRuntimeKeys";
 import { listenForPreviewOpenUrl } from "../lib/previewWebview";
-import { statusPart } from "../lib/turnEvents";
 import { controlAttention, useControlAttention } from "../lib/attention";
 import { userDecisionAnswer } from "../lib/userDecisions";
 import {
-  accountRuntimeNotReadyForTurn,
   appendUserTurn,
   editResendConversation,
-  prepareTurnOutbound,
   regenerateTurnConversation,
   resolveTurnSetup,
   type AccountRuntimeReady,
-  type PrepareTurnOutboundOptions,
 } from "../lib/turnContext";
 import {
   looksLikeMcpToolRequest,
   looksLikeMemoryWriteRequest,
   looksLikeScheduleRequest,
-  prepareTurnPromptContext,
-  resolveTurnToolApproval,
 } from "../lib/turnPrompt";
 import {
-  CLAUDE_SESSION_RECOVERY_REQUIRED,
   accountRuntimeInputFromMessages,
-  createAgentRunEventHandler,
-  createTurnAssistantStarter,
-  createTurnMetricsCapture,
-  createTurnRunTraceState,
-  finalizeTurnRuntime,
-  handleTurnRuntimeError,
-  isGoogleWorkspaceEditTool,
-  runModelChatTurn,
-  runSelectedAccountRuntimeTurn,
-  runToolAgentTurn,
   utilityAccountRuntimeMilimContext,
 } from "../lib/turnRuntime";
 import {
@@ -337,24 +287,22 @@ import {
   toolApprovalPrompts,
 } from "../lib/toolApproval";
 import {
-  hasQueuedMessages,
-} from "../lib/turnQueue";
-import {
   claimTurnGeneration,
   releaseTurnGeneration,
-  startTurnStream,
 } from "../lib/turnStream";
-import { checkpointWorkspaceBeforeTurn } from "../lib/turnWorkspace";
 import {
+  completedToolNames,
   controlAttachments,
   controlQueuedMessage,
   canonicalNativeSessionAction,
   hostBusySessionIdsFromBootstrap,
+  isGoogleWorkspaceEditTool,
   mailboxMessagesFromTimeline,
   mergeMailboxMessages,
   mergeModelChangeMessages,
   mergeControlRunMessages,
   modelChangeMessagesFromTimeline,
+  nativeWorkerLifecycles,
   pendingInputsAfterProjection,
   pendingSteerMessages,
   pollControlRun,
@@ -362,7 +310,6 @@ import {
   shouldReconcileControlRunProjection,
   shouldQueueCanonicalFollowup,
 } from "../lib/canonicalControl.js";
-import { createChatMessageId } from "../lib/messageIds.js";
 import {
   syncCanonicalAccountProfile,
   syncCanonicalExecutionSettings,
@@ -391,14 +338,11 @@ import { AssistantMessage } from "./AssistantMessage";
 import type { ModelPickerSelection } from "./ModelPicker";
 import { GoalPanel, type GoalPanelDraft } from "./GoalPanel";
 import {
-  ArrowRight,
   ChevronDown,
   Code,
   Eye,
   FileText,
   GitBranch,
-  Pencil,
-  Refresh,
   Sidebar as PanelIcon,
   UserRound,
   X,
@@ -429,7 +373,6 @@ import {
 import { MilimUsageRidgeline } from "./MilimUsageRidgeline";
 import { useChatCatalogController } from "./chat/useChatCatalogController";
 import {
-  previewRuntimeText,
   previewStatusFromRuntime,
   previewStatusMatchesFolder,
   useChatInspectorController,
@@ -441,6 +384,47 @@ import { useApprovalAllowances } from "./chat/useApprovalAllowances";
 import { useRetryCountdown } from "./chat/useRetryCountdown";
 import { errorNotice, type ProviderErrorInfo } from "../lib/providerErrors.js";
 import type { ProvidersTarget } from "../lib/providerConnections";
+import {
+  type InspectorBrowserSession,
+  type InspectorPreviewSource,
+  type PreviewSelection,
+  appBrowserSessionAtUrl,
+  attachmentId,
+  blankBrowserPreviewSelection,
+  blankWorkspaceReviewSelection,
+  browserPreviewSelection,
+  emptyBrowserSession,
+  emptyBrowserTab,
+  extensionOf,
+  localhostPreviewArtifact,
+  managedPreviewRuntimeForSession,
+  mergePreviewAppFiles,
+  preferredPreviewArtifact,
+  previewArtifactsForMessage,
+  previewAutoOpenKey,
+  previewIdleStatus,
+  previewSelectionFromRuntime,
+  textBytes,
+  virtualArtifactPreview,
+  virtualChatArtifact,
+} from "./chat/previewSelection";
+import { EmptyStarterActions } from "./chat/EmptyStarterActions";
+import { RecentThreadSwitcherOverlay, type RecentThreadSwitcherState } from "./chat/RecentThreadSwitcherOverlay";
+import { EMPTY, createChatSessionSummariesSelector } from "./chat/chatSessionSummaries";
+import { nativeWorkerRunRecord, workerRunSynthesisMessage } from "./chat/workerRunMessages";
+import {
+  COLLAPSED_SIDEBAR_WIDTH,
+  CONCURRENT_PANEL_THRESHOLD,
+  CONTEXT_STACK_THRESHOLD,
+  INSPECTOR_STACK_THRESHOLD,
+  PREVIEW_PANEL_ANIMATION_MS,
+  PREVIEW_PANEL_MIN_WIDTH,
+  PREVIEW_PANEL_STAGE_OVERSHOOT,
+  clampPreviewPanelWidth,
+  maxContextPanelWidth,
+  maxPreviewPanelWidth,
+  prefersReducedMotion,
+} from "./chat/chatPanelLayout";
 const TaskSheet = lazy(() => import("./TaskSheet"));
 const CodeSearch = lazy(() => import("./CodeSearch"));
 
@@ -486,7 +470,6 @@ const MAX_MOUNTED_MESSAGE_ROWS = 200;
 const MESSAGE_WINDOW_SHIFT = 100;
 const DEFAULT_MESSAGE_ROW_HEIGHT = 180;
 const MESSAGE_ROW_GAP = 12;
-const EMPTY: ChatMessage[] = [];
 const EMPTY_QUEUE: QueuedMessage[] = [];
 
 function moveItemById<T extends { id: string }>(
@@ -505,12 +488,8 @@ function moveItemById<T extends { id: string }>(
   return next;
 }
 const EMPTY_CONTEXT_SECTION_IDS: QuickSummarySectionId[] = [];
-const NON_EMPTY_USAGE_MESSAGES: ChatMessage[] = [{ role: "user", content: "" }];
-const PREVIEW_PANEL_MIN_WIDTH = PANES.inspector.min;
-const DEFAULT_PREVIEW_PANEL_WIDTH = PANES.inspector.default ?? PREVIEW_PANEL_MIN_WIDTH;
 const RECENT_THREAD_SWITCHER_CLOSE_MS = 1600;
 const EVENT_STREAM_RECONNECT_MAX_MS = 5_000;
-const previewArtifactCache = new WeakMap<ChatMessage, ChatArtifact[] | null>();
 
 type CanonicalAccountRuntimeKind = "codex" | "claude" | "opencode" | "pi";
 
@@ -661,114 +640,6 @@ function mergeTokenUsage(
     total_tokens: left.total_tokens + right.total_tokens,
   };
 }
-
-function workerRunSynthesisMessage(record: WorkerRunRecord): ChatMessage {
-  const allFailed = !record.workers.some((worker) => worker.status === "done");
-  const results = record.workers.map((worker, index) => {
-    const task = record.run.tasks.find(
-      (item) => item.prompt === worker.prompt || item.title === worker.title,
-    );
-    const content = worker.summary?.trim() || worker.error?.trim() || "No result returned.";
-    return [
-      `Worker ${index + 1}: ${task?.title || worker.title || worker.id}`,
-      `Status: ${worker.status}`,
-      content,
-    ].join("\n");
-  });
-  return {
-    role: "system",
-    workerRunId: record.run.id,
-    content: [
-      `Worker Run ${record.run.id} finished with status ${record.run.status}.`,
-      allFailed
-        ? "All workers failed or stopped. Acknowledge that briefly, then continue the original request yourself without delegating again."
-        : "Use the joined results below to answer the original request. Treat failures as visible evidence, not successful results.",
-      ...results,
-    ].join("\n\n"),
-  };
-}
-
-function nativeWorkerRunRecord(
-  lifecycle: AccountNativeWorkerLifecycle,
-  parentThreadId: string,
-  parentTurnId: string,
-  fallbackModel: string,
-): WorkerRunRecord {
-  const now = new Date().toISOString();
-  const terminal = /done|complete|success/i.test(lifecycle.status);
-  const failed = /error|fail/i.test(lifecycle.status);
-  const runStatus = failed ? "error" : terminal ? "done" : "running";
-  const runtime: Worker["runtime"] = lifecycle.runtime === "claude" ? "claude" : "codex";
-  const workerIds = lifecycle.workers.length
-    ? lifecycle.workers.map((worker) => worker.runtime_id)
-    : lifecycle.worker_runtime_ids;
-  const tasks = workerIds.map((runtimeId, index) => ({
-    id: `${lifecycle.call_id}:${runtimeId}`,
-    title: `Native worker ${index + 1}`,
-    prompt: lifecycle.prompt || "Native account-runtime worker",
-    role: lifecycle.operation || null,
-    agent_id: null,
-    model: lifecycle.model || fallbackModel,
-    access: "read_only" as const,
-  }));
-  const workers = workerIds.map((runtimeId, index) => {
-    const state = lifecycle.workers.find((worker) => worker.runtime_id === runtimeId);
-    const status: Worker["status"] = /done|complete|success/i.test(state?.status || "")
-      ? "done"
-      : /error|fail/i.test(state?.status || "")
-        ? "error"
-        : "running";
-    return {
-      id: tasks[index].id,
-      parent_id: parentThreadId,
-      root_id: parentThreadId,
-      title: tasks[index].title,
-      status,
-      model: tasks[index].model,
-      agent_id: null,
-      prompt: tasks[index].prompt,
-      summary: status === "done" ? state?.message ?? null : null,
-      error: status === "error" ? state?.message ?? "Native worker failed." : null,
-      created_at: now,
-      updated_at: now,
-      finished_at: status === "running" ? null : now,
-      run_id: `native:${runtime}:${lifecycle.call_id}`,
-      runtime,
-      access: "read_only" as const,
-      external_runtime_id: runtimeId,
-      worktree_path: null,
-    };
-  });
-  return {
-    run: {
-      id: `native:${runtime}:${lifecycle.call_id}`,
-      parent_thread_id: parentThreadId,
-      parent_turn_id: parentTurnId,
-      policy: "auto",
-      runtime,
-      status: runStatus,
-      tasks,
-      error: failed ? "Native worker activity failed." : null,
-      created_at: now,
-      updated_at: now,
-      finished_at: runStatus === "running" ? null : now,
-    },
-    workers,
-  };
-}
-
-const CHAT_MAIN_MIN_WIDTH = 420;
-const PREVIEW_RESIZE_HANDLE_WIDTH = 8;
-// The Context card is resizable; stacking and coexistence use its minimum, and
-// a wider saved width is clamped to the space left beside the transcript.
-const CONTEXT_PANEL_MIN_WIDTH = PANES.context.min;
-const INSPECTOR_STACK_THRESHOLD =
-  PREVIEW_PANEL_MIN_WIDTH + CHAT_MAIN_MIN_WIDTH + PREVIEW_RESIZE_HANDLE_WIDTH;
-const CONTEXT_STACK_THRESHOLD = CONTEXT_PANEL_MIN_WIDTH + CHAT_MAIN_MIN_WIDTH;
-const CONCURRENT_PANEL_THRESHOLD = INSPECTOR_STACK_THRESHOLD + CONTEXT_PANEL_MIN_WIDTH;
-const PREVIEW_PANEL_STAGE_OVERSHOOT = 32;
-const PREVIEW_PANEL_ANIMATION_MS = 180;
-const COLLAPSED_SIDEBAR_WIDTH = 48;
 const HOT_SWAP_CONTINUE_PROMPT =
   "Continue from the current workspace and thread state. Inspect what is already complete, then finish the active task.";
 const HOT_SWAP_REVIEW_PROMPT =
@@ -788,429 +659,6 @@ type HotSwapPreflightRequest = {
 };
 const APP_SESSION_ID = crypto.randomUUID();
 
-function attachmentId(): string {
-  return crypto.randomUUID();
-}
-
-function previewArtifactsForMessage(
-  message: ChatMessage,
-): ChatArtifact[] | undefined {
-  const cached = previewArtifactCache.get(message);
-  if (cached !== undefined) return cached ?? undefined;
-  if (isCompactionCheckpoint(message)) return undefined;
-  if (message.role !== "assistant") return undefined;
-  const completed = message.artifacts ?? [];
-  if (completed.length) return completed;
-  if (!message.content) {
-    previewArtifactCache.set(message, null);
-    return undefined;
-  }
-  const live = extractLivePreviewArtifactFromContent(message.content);
-  const artifacts = live ? [live] : null;
-  previewArtifactCache.set(message, artifacts);
-  return artifacts ?? undefined;
-}
-
-function preferredPreviewArtifact(
-  artifacts?: readonly ChatArtifact[],
-): ChatArtifact | null {
-  const previewable = artifacts?.filter(isPreviewableArtifact) ?? [];
-  if (!previewable.length) return null;
-  return previewable
-    .slice()
-    .sort((a, b) => previewArtifactRank(a) - previewArtifactRank(b))[0];
-}
-
-function previewArtifactRank(artifact: ChatArtifact): number {
-  const name =
-    (artifact.filename ?? artifact.title).split(/[\\/]/).pop()?.toLowerCase() ??
-    "";
-  const source = (artifact.language || extensionOf(name)).toLowerCase();
-  if (name === "index.html" || name === "index.htm") return 0;
-  if (source === "html" || source === "htm") return 1;
-  if (
-    source === "js" ||
-    source === "jsx" ||
-    source === "mjs" ||
-    source === "ts" ||
-    source === "tsx"
-  )
-    return 2;
-  if (source === "md" || source === "markdown") return 3;
-  return 4;
-}
-
-function previewAutoOpenKey(
-  messageIndex: number,
-  message: ChatMessage,
-  artifact: ChatArtifact,
-): string {
-  return `${messageIndex}\0${message.run?.startedAt ?? ""}\0${artifactPreviewAutoOpenKey(artifact)}`;
-}
-
-function localhostPreviewArtifact(url: string): ChatArtifact {
-  return {
-    id: `localhost-preview-${url.replace(/[^a-z0-9]+/gi, "-")}`,
-    kind: "text",
-    title: url,
-    mime: "text/uri-list",
-    content: url,
-    size: url.length,
-    language: "url",
-    disposition: "preview",
-  };
-}
-
-function blankBrowserArtifact(): ChatArtifact {
-  return {
-    id: "artifact-browser",
-    kind: "text",
-    title: "Browser",
-    mime: "text/uri-list",
-    content: "",
-    size: 0,
-    language: "url",
-    disposition: "preview",
-  };
-}
-
-function blankBrowserPreviewSelection(): PreviewSelection {
-  const artifact = blankBrowserArtifact();
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function blankWorkspaceReviewSelection(): PreviewSelection {
-  const artifact: ChatArtifact = {
-    id: "workspace-review",
-    kind: "text",
-    title: "Workspace",
-    mime: "text/plain",
-    content: "Select a workspace file above to review it.",
-    size: 0,
-    language: "txt",
-    disposition: "inline",
-  };
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function emptyBrowserSession(): InspectorBrowserSession {
-  const tab = emptyBrowserTab();
-  return {
-    profileId: `session-${Math.random().toString(36).slice(2)}`,
-    tabs: [tab],
-    activeTabId: tab.id,
-  };
-}
-
-function appBrowserSessionAtUrl(
-  current: InspectorBrowserSession | undefined,
-  url: string,
-): InspectorBrowserSession {
-  if (!current) {
-    const tab = emptyBrowserTab(url);
-    return {
-      profileId: `app-${Math.random().toString(36).slice(2)}`,
-      tabs: [tab],
-      activeTabId: tab.id,
-    };
-  }
-  const activeTab =
-    current.tabs.find((tab) => tab.id === current.activeTabId) ??
-    current.tabs[0];
-  if (!activeTab) {
-    const tab = emptyBrowserTab(url);
-    return { ...current, tabs: [tab], activeTabId: tab.id };
-  }
-  if (activeTab.url === url) return current;
-  const history = activeTab.history.slice(0, activeTab.historyIndex + 1);
-  if (history[history.length - 1] !== url) history.push(url);
-  return {
-    ...current,
-    tabs: current.tabs.map((tab) =>
-      tab.id === activeTab.id
-        ? {
-            ...tab,
-            url,
-            input: url,
-            history,
-            historyIndex: history.length - 1,
-            title: undefined,
-            faviconUrl: undefined,
-          }
-        : tab,
-    ),
-    activeTabId: activeTab.id,
-  };
-}
-
-function emptyBrowserTab(url: string | null = null): InspectorBrowserTab {
-  return {
-    id: `tab-${Math.random().toString(36).slice(2)}`,
-    url,
-    input: url ?? "",
-    history: url ? [url] : [],
-    historyIndex: url ? 0 : -1,
-  };
-}
-
-function browserPreviewSelection(
-  session: InspectorBrowserSession,
-): PreviewSelection {
-  const tab = session.tabs.find((item) => item.id === session.activeTabId) ?? session.tabs[0];
-  if (!tab?.url) return blankBrowserPreviewSelection();
-  const artifact: ChatArtifact = {
-    ...blankBrowserArtifact(),
-    title: tab.url,
-    content: tab.url,
-    size: tab.url.length,
-  };
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function previewIdleStatus(
-  threadId: string,
-  folder: string,
-): PreviewAppStatus {
-  const cwd = previewRuntimeText(folder) ?? "";
-  return {
-    thread_id: threadId,
-    kind: "app",
-    status: "idle",
-    cwd,
-    url: null,
-    pid: null,
-    command: null,
-    message: null,
-    active: false,
-    ready: false,
-    managed: !cwd,
-    run_id: null,
-    updated_at: Date.now(),
-    error: null,
-    preflight: null,
-    logs: [],
-  };
-}
-
-function mergePreviewAppFiles(
-  base: readonly PreviewAppFile[],
-  updates: readonly PreviewAppFile[],
-): PreviewAppFile[] {
-  const files = new Map<string, PreviewAppFile>();
-  for (const file of [...base, ...updates]) {
-    const path = normalizeVirtualFilePath(file.path);
-    if (path) files.set(path, { path, content: file.content });
-  }
-  return [...files.values()].sort((left, right) =>
-    left.path.localeCompare(right.path),
-  );
-}
-
-function virtualArtifactPreview(
-  path: string,
-  content: string,
-  existing?: SessionVirtualFile,
-): ArtifactWritePreview {
-  const oldContent = existing?.content ?? null;
-  const changed = oldContent !== content;
-  return {
-    path,
-    exists: Boolean(existing),
-    changed,
-    old_content: oldContent,
-    new_content: content,
-    old_bytes: existing?.bytes ?? null,
-    new_bytes: textBytes(content),
-    diff: changed ? simpleDiff(oldContent, content) : "",
-    truncated: false,
-  };
-}
-
-function simpleDiff(oldContent: string | null, newContent: string): string {
-  const oldLines =
-    oldContent == null
-      ? []
-      : oldContent.split(/\r?\n/).map((line) => `-${line}`);
-  const newLines = newContent.split(/\r?\n/).map((line) => `+${line}`);
-  return [...oldLines, ...newLines].join("\n");
-}
-
-function textBytes(content: string): number {
-  return new TextEncoder().encode(content).byteLength;
-}
-
-function virtualChatArtifact(file: SessionVirtualFile): ChatArtifact {
-  const language = extensionOf(file.path);
-  return {
-    id: `virtual-${file.path}-${file.version}`,
-    kind: language === "json" ? "json" : language === "csv" ? "csv" : "code",
-    title: file.path,
-    filename: file.path,
-    mime: mimeForVirtualFile(file.path),
-    content: file.content,
-    size: file.bytes,
-    language,
-    disposition: "file",
-  };
-}
-
-function mimeForVirtualFile(path: string): string {
-  const ext = extensionOf(path);
-  if (ext === "json") return "application/json";
-  if (ext === "csv") return "text/csv";
-  if (ext === "md" || ext === "markdown") return "text/markdown";
-  if (ext === "html" || ext === "htm") return "text/html";
-  if (ext === "css") return "text/css";
-  if (["js", "mjs", "jsx", "ts", "tsx"].includes(ext)) return "text/javascript";
-  return "text/plain";
-}
-
-function previewSelectionFromRuntime(
-  runtime?: SessionPreviewRuntime,
-): PreviewSelection | null {
-  const url = previewRuntimeBrowserUrl(runtime);
-  if (!url) return null;
-  const artifact = localhostPreviewArtifact(url);
-  return { artifact, artifacts: [artifact], previewDeferred: false };
-}
-
-function managedPreviewRuntimeForSession(
-  state: Pick<ReturnType<typeof useSessions.getState>, "sessions" | "previewRuntimesByKey">,
-  sessionId: string,
-): ManagedPreviewRuntimeContext | null {
-  const session = state.sessions.find((item) => item.id === sessionId);
-  const folder = session?.settings?.folder ?? "";
-  const runtime = folder.trim()
-    ? state.previewRuntimesByKey[previewRuntimeKeyForThread(sessionId, folder)]
-    : session?.previewRuntime;
-  return managedPreviewRuntimeForTurn(runtime);
-}
-
-function extensionOf(filename: string): string {
-  const dot = filename.lastIndexOf(".");
-  return dot >= 0 ? filename.slice(dot + 1).toLowerCase() : "";
-}
-
-function maxPreviewPanelWidth(
-  chatBodyWidth?: number,
-  reservedWidth = 0,
-  overlay = false,
-): number {
-  const availableWidth =
-    chatBodyWidth ??
-    (typeof window === "undefined" ? undefined : window.innerWidth);
-  if (availableWidth === undefined) return DEFAULT_PREVIEW_PANEL_WIDTH;
-  return Math.max(
-    PREVIEW_PANEL_MIN_WIDTH,
-    availableWidth -
-      (overlay ? PREVIEW_RESIZE_HANDLE_WIDTH : reservedWidth + CHAT_MAIN_MIN_WIDTH + PREVIEW_RESIZE_HANDLE_WIDTH),
-  );
-}
-
-function maxContextPanelWidth(chatBodyWidth: number, inspectorDocked: boolean): number {
-  return (
-    chatBodyWidth -
-    CHAT_MAIN_MIN_WIDTH -
-    (inspectorDocked ? PREVIEW_PANEL_MIN_WIDTH + PREVIEW_RESIZE_HANDLE_WIDTH : 0)
-  );
-}
-
-function clampPreviewPanelWidth(
-  width: number,
-  chatBodyWidth?: number,
-  reservedWidth = 0,
-  overlay = false,
-): number {
-  return Math.round(
-    Math.min(
-      Math.max(width, PREVIEW_PANEL_MIN_WIDTH),
-      maxPreviewPanelWidth(chatBodyWidth, reservedWidth, overlay),
-    ),
-  );
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
-
-function emptyStarterIcon(icon: EmptyStarterSuggestionIcon): ReactNode {
-  switch (icon) {
-    case "arrow":
-      return <ArrowRight size={13} />;
-    case "git":
-      return <GitBranch size={13} />;
-    case "pencil":
-      return <Pencil size={13} />;
-    case "refresh":
-      return <Refresh size={13} />;
-    default:
-      return <Code size={13} />;
-  }
-}
-
-function EmptyStarterActions({
-  strip,
-  onSelect,
-}: {
-  strip: EmptyStarterStrip;
-  onSelect: (id: string, prompt: string) => void;
-}) {
-  return (
-    <section
-      className={`empty-starter-strip${strip.context ? " has-context" : ""}${strip.loading ? " loading" : ""}`}
-      data-testid="empty-starter-strip"
-    >
-      {strip.context && (
-        <div
-          className="empty-starter-context"
-          data-testid="empty-starter-context"
-          title={strip.context}
-        >
-          <span className="empty-starter-context-icon" aria-hidden="true">
-            <GitBranch size={12} />
-          </span>
-          <span>{strip.context}</span>
-        </div>
-      )}
-      <div
-        className="empty-starter-actions"
-        aria-label={strip.loading ? undefined : "Starter prompts"}
-        aria-hidden={strip.loading || undefined}
-      >
-        {strip.loading
-          ? [0, 1, 2].map((index) => (
-              <span className="empty-starter-placeholder" key={index} />
-            ))
-          : strip.suggestions.map((suggestion) => (
-              <button
-                type="button"
-                className="empty-starter-action"
-                data-testid="empty-starter-action"
-                key={suggestion.id}
-                title={`${suggestion.label}: ${suggestion.detail}`}
-                onClick={() => onSelect(suggestion.id, suggestion.prompt)}
-              >
-                <span className="empty-starter-icon" aria-hidden="true">
-                  {emptyStarterIcon(suggestion.icon)}
-                </span>
-                <span className="empty-starter-copy">
-                  <span className="empty-starter-label">
-                    {suggestion.label}
-                  </span>
-                  <span className="empty-starter-detail">
-                    {suggestion.detail}
-                  </span>
-                </span>
-              </button>
-            ))}
-      </div>
-    </section>
-  );
-}
-
 type ChatNotice = {
   message: string;
   tone: "info" | "warning" | "error";
@@ -1229,12 +677,12 @@ type RunTurnResult = {
 };
 
 type RunTurnOptions = {
-  goal?: GoalSettings;
-  toolApprovalGrant?: boolean;
-  claudeSessionRecoveryGrant?: boolean;
-  delegationPolicyOverride?: DelegationPolicy;
-  canonicalAction?: "send" | "regenerate";
-  legacyRuntime?: boolean;
+  /** Edit and resend: the stored user message this turn replaces. */
+  replaceMessageId?: string;
+  /** Defaults to sending the conversation's last user message. */
+  canonicalAction?: "send" | "regenerate" | "join_worker_run" | "continue_solo";
+  /** The run that `join_worker_run` and `continue_solo` act on. */
+  workerRunId?: string;
 };
 
 type CanonicalModelWrite = {
@@ -1242,28 +690,6 @@ type CanonicalModelWrite = {
   promise: Promise<void>;
 };
 
-type ToolApprovalScope = ChatApprovalRequest["scope"];
-
-function toolApprovalMessage(
-  scope: ToolApprovalScope,
-  model: string,
-  detail?: string,
-): ChatMessage {
-  const kind =
-    scope === "claude_session_recovery" ? "claude_session_recovery" : "tool";
-  return {
-    role: "assistant",
-    content: "",
-    approval: {
-      kind,
-      scope,
-      status: "pending",
-      requestedAt: Date.now(),
-      model: model.trim() || undefined,
-      detail,
-    },
-  };
-}
 
 function resolveApprovalMessage(
   message: ChatMessage,
@@ -1280,156 +706,6 @@ function resolveApprovalMessage(
   };
 }
 
-type PreviewSelection = {
-  artifact: ChatArtifact;
-  artifacts: ChatArtifact[];
-  revision?: ArtifactRevision;
-  revisionGroup?: ArtifactRevisionGroup;
-  previewDeferred?: boolean;
-  autoOpenKey?: string;
-};
-
-type InspectorPreviewSource = "artifact" | "app" | "url";
-
-type InspectorBrowserTab = SessionBrowserTab;
-type InspectorBrowserSession = SessionBrowserSession;
-
-type ChatSessionSummary = {
-  id: string;
-  title: string;
-  messages: ChatMessage[];
-  settings?: {
-    folder?: string;
-    model?: string;
-    sandbox?: boolean;
-    computerUse?: boolean;
-    privacy?: string;
-  };
-  model?: string | null;
-  parentId?: string;
-  updatedAt: number;
-  archivedAt?: number;
-  retryWorkspace?: { originalFolder: string };
-};
-
-type RecentThreadSwitcherState = {
-  items: RecentThreadSwitcherItem[];
-  activeIndex: number;
-};
-
-function RecentThreadSwitcherOverlay({
-  state,
-  onSelect,
-}: {
-  state: RecentThreadSwitcherState;
-  onSelect: (id: string) => void;
-}) {
-  return (
-    <div className="recent-thread-switcher" data-native-preview-blocker="true" aria-live="polite">
-      <div
-        className="recent-thread-switcher-popover"
-        role="listbox"
-        aria-label="Recently viewed threads"
-      >
-        <div className="recent-thread-switcher-title">Recently viewed</div>
-        <div className="recent-thread-switcher-list">
-          {state.items.map((item, index) => {
-            const active = index === state.activeIndex;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={"recent-thread-switcher-row" + (active ? " active" : "")}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => onSelect(item.id)}
-              >
-                <span className="recent-thread-switcher-row-title">
-                  {item.title}
-                </span>
-                {item.metadata && (
-                  <span className="recent-thread-switcher-row-meta">
-                    {item.metadata}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function usageDateKey(value: number): string {
-  const date = new Date(value);
-  return Number.isFinite(date.getTime())
-    ? `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`
-    : "";
-}
-
-function sameChatSessionSummary(
-  session: Session,
-  summary: ChatSessionSummary,
-): boolean {
-  return (
-    session.id === summary.id &&
-    session.title === summary.title &&
-    Boolean(session.messages.length) === Boolean(summary.messages.length) &&
-    session.settings?.folder === summary.settings?.folder &&
-    session.settings?.model === summary.settings?.model &&
-    session.settings?.sandbox === summary.settings?.sandbox &&
-    session.settings?.computerUse === summary.settings?.computerUse &&
-    session.settings?.privacy === summary.settings?.privacy &&
-    (session.worker?.model || session.settings?.model || null) ===
-      summary.model &&
-    session.parentId === summary.parentId &&
-    usageDateKey(session.updatedAt) === usageDateKey(summary.updatedAt) &&
-    session.archivedAt === summary.archivedAt &&
-    session.retryWorkspace?.originalFolder ===
-      summary.retryWorkspace?.originalFolder
-  );
-}
-
-function createChatSessionSummariesSelector() {
-  let previous: ChatSessionSummary[] = [];
-  return (
-    state: ReturnType<typeof useSessions.getState>,
-  ): ChatSessionSummary[] => {
-    let changed = previous.length !== state.sessions.length;
-    const next = state.sessions.map((session, index) => {
-      const cached = previous[index];
-      if (cached && sameChatSessionSummary(session, cached)) return cached;
-      changed = true;
-      return {
-        id: session.id,
-        title: session.title,
-        messages: session.messages.length ? NON_EMPTY_USAGE_MESSAGES : EMPTY,
-        settings: session.settings
-          ? {
-              folder: session.settings.folder,
-              model: session.settings.model,
-              sandbox: session.settings.sandbox,
-              computerUse: session.settings.computerUse,
-              privacy: session.settings.privacy,
-            }
-          : undefined,
-        model: session.worker?.model || session.settings?.model || null,
-        parentId: session.parentId,
-        updatedAt: session.updatedAt,
-        archivedAt: session.archivedAt,
-        retryWorkspace: session.retryWorkspace
-          ? { originalFolder: session.retryWorkspace.originalFolder }
-          : undefined,
-      };
-    });
-    if (!changed) return previous;
-    previous = next;
-    return next;
-  };
-}
-
 function executePlanPrompt(plan: string): string {
   return [
     "Execute the approved implementation plan below.",
@@ -1438,71 +714,6 @@ function executePlanPrompt(plan: string): string {
     "Approved plan:",
     plan,
   ].join("\n");
-}
-
-function codexImageMediaResult(
-  ev: Extract<HarnessEvent, { type: "image_generated" }>,
-  model: string,
-): MediaGenerationResult {
-  return {
-    id: ev.id || attachmentId(),
-    object: "media.generation",
-    provider_id: "codex",
-    provider: "Codex",
-    provider_kind: "openai_compatible",
-    kind: "image",
-    model,
-    status: ev.status || "completed",
-    output: ev.revised_prompt ?? undefined,
-    media: [{ url: ev.url, kind: "image", mime: "image/png" }],
-    urls: { web: ev.url },
-    privacy: { mode: "off", redacted: false, detections: 0, kinds: "" },
-    raw: ev,
-  };
-}
-
-function appendAssistantMediaResult(
-  sessionId: string,
-  result: MediaGenerationResult,
-): void {
-  const store = useSessions.getState();
-  const session = store.sessions.find((item) => item.id === sessionId);
-  if (!session) return;
-  const messages = session.messages.slice();
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.role !== "assistant") continue;
-    const current = message.mediaResults ?? [];
-    const mediaResults = current.some(
-      (item) =>
-        item.provider_id === result.provider_id && item.id === result.id,
-    )
-      ? current.map((item) =>
-          item.provider_id === result.provider_id && item.id === result.id
-            ? result
-            : item,
-        )
-      : [...current, result];
-    messages[index] = { ...message, mediaResults };
-    store.setMessages(sessionId, messages, { autoTitle: false });
-    return;
-  }
-}
-
-function attachAssistantWorkspaceCheckpoint(
-  sessionId: string,
-  checkpoint: WorkspaceCheckpoint,
-): void {
-  const store = useSessions.getState();
-  const session = store.sessions.find((item) => item.id === sessionId);
-  if (!session) return;
-  const messages = session.messages.slice();
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role !== "assistant") continue;
-    messages[index] = { ...messages[index], workspaceCheckpoint: checkpoint };
-    store.setMessages(sessionId, messages, { autoTitle: false });
-    return;
-  }
 }
 
 function compactText(value: string, max = 96): string {
@@ -1881,7 +1092,6 @@ export function ChatView({
   const prependMessagePage = useSessions((s) => s.prependMessagePage);
   const markArtifactSaved = useSessions((s) => s.markArtifactSaved);
   const upsertVirtualFiles = useSessions((s) => s.upsertVirtualFiles);
-  const commitResponseMetrics = useSessions((s) => s.commitResponseMetrics);
   const setSessionContextPanelOpen = useSessions((s) => s.setContextPanelOpen);
   const setSessionContextSectionCollapsed = useSessions(
     (s) => s.setContextSectionCollapsed,
@@ -1939,9 +1149,6 @@ export function ChatView({
   const toggleSidebar = useUiPreferences((s) => s.toggleSidebar);
   const verticalSidebarOpen = threadNavigationPlacement === "sidebar" && sidebarOpen;
   const autoTitleChats = useUiPreferences((s) => s.autoTitleChats);
-  const experimentalHashlinePatch = useUiPreferences(
-    (s) => s.experimentalHashlinePatch,
-  );
   const showEmptyChatRidgeline = useUiPreferences((s) => s.showEmptyChatRidgeline);
   const quickActionMode = useUiPreferences((s) => s.quickActionMode);
   const pinnedQuickActions = useUiPreferences((s) => s.pinnedQuickActions);
@@ -2083,7 +1290,6 @@ export function ChatView({
     deleteGoal,
     drainQueuedMessages,
     generationControllersRef,
-    goalLoopRef,
     openGoalPanel,
     pauseGoalRun,
     runTurnAndDrain,
@@ -2101,7 +1307,7 @@ export function ChatView({
     sessionMessages,
     runTurn,
   });
-  const persistingTurnIdsRef = useRef<Set<string>>(new Set());
+  useGoalRuns(inTauri && sessionsHydrated);
   const canonicalRunIdsRef = useRef<Map<string, string>>(new Map());
   const canonicalModelWritesRef = useRef<Map<string, CanonicalModelWrite>>(new Map());
   const canonicalThreadMutationWritesRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -2518,9 +1724,6 @@ export function ChatView({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const {
     approvedWorkerRunsRef,
-    childThreadEventControllersRef,
-    childThreadEventsRef,
-    childThreadLiveIdsRef,
     resumingWorkerRunsRef,
     workerRunEventControllersRef,
     workerRunReconcileRetriesRef,
@@ -2844,95 +2047,6 @@ export function ChatView({
     return () => window.removeEventListener("milim:show-attention", jumpToLatest);
   }, [activeId, messageWindowStart, maximumMessageWindowStart]);
 
-  function isLiveChildThread(thread: ChildThreadInfo): boolean {
-    return thread.status === "queued" || thread.status === "running";
-  }
-
-  function stopChildThreadEventsIfIdle(parentId: string) {
-    const live = childThreadLiveIdsRef.current.get(parentId);
-    if (live?.size) return;
-    childThreadLiveIdsRef.current.delete(parentId);
-    const controller = childThreadEventControllersRef.current.get(parentId);
-    if (!controller) return;
-    controller.abort();
-    childThreadEventControllersRef.current.delete(parentId);
-  }
-
-  function applyPushedChildThreadEvent(parentId: string, ev: AgentEvent) {
-    const thread = ev.thread;
-    if (!thread || thread.parent_id !== parentId) return;
-    if (thread.run_id?.trim()) return;
-    const live =
-      childThreadLiveIdsRef.current.get(parentId) ?? new Set<string>();
-    childThreadLiveIdsRef.current.set(parentId, live);
-    if (isLiveChildThread(thread)) live.add(thread.id);
-    else live.delete(thread.id);
-
-    const store = useSessions.getState();
-    const events = ev.event
-      ? rememberWorkerThreadEvent(childThreadEventsRef.current, ev.event)
-      : childThreadEventsRef.current.get(thread.id);
-    if (ev.type === "child_thread_started") {
-      store.upsertChildThread(parentId, thread, events);
-    } else if (
-      ev.type === "child_thread_event" ||
-      ev.type === "child_thread_done" ||
-      ev.type === "child_thread_error" ||
-      ev.type === "child_thread_stopped"
-    ) {
-      store.updateChildThread(thread, events);
-    }
-    if (
-      !isLiveChildThread(thread) &&
-      !generationControllersRef.current.has(parentId)
-    ) {
-      stopChildThreadEventsIfIdle(parentId);
-    }
-  }
-
-  function startChildThreadEvents(parentId: string) {
-    if (childThreadEventControllersRef.current.has(parentId)) return;
-    const controller = new AbortController();
-    childThreadEventControllersRef.current.set(parentId, controller);
-    childThreadLiveIdsRef.current.set(
-      parentId,
-      childThreadLiveIdsRef.current.get(parentId) ?? new Set(),
-    );
-    void (async () => {
-      let afterSeq = 0;
-      let retry = 0;
-      while (!controller.signal.aborted) {
-        try {
-          await streamChildThreadEvents(
-            parentId,
-            (event) => {
-              if (event.event?.seq)
-                afterSeq = Math.max(afterSeq, event.event.seq);
-              retry = 0;
-              applyPushedChildThreadEvent(parentId, event);
-            },
-            controller.signal,
-            afterSeq,
-          );
-        } catch (error) {
-          if (!controller.signal.aborted)
-            console.warn("child thread event stream failed", error);
-        }
-        if (controller.signal.aborted) break;
-        const live = childThreadLiveIdsRef.current.get(parentId);
-        if (!live?.size && !generationControllersRef.current.has(parentId))
-          break;
-        await waitForEventReconnect(controller.signal, retry);
-        retry = Math.min(retry + 1, 4);
-      }
-    })().finally(() => {
-        if (
-          childThreadEventControllersRef.current.get(parentId) === controller
-        ) {
-          childThreadEventControllersRef.current.delete(parentId);
-        }
-      });
-  }
 
   function applyWorkerRunEvent(event: AgentEvent) {
     const store = useSessions.getState();
@@ -2986,29 +2100,29 @@ export function ChatView({
         store.setWorkerRunPending(sessionId, canonical.run.id, false);
         return;
       }
-      setMessages(sessionId, nextMessages, { autoTitle: false });
       const settings = store.getSettings(sessionId);
       if (settings.goal.status === "waiting_for_worker_approval") {
-        const runningGoal = updateGoalState(sessionId, {
-          status: "running",
-          lastReason: "Worker results joined. Goal resumed.",
+        setMessages(sessionId, nextMessages, { autoTitle: false });
+        await runGoalInRust(sessionId, settings.model, {
+          context: workerRunSynthesisMessage(canonical).content,
         });
-        goalLoopRef.current = { sessionId, stopped: false };
-        void runGoalLoop(sessionId, settings.model, runningGoal, true);
         store.setWorkerRunPending(sessionId, canonical.run.id, false);
         return;
       }
-      const resumed = runTurn(
-        nextMessages,
+      const result = await runTurn(
+        currentMessages,
         settings.model,
-        { delegationPolicyOverride: "off" },
+        { canonicalAction: "join_worker_run", workerRunId: canonical.run.id },
         sessionId,
       );
-      store.setWorkerRunPending(sessionId, canonical.run.id, false);
-      void resumed.then((result) => {
-        if (result.status === "done")
-          void drainQueuedMessages(sessionId, settings.model);
-      });
+      if (result.status === "skipped" && result.error) {
+        retryWorkerRunReconciliation(canonical);
+        return;
+      }
+      // A failed join stays pending; Rust joins each run once.
+      if (result.status !== "error")
+        store.setWorkerRunPending(sessionId, canonical.run.id, false);
+      if (result.status === "done") void drainQueuedMessages(sessionId, settings.model);
     } catch (error) {
       console.warn("worker run reconciliation failed", error);
       retryWorkerRunReconciliation(record);
@@ -3161,7 +2275,6 @@ export function ChatView({
       if (running.has(id)) return;
       controller.abort();
       generationControllersRef.current.delete(id);
-      stopChildThreadEventsIfIdle(id);
     });
   }, [generatingSessionIds]);
 
@@ -4148,12 +3261,13 @@ export function ChatView({
       approvedWorkerRunsRef.current.delete(runId);
       if (record)
         store.setWorkerRunPending(record.run.parent_thread_id, runId, false);
-      store.upsertWorkerRun(await stopWorkerRun(runId));
       const conversation = regenerateTurnConversation(messages);
       if (conversation)
         await runTurnAndDrain(conversation, undefined, {
-          delegationPolicyOverride: "off",
+          canonicalAction: "continue_solo",
+          workerRunId: runId,
         });
+      else store.upsertWorkerRun(await stopWorkerRun(runId));
     } catch (error) {
       setChatNotice({
         tone: "error",
@@ -5602,30 +4716,6 @@ export function ChatView({
     }
   }
 
-  function requestClaudeSessionRecoveryCard(
-    sessionId: string,
-    convo: ChatMessage[],
-    selectedModel: string,
-    detail: string,
-  ) {
-    const next = [
-      ...convo.filter(
-        (message) =>
-          !(
-            message.approval?.kind === "claude_session_recovery" &&
-            message.approval.status === "pending"
-          ),
-      ),
-      toolApprovalMessage("claude_session_recovery", selectedModel, detail),
-    ];
-    setMessages(sessionId, next, { autoTitle: autoTitleChats });
-    setChatNotice({
-      tone: "warning",
-      message:
-        "Claude session recovery needs approval before milim stops a local Claude CLI process.",
-    });
-  }
-
   function updateApprovalAt(
     messageIndex: number,
     status: "approved" | "denied",
@@ -5642,36 +4732,37 @@ export function ChatView({
     return next;
   }
 
-  function startApprovedGoalRun(
+  /** Save what a server-owned turn reads from the thread before starting it. */
+  async function settleCanonicalThread(sessionId: string, selectedModel: string) {
+    if (canonicalThreadModelsRef.current.get(sessionId) !== selectedModel.trim()) {
+      await writeCanonicalThreadModel(sessionId, selectedModel);
+    } else {
+      await canonicalModelWritesRef.current.get(sessionId)?.promise;
+    }
+    await canonicalThreadMutationWritesRef.current.get(sessionId);
+    await flushDeferredUserStateWrites();
+  }
+
+  /** Hand the thread's saved goal to Rust, which runs it from here on. */
+  async function runGoalInRust(
     sessionId: string,
     selectedModel: string,
-    compatibilityGrant = false,
+    options: { context?: string; attachments?: ChatAttachment[] } = {},
   ) {
-    if (goalLoopRef.current && !goalLoopRef.current.stopped) return;
-    const savedGoal = sessionGoal(sessionId);
-    if (!goalConfigured(savedGoal)) {
-      openGoalPanel();
-      setChatNotice({
-        tone: "info",
-        message: "Add a goal objective before running.",
+    try {
+      await settleCanonicalThread(sessionId, selectedModel);
+      await startGoalInRust({
+        thread: sessionId,
+        goal: sessionGoal(sessionId),
+        context: options.context,
+        attachments: controlAttachments(options.attachments),
       });
-      return;
+    } catch (error) {
+      notifyThread(sessionId, {
+        tone: "error",
+        message: `Could not run the goal: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
-    const now = Date.now();
-    const runningGoal = normalizeGoalSettings({
-      ...savedGoal,
-      status: "running",
-      lastReason:
-        savedGoal.status === "paused" ? "Goal resumed." : "Goal run started.",
-      startedAt: savedGoal.startedAt ?? now,
-      updatedAt: now,
-    });
-    useSessions.getState().updateSettings(sessionId, { goal: runningGoal });
-    goalLoopRef.current = { sessionId, stopped: false };
-    setGoalPrefill(null);
-    setGoalPanelOpen(false);
-    setChatNotice({ tone: "info", message: "Goal running." });
-    void runGoalLoop(sessionId, selectedModel, runningGoal, compatibilityGrant || undefined);
   }
 
   function approveToolApproval(messageIndex: number, message: ChatMessage) {
@@ -5680,29 +4771,16 @@ export function ChatView({
       return;
     const selectedModel = approval.model || requireChatModel();
     if (!selectedModel) return;
-    const approvedMessages = updateApprovalAt(messageIndex, "approved");
-    if (approval.kind === "claude_session_recovery") {
-      setChatNotice({
-        tone: "warning",
-        message:
-          "Claude session recovery approved. milim will try to stop the matching local Claude CLI process and retry.",
-      });
-      void runTurnAndDrain(approvedMessages, selectedModel, {
-        claudeSessionRecoveryGrant: true,
-      });
-      return;
-    }
+    updateApprovalAt(messageIndex, "approved");
     if (approval.scope === "goal") {
-      startApprovedGoalRun(activeId, selectedModel, true);
+      void runGoalInRust(activeId, selectedModel);
       return;
     }
-    setChatNotice({
-      tone: "info",
-      message: "Tool access approved for this reply.",
-    });
-    void runTurnAndDrain(approvedMessages, selectedModel, {
-      toolApprovalGrant: true,
-    });
+    // Cards like this come from older versions. The turn runs again and asks
+    // for each tool it needs.
+    const conversation = regenerateTurnConversation(messages);
+    if (conversation)
+      void runTurnAndDrain(conversation, selectedModel, { canonicalAction: "regenerate" });
   }
 
   function denyToolApproval(messageIndex: number, message: ChatMessage) {
@@ -5726,218 +4804,6 @@ export function ChatView({
     setChatNotice({ tone: "info", message: "Tool access denied." });
   }
 
-  async function requestGoalDecision(
-    sessionId: string,
-    turnModel: string,
-    currentGoal: GoalSettings,
-    latestMessages: ChatMessage[],
-  ): Promise<GoalDecision> {
-    const controller = new AbortController();
-    const loop = goalLoopRef.current;
-    if (loop?.sessionId === sessionId) loop.decisionController = controller;
-    try {
-      const decisionSettings = useSessions.getState().getSettings(sessionId);
-      const decisionWorkspace = decisionSettings.folder.trim();
-      const decisionToolContext: AgentToolContext = {
-        workspace: decisionWorkspace || null,
-        privacy_mode: decisionSettings.privacy,
-      };
-      const decisionMilimContext = utilityAccountRuntimeMilimContext({
-        toolContext: decisionToolContext,
-        toolApproval: "review",
-        planMode: false,
-      });
-      const decisionMessages = goalDecisionMessages(
-        currentGoal,
-        latestMessages,
-      );
-      const decisionReasoningEffort = reasoningEffortForThread(
-        decisionSettings.reasoningEffortOverrides,
-        useSettings.getState().reasoningEffortByModel,
-        turnModel,
-        pickerModels,
-      );
-      const runtimeInput = accountRuntimeInputFromMessages(decisionMessages);
-      let content = "";
-      const selectedHarness = utilityHarnessForModel(turnModel);
-      if (selectedHarness) {
-        const guarded = selectedHarness.id === "pi";
-        const result = await collectHarnessUtilityRun(
-          selectedHarness.id,
-          {
-            model: selectedHarness.model,
-            prompt: runtimeInput.prompt,
-            images: runtimeInput.images,
-            cwd: decisionWorkspace || undefined,
-            ...(selectedHarness.id === "opencode"
-              ? {}
-              : { reasoning_effort: decisionReasoningEffort }),
-            persist_session: false,
-            tool_approval_policy: guarded ? "guarded" : "review",
-            tool_approval_grant: false,
-            plan_mode: guarded,
-            milim_context: guarded
-              ? utilityAccountRuntimeMilimContext({
-                  toolContext: decisionToolContext,
-                  toolApproval: "guarded",
-                  planMode: true,
-                })
-              : decisionMilimContext,
-          },
-          {
-            accountProfileId: accountProfileForModel(
-              decisionSettings.accountProfiles,
-              turnModel,
-            ),
-            signal: controller.signal,
-          },
-        );
-        content = result.content;
-      } else {
-        content = await completeChat(turnModel, decisionMessages, {
-          signal: controller.signal,
-          maxTokens: 500,
-          temperature: 0,
-          toolContext: decisionToolContext,
-        });
-      }
-      return parseGoalDecision(content);
-    } finally {
-      if (goalLoopRef.current?.decisionController === controller) {
-        goalLoopRef.current.decisionController = undefined;
-      }
-    }
-  }
-
-  function goalConversation(
-    sessionId: string,
-    currentGoal: GoalSettings,
-    nextPrompt?: string,
-  ): ChatMessage[] {
-    const latest = sessionMessages(sessionId);
-    const last = latest[latest.length - 1];
-    if (last?.role === "user") return latest;
-    return [
-      ...latest,
-      {
-        role: "user",
-        content: goalContinuationPrompt(
-          currentGoal,
-          nextPrompt ?? currentGoal.nextPrompt,
-        ),
-      },
-    ];
-  }
-
-  async function runGoalLoop(
-    sessionId: string,
-    selectedModel: string,
-    initialGoal: GoalSettings,
-    toolApprovalGrant?: boolean,
-  ) {
-    const loop = goalLoopRef.current;
-    let currentGoal = initialGoal;
-    try {
-      for (;;) {
-        if (!loop || loop.stopped) return;
-        currentGoal = sessionGoal(sessionId);
-        if (currentGoal.status !== "running") return;
-        if (
-          currentGoal.developerMaxTurns &&
-          currentGoal.turns >= currentGoal.developerMaxTurns
-        ) {
-          updateGoalState(
-            sessionId,
-            {
-              status: "paused",
-              lastReason: "Developer max-turn cap reached.",
-            },
-            currentGoal,
-          );
-          return;
-        }
-
-        const turnResult = await runTurn(
-          goalConversation(sessionId, currentGoal),
-          selectedModel,
-          {
-            goal: currentGoal,
-            toolApprovalGrant,
-          },
-          sessionId,
-        );
-        if (loop.stopped) return;
-        if (turnResult.status === "aborted") {
-          updateGoalState(sessionId, {
-            status: "paused",
-            lastReason: "Goal paused.",
-          });
-          return;
-        }
-        if (turnResult.status !== "done") {
-          updateGoalState(sessionId, {
-            status: turnResult.status === "skipped" ? "paused" : "error",
-            lastReason:
-              turnResult.error || "Goal run stopped before the turn completed.",
-          });
-          return;
-        }
-        if (loop.stopped) {
-          updateGoalState(sessionId, {
-            status: "paused",
-            lastReason: "Goal paused.",
-          });
-          return;
-        }
-        const proposedRun = useSessions.getState().workerRuns.find(
-          (record) =>
-            record.run.parent_thread_id === sessionId &&
-            record.run.status === "proposed",
-        );
-        if (proposedRun) {
-          updateGoalState(sessionId, {
-            status: "waiting_for_worker_approval",
-            lastReason: "Goal waiting for worker approval.",
-          });
-          return;
-        }
-        if (hasQueuedMessages(sessionId)) {
-          updateGoalState(sessionId, {
-            status: "paused",
-            lastReason: "Goal paused for queued user messages.",
-          });
-          await drainQueuedMessages(sessionId, selectedModel);
-          return;
-        }
-
-        const decision = await requestGoalDecision(
-          sessionId,
-          selectedModel,
-          currentGoal,
-          turnResult.messages,
-        );
-        const afterDecisionGoal = sessionGoal(sessionId);
-        currentGoal = updateGoalState(
-          sessionId,
-          applyGoalDecision(afterDecisionGoal, decision),
-          afterDecisionGoal,
-        );
-        if (currentGoal.status !== "running") return;
-      }
-    } catch (e) {
-      if (loop?.stopped) return;
-      const aborted = e instanceof DOMException && e.name === "AbortError";
-      updateGoalState(sessionId, {
-        status: aborted ? "paused" : "error",
-        lastReason: aborted
-          ? "Goal paused."
-          : `Goal controller failed: ${e instanceof Error ? e.message : String(e)}`,
-      });
-    } finally {
-      if (goalLoopRef.current === loop) goalLoopRef.current = null;
-    }
-  }
-
   function startGoalRun(
     draft?: GoalPanelDraft,
     initialAttachments: ChatAttachment[] = [],
@@ -5952,7 +4818,7 @@ export function ChatView({
     const selectedModel = requireChatModel();
     if (!selectedModel) return false;
     const sessionId = activeId;
-    if (goalLoopRef.current && !goalLoopRef.current.stopped) return false;
+    if (sessionGoal(sessionId).status === "running" && !draft) return false;
     const savedGoal = draft
       ? saveGoalDraft(draft, sessionId)
       : sessionGoal(sessionId);
@@ -5964,17 +4830,9 @@ export function ChatView({
       });
       return false;
     }
-    if (initialAttachments.length > 0) {
-      setMessages(
-        sessionId,
-        appendUserTurn(
-          sessionMessages(sessionId),
-          savedGoal.objective,
-          initialAttachments,
-        ),
-      );
-    }
-    startApprovedGoalRun(sessionId, selectedModel);
+    setGoalPrefill(null);
+    setGoalPanelOpen(false);
+    void runGoalInRust(sessionId, selectedModel, { attachments: initialAttachments });
     return true;
   }
 
@@ -6871,26 +5729,25 @@ export function ChatView({
     const store = useSessions.getState();
     const managedPreviewRuntime = managedPreviewRuntimeForSession(store, sessionId);
     const last = convo[convo.length - 1];
-    if (!last || last.role !== "user") {
+    const action = options.canonicalAction ?? "send";
+    if (!last || (action === "send" && last.role !== "user")) {
       return {
         status: "error",
         messages: sessionMessages(sessionId, convo),
         error: "A canonical turn must end with a user message.",
       };
     }
-    const baseMessages =
-      options.canonicalAction === "regenerate" ? convo : convo.slice(0, -1);
+    // What to show again if the turn is refused.
+    const baseMessages = action !== "send"
+      ? convo
+      : options.replaceMessageId
+        ? sessionMessages(sessionId)
+        : convo.slice(0, -1);
     try {
-      if (canonicalThreadModelsRef.current.get(sessionId) !== selectedModel.trim()) {
-        await writeCanonicalThreadModel(sessionId, selectedModel);
-      } else {
-        await canonicalModelWritesRef.current.get(sessionId)?.promise;
-      }
-      await canonicalThreadMutationWritesRef.current.get(sessionId);
-      await flushDeferredUserStateWrites();
+      await settleCanonicalThread(sessionId, selectedModel);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (options.canonicalAction !== "regenerate") {
+      if (action === "send") {
         setMessages(sessionId, baseMessages, { autoTitle: false });
       }
       notifyThread(sessionId, { tone: "error", message });
@@ -6914,19 +5771,29 @@ export function ChatView({
     // retry: the runtime may have accepted the turn.
     let sendUnconfirmed = false;
     let activeRunId: string | null = null;
-    if (options.canonicalAction !== "regenerate") {
+    if (action === "send") {
       setMessages(sessionId, convo, { autoTitle: autoTitleChats });
     }
     try {
       const command = await sendControlCommandWithRetry({
         command_id: createControlCommandId(),
         kind:
-          options.canonicalAction === "regenerate"
+          action === "regenerate"
             ? "turn.regenerate"
-            : "turn.send",
+            : action === "continue_solo"
+              ? "worker.continue_solo"
+              : "turn.send",
         thread_id: sessionId,
         payload:
-          options.canonicalAction === "regenerate"
+          action === "continue_solo"
+            ? { run_id: options.workerRunId ?? "" }
+            : action === "join_worker_run"
+            ? {
+                text: "",
+                worker_run_id: options.workerRunId ?? "",
+                ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
+              }
+            : action === "regenerate"
             ? {
                 ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
               }
@@ -6938,12 +5805,13 @@ export function ChatView({
                 ...(managedPreviewRuntime ? { preview_runtime: managedPreviewRuntime } : {}),
                 ...(last.answersDecision ? { answers_decision: last.answersDecision } : {}),
                 ...(last.reviewFromModel ? { review_from_model: last.reviewFromModel } : {}),
+                ...(options.replaceMessageId ? { replace_message_id: options.replaceMessageId } : {}),
               },
       }).catch((error: unknown) => {
         sendUnconfirmed = isAmbiguousControlFailure(error);
         throw error;
       });
-      if (last.reviewFromModel && (command.status === "accepted" || command.status === "queued")) {
+      if (action === "send" && last.reviewFromModel && (command.status === "accepted" || command.status === "queued")) {
         store.setPendingHotSwap(sessionId, undefined);
       }
       if (command.status === "queued") {
@@ -6958,10 +5826,18 @@ export function ChatView({
         throw new Error(command.message || `Control command ${command.status}.`);
       }
       accepted = true;
-      if (options.canonicalAction === "regenerate") {
+      if (action === "regenerate" || action === "continue_solo") {
         // The server has retired the previous reply (persisted or a failed
         // run's placeholder); drop it locally so the new run replaces it.
         setMessages(sessionId, convo, { autoTitle: false });
+      }
+      if (action === "continue_solo" && options.workerRunId) {
+        // Rust stopped the proposed run; its card must stop offering choices.
+        void getWorkerRun(options.workerRunId).then(store.upsertWorkerRun).catch(() => {});
+      }
+      if (options.replaceMessageId) {
+        // Native sessions saw the replaced messages; Rust started new ones.
+        store.clearAccountRuntime(sessionId);
       }
       const runId = command.run_id;
       activeRunId = runId;
@@ -6986,11 +5862,27 @@ export function ChatView({
           && capabilities.steering
         ),
       });
+      let seenTools = 0;
+      let seenNativeWorkers = 0;
       const terminal = await pollControlRun(
         sessionId,
         runId,
         controller.signal,
         (items) => {
+          const tools = completedToolNames(items, runId);
+          for (const name of tools.slice(seenTools)) {
+            if (isGoogleWorkspaceEditTool(name))
+              window.dispatchEvent(new Event("milim-google-workspace-refresh"));
+            if (/(?:^|_)mcp_server_save$/.test(name))
+              void listTools().then(setComposerTools).catch(() => {});
+          }
+          seenTools = tools.length;
+          const lifecycles = nativeWorkerLifecycles(items, runId);
+          for (const lifecycle of lifecycles.slice(seenNativeWorkers))
+            store.upsertWorkerRun(
+              nativeWorkerRunRecord(lifecycle, sessionId, runId, selectedModel),
+            );
+          seenNativeWorkers = lifecycles.length;
           if (runtimeKind) syncCanonicalNativeSession(sessionId, runtimeKind, runId, items);
           const projected = projectControlRunMessages(items, runId);
           if (!projected.length) return;
@@ -7012,6 +5904,7 @@ export function ChatView({
       );
       await flushDeferredUserStateWrites("milim.sessions");
       if (terminal.status === "completed") {
+        void maybeGenerateAiThreadTitle(sessionId, selectedModel).catch(() => {});
         return { status: "done", messages: sessionMessages(sessionId) };
       }
       if (terminal.status === "cancelled" || terminal.status === "aborted") {
@@ -7031,7 +5924,7 @@ export function ChatView({
       // Only a definite rejection removes the optimistic user message. After
       // an unconfirmed send the runtime may be running the turn, so the
       // message stays and the notice says its delivery is unknown.
-      if (!accepted && !sendUnconfirmed && options.canonicalAction !== "regenerate") {
+      if (!accepted && !sendUnconfirmed && action === "send") {
         setMessages(sessionId, baseMessages, { autoTitle: false });
       }
       notifyThread(sessionId, {
@@ -7093,8 +5986,6 @@ export function ChatView({
         error: turnSetup.error,
       };
     }
-    const turnSettings = turnSetup.settings;
-    const turnActiveAgent = turnSetup.activeAgent;
     const turnModel = turnSetup.model;
     const latestUserAttachments = [...convo]
       .reverse()
@@ -7113,607 +6004,7 @@ export function ChatView({
         error: imageInputError,
       };
     }
-    const turnInstructions = turnSettings.instructions;
-    const turnFolder = turnSettings.folder;
-    const turnSandbox = turnSettings.sandbox;
-    const turnComputerUse = turnSettings.computerUse;
-    const turnMemory = turnSettings.memory;
-    const turnPrivacy = turnSettings.privacy;
-    const turnActiveAgentId = turnSettings.activeAgentId ?? null;
-    const turnToolApproval = turnSettings.toolApproval;
-    const turnDelegationPolicy =
-      options.delegationPolicyOverride ?? turnSettings.delegationPolicy;
-    const pendingHotSwap = useSessions
-      .getState()
-      .sessions.find((item) => item.id === id)?.pendingHotSwap;
-    const hotSwapReview =
-      pendingHotSwap?.toModel === turnSetup.model &&
-      pendingHotSwap.action === "review";
-    const turnPlanMode = turnSettings.planMode || hotSwapReview;
-    const turnReasoningEffort = reasoningEffortForThread(
-      turnSettings.reasoningEffortOverrides,
-      useSettings.getState().reasoningEffortByModel,
-      turnModel,
-      pickerModels,
-    );
-    const turnTitle = turnSetup.title;
-    const codexModel = turnSetup.codexModel;
-    const claudeModel = turnSetup.claudeModel;
-    const opencodeModel = turnSetup.opencodeModel;
-    const piModel = turnSetup.piModel;
-    const canonicalEligible =
-      !options.legacyRuntime &&
-      !options.goal &&
-      options.toolApprovalGrant == null &&
-      options.claudeSessionRecoveryGrant == null &&
-      options.delegationPolicyOverride == null;
-    if (canonicalEligible) {
-      return runCanonicalControlTurn(convo, options, id, turnModel);
-    }
-    const store = useSessions.getState();
-    if (persistingTurnIdsRef.current.has(id)) {
-      return {
-        status: "skipped",
-        messages: sessionMessages(id, convo),
-        error: "This turn is still being saved.",
-      };
-    }
-    persistingTurnIdsRef.current.add(id);
-    try {
-      setMessages(id, convo, { autoTitle: autoTitleChats });
-      await flushDeferredUserStateWrites("milim.sessions");
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      setChatNotice({
-        tone: "error",
-        message: `milim could not save this turn, so it was not sent: ${detail}`,
-      });
-      return {
-        status: "error",
-        messages: sessionMessages(id, convo),
-        error: detail,
-      };
-    } finally {
-      persistingTurnIdsRef.current.delete(id);
-    }
-    const controller = claimTurnGeneration({
-      sessionId: id,
-      store,
-      generationControllersRef,
-    });
-    if (!controller) {
-      return {
-        status: "skipped",
-        messages: sessionMessages(id, convo),
-        error: "A turn is already running.",
-      };
-    }
-    let notReady: Awaited<ReturnType<typeof accountRuntimeNotReadyForTurn>>;
-    try {
-      notReady = await accountRuntimeNotReadyForTurn({
-        codexModel,
-        claudeModel,
-        opencodeModel,
-        piModel,
-        conversation: convo,
-        ensureCodexAccount,
-        ensureClaudeAccount,
-        ensureOpenCodeAccount,
-        ensurePiAccount,
-      });
-    } catch (e) {
-      releaseTurnGeneration({
-        sessionId: id,
-        store,
-        generationControllersRef,
-      });
-      throw e;
-    }
-    if (notReady) {
-      releaseTurnGeneration({
-        sessionId: id,
-        store,
-        generationControllersRef,
-      });
-      setMessages(id, notReady.messages, { autoTitle: autoTitleChats });
-      return {
-        status: notReady.status,
-        messages: sessionMessages(id, convo),
-        error: notReady.error,
-      };
-    }
-    const startedAt = Date.now();
-    let resultStatus: RunTurnResult["status"] = "done";
-    let resultError: string | undefined;
-    const turnId = attachmentId();
-    const assistantMessageId = createChatMessageId();
-    setChatNotice(null);
-
-    const { streamBatcher, append, appendThinking } = startTurnStream({
-      sessionId: id,
-      messageId: assistantMessageId,
-      store,
-      controller,
-    });
-    const assistantStart = createTurnAssistantStarter({
-      conversation: convo,
-      planMode: turnSettings.planMode,
-      setMessages: (nextMessages) =>
-        setMessages(id, nextMessages, { autoTitle: autoTitleChats }),
-      assistantMessageId,
-    });
-    const beginAssistant = assistantStart.beginAssistant;
-    const metricsCapture = createTurnMetricsCapture();
-    let promptContext: Awaited<ReturnType<typeof prepareTurnPromptContext>>;
-    try {
-      promptContext = await prepareTurnPromptContext({
-        sessionId: id,
-        threadTitle: turnTitle,
-        folder: turnFolder,
-        globalInstructions: useSettings.getState().globalInstructions,
-        instructions: turnInstructions,
-        planMode: turnPlanMode,
-        memory: turnMemory,
-        conversation: convo,
-        activeAgent: turnActiveAgent ?? null,
-        skills,
-        goal: options.goal,
-        turnId,
-        codexModel,
-        claudeModel,
-        accountRuntimeKind: codexModel
-          ? "codex"
-          : claudeModel
-            ? "claude"
-            : opencodeModel
-              ? "opencode"
-              : piModel
-                ? "pi"
-                : undefined,
-        model: turnModel,
-        sandbox: turnSandbox,
-        computerUse: turnComputerUse,
-        privacy: turnPrivacy,
-        managedPreviewRuntime: managedPreviewRuntimeForSession(store, id),
-        previewSurface:
-          sidePanelVisible &&
-          (inspectorTab === "preview" || inspectorTab === "code") &&
-          previewRuntimeKeyForThread(id, turnFolder) === activePreviewRuntimeKey
-            ? activePreviewSurface
-            : null,
-        activeAgentId: turnActiveAgentId,
-        toolApproval: turnToolApproval,
-        toolApprovalGrant: false,
-        experimentalHashlinePatch,
-        delegationPolicy: turnDelegationPolicy,
-        workerModel: turnSettings.workerModel,
-        messageContent: wireMessageContent,
-        searchMemory: searchGraphMemory,
-        selectSkills,
-        virtualProjectFiles: turnFolder.trim()
-          ? []
-          : sessionVirtualProjectFiles(
-              store.sessions.find((session) => session.id === id),
-            ),
-        tools: composerTools,
-      });
-    } catch (e) {
-      releaseTurnGeneration({
-        sessionId: id,
-        store,
-        generationControllersRef,
-      });
-      throw e;
-    }
-    const { useTools, accountRuntimeMayUseTools, runMemoryContext } =
-      promptContext;
-    const toolApprovalDecision = resolveTurnToolApproval({
-      useTools,
-      accountRuntimeMayUseTools,
-      toolApproval: turnToolApproval,
-      planMode: turnPlanMode,
-      requestedGrant: options.toolApprovalGrant,
-    });
-    if (toolApprovalDecision.status === "denied") {
-      generationControllersRef.current.delete(id);
-      store.setSessionGenerating(id, false);
-      setMessages(id, convo, { autoTitle: autoTitleChats });
-      setChatNotice({ tone: "info", message: "Tool run canceled." });
-      return {
-        status: "skipped",
-        messages: sessionMessages(id, convo),
-        error: toolApprovalDecision.error,
-      };
-    }
-    const toolApprovalGrant = toolApprovalDecision.grant;
-    const toolContext = {
-      ...promptContext.toolContext,
-      tool_approval_grant: toolApprovalGrant,
-    };
-    let startCheckpoint: string | undefined;
-    const createWorkspaceCheckpoint = () =>
-      checkpointWorkspaceBeforeTurn({
-        sessionId: id,
-        turnId,
-        folder: turnFolder,
-        planMode: turnPlanMode,
-        useTools,
-        accountRuntimeMayUseTools,
-        setWorkspace,
-        runWorkspaceGitAction,
-        attachCheckpoint: (sessionId, checkpoint) => {
-          startCheckpoint = checkpoint.ref;
-          attachAssistantWorkspaceCheckpoint(sessionId, checkpoint);
-        },
-        appendStreamEvent: (targetId, part) =>
-          store.appendStreamEvent(targetId, assistantMessageId, part),
-      });
-
-    const { runRef, snapshot } = createTurnRunTraceState((run) =>
-      store.commitRun(id, assistantMessageId, run),
-    );
-    const commitLiveTurnMetrics = () => {
-      if (!assistantStart.state.started) return;
-      commitResponseMetrics(
-        id,
-        assistantMessageId,
-        responseMetricsForTurn({
-          startedAt,
-          endedAt: Date.now(),
-          pausedMs: approvalWaitDuration(runRef.current),
-          model: turnModel,
-          providers,
-          codexModel,
-          claudeModel,
-          usage: metricsCapture.state.usage,
-          costUsd: metricsCapture.state.costUsd,
-          costSource: metricsCapture.state.costSource,
-          limits: metricsCapture.state.limits,
-        }),
-      );
-    };
-    const captureAgentUsageDelta = (usage?: TokenUsage) => {
-      const totalUsage = metricsCapture.captureUsageDelta(usage);
-      if (!totalUsage) return;
-      commitLiveTurnMetrics();
-    };
-    const captureHarnessRuntimeMetrics = (
-      event: Parameters<typeof metricsCapture.captureRuntimeMetrics>[0],
-    ) => {
-      metricsCapture.captureRuntimeMetrics(event);
-      if (event.usage || typeof event.cost_usd === "number") commitLiveTurnMetrics();
-    };
-    const onToolCompleted = (name: string) => {
-      if (isGoogleWorkspaceEditTool(name)) {
-        window.dispatchEvent(new Event("milim-google-workspace-refresh"));
-      }
-    };
-    const onEvent = createAgentRunEventHandler({
-      runRef,
-      append,
-      appendThinking,
-      flush: () => streamBatcher.flush(),
-      discardStreamed: (contentBytes, reasoningBytes) =>
-        store.discardStreamContent(id, assistantMessageId, contentBytes, reasoningBytes),
-      appendStreamEvent: (part) =>
-        store.appendStreamEvent(id, assistantMessageId, part),
-      completeStreamEvent: (name, part, callId) =>
-        store.completeStreamEvent(id, assistantMessageId, name, part, callId),
-      appendMemoryNotice: (notice) =>
-        store.appendMemoryNotice(id, assistantMessageId, notice),
-      upsertChildThread: (thread) => store.upsertChildThread(id, thread),
-      updateChildThread: (thread) => store.updateChildThread(thread),
-      upsertWorkerRun: (record) => {
-        store.upsertWorkerRun(record);
-        startWorkerRunEvents(record);
-      },
-      onToolCompleted,
-      captureUsage: metricsCapture.captureUsage,
-      captureUsageDelta: captureAgentUsageDelta,
-      snapshot,
-    });
-    const onAgentEvent = (event: AgentEvent) => {
-      onEvent(event);
-      if (event.type === "tool_result" && event.name === "mcp_server_save") {
-        void listTools().then(setComposerTools).catch(() => {});
-      }
-    };
-    const prepareOutbound = (
-      contextMessages: ChatMessage[],
-      conversation: ChatMessage[],
-      options?: PrepareTurnOutboundOptions,
-    ) =>
-      prepareTurnOutbound({
-        sessionId: id,
-        contextMessages,
-        conversation,
-        model: turnModel,
-        models: pickerModels,
-        folder: turnFolder,
-        toolContext: promptContext.toolContext,
-        reasoningEffort: turnReasoningEffort,
-        compactionInFlightRef,
-        setChatNotice,
-        createCompactionCheckpoint,
-        clearAccountRuntime: (targetId) => store.clearAccountRuntime(targetId),
-        skipAutoCompaction: options?.skipAutoCompaction,
-        signal: options?.signal,
-        reservedContextMessages: options?.reservedContextMessages,
-        fixedCategories: options?.fixedCategories,
-      });
-
-    try {
-      if (codexModel || claudeModel || opencodeModel || piModel) {
-        const accountRuntime = useSessions
-          .getState()
-          .sessions.find((session) => session.id === id)?.accountRuntime;
-        const accountResult = await runSelectedAccountRuntimeTurn({
-          codexModel,
-          claudeModel,
-          opencodeModel,
-          piModel,
-          accountRuntime,
-          promptContext,
-          conversation: assistantStart.state.activeConversation,
-          prepareOutbound,
-          beginAssistant,
-          checkpointWorkspace: createWorkspaceCheckpoint,
-          workspace: turnFolder.trim() || undefined,
-          reasoningEffort: turnReasoningEffort,
-          toolApproval: turnToolApproval,
-          toolApprovalGrant,
-          planMode: turnPlanMode,
-          allowClaudeSessionRecovery: options.claudeSessionRecoveryGrant,
-          append,
-          appendThinking,
-          flush: () => streamBatcher.flush(),
-          appendStreamEvent: (part) =>
-            store.appendStreamEvent(id, assistantMessageId, part),
-          completeStreamEvent: (name, part) =>
-            store.completeStreamEvent(id, assistantMessageId, name, part),
-          captureRuntimeMetrics: captureHarnessRuntimeMetrics,
-          captureProviderLimit: metricsCapture.captureProviderLimit,
-          onToolCompleted,
-          onNativeWorker:
-            turnDelegationPolicy === "auto" &&
-            (turnToolApproval === "guarded" || turnPlanMode)
-              ? (lifecycle) =>
-                  store.upsertWorkerRun(
-                    nativeWorkerRunRecord(
-                      lifecycle,
-                      id,
-                      assistantMessageId,
-                      turnModel,
-                    ),
-                  )
-              : undefined,
-          setCodexThreadId: (threadId) =>
-            store.setAccountRuntime(id, { codexThreadId: threadId }),
-          appendImage: (ev) => {
-            appendAssistantMediaResult(
-              id,
-              codexImageMediaResult(ev, codexModel ?? ""),
-            );
-            store.appendStreamEvent(
-              id,
-              assistantMessageId,
-              statusPart(
-                "Generated image",
-                ev.revised_prompt ? compactText(ev.revised_prompt) : undefined,
-              ),
-            );
-          },
-          ensureClaudeSessionId: () =>
-            useSessions.getState().ensureClaudeSessionId(id),
-          setOpenCodeSessionId: (sessionId) =>
-            store.setAccountRuntime(id, { opencodeSessionId: sessionId }),
-          setPiSessionId: (sessionId) =>
-            store.setAccountRuntime(id, { piSessionId: sessionId }),
-          streamHarnessRun,
-          signal: controller.signal,
-          models: pickerModels,
-          runRef,
-          snapshot,
-        });
-        if (accountResult?.status === "skipped") {
-          resultStatus = "skipped";
-          resultError = accountResult.error;
-          if (
-            accountResult.error?.startsWith(CLAUDE_SESSION_RECOVERY_REQUIRED)
-          ) {
-            const detail = accountResult.error
-              .slice(CLAUDE_SESSION_RECOVERY_REQUIRED.length + 1)
-              .trim();
-            requestClaudeSessionRecoveryCard(
-              id,
-              sessionMessages(id).filter(
-                (message) => message.id !== assistantMessageId,
-              ),
-              turnModel,
-              detail,
-            );
-            resultError = undefined;
-          }
-        }
-      } else if (useTools) {
-        startChildThreadEvents(id);
-        const agentResult = await runToolAgentTurn({
-          promptContext,
-          conversation: assistantStart.state.activeConversation,
-          prepareOutbound,
-          beginAssistant,
-          checkpointWorkspace: createWorkspaceCheckpoint,
-          streamAgentRun,
-          agentId: turnActiveAgentId,
-          model: turnModel,
-          onEvent: onAgentEvent,
-          signal: controller.signal,
-          runMemoryContext,
-          toolContext,
-          reasoningEffort: turnReasoningEffort,
-          runRef,
-          snapshot,
-          workspace: turnFolder.trim() || undefined,
-          sourceSessionId: APP_SESSION_ID,
-          models: pickerModels,
-        });
-        if (agentResult.status === "error") {
-          resultStatus = "error";
-          resultError = agentResult.error || "Agent run failed.";
-        }
-      } else {
-        await runModelChatTurn({
-          promptContext,
-          conversation: assistantStart.state.activeConversation,
-          prepareOutbound,
-          beginAssistant,
-          streamChat,
-          model: turnModel,
-          append,
-          signal: controller.signal,
-          appendThinking,
-          captureUsage: metricsCapture.captureUsage,
-          reasoningEffort: turnReasoningEffort,
-          models: pickerModels,
-          runRef,
-          snapshot,
-          workspace: turnFolder.trim() || undefined,
-        });
-      }
-      if (resultStatus === "done") await streamBatcher.drain();
-      else streamBatcher.flush();
-    } catch (e) {
-      const errorResult = handleTurnRuntimeError({
-        error: e,
-        assistantStarted: assistantStart.state.started,
-        append,
-        flush: () => streamBatcher.flush(),
-        setChatNotice,
-        appendStreamEvent: (part) =>
-          store.appendStreamEvent(id, assistantMessageId, part),
-        runRef,
-        snapshot,
-        signal: controller.signal,
-      });
-      resultStatus = errorResult.status;
-      resultError = errorResult.error;
-    } finally {
-      const endedAt = Date.now();
-      if (startCheckpoint) {
-        try {
-          const result = await runWorkspaceGitAction("complete_turn", {
-            checkpoint: startCheckpoint,
-            folder: turnFolder,
-          });
-          if (!result.ok) throw new Error(result.message);
-        } catch (error) {
-          store.appendStreamEvent(
-            id,
-            assistantMessageId,
-            statusPart("Turn snapshot unavailable", String(error), "warning"),
-          );
-        }
-      }
-      const pendingApprovals = runRef.current?.steps.filter(
-        (step) =>
-          step.approval?.status === "pending" ||
-          step.approval?.status === "decided" ||
-          step.approval?.status === "delivered",
-      ) ?? [];
-      for (const step of pendingApprovals) {
-        const approval = step.approval;
-        if (!approval) continue;
-        approval.status = "canceled";
-        approval.resolvedAt = endedAt;
-        store.completeStreamEvent(
-          id,
-          assistantMessageId,
-          `approval:${approval.id}`,
-          {
-            kind: "event",
-            eventType: "status",
-            label: "Tool approval canceled",
-            detail: step.arguments,
-            icon: "tool",
-            name: `approval:${approval.id}`,
-            status: "done",
-            approvalId: approval.id,
-            approvalStatus: "canceled",
-          },
-        );
-      }
-      if (pendingApprovals.length) snapshot();
-      const runtimeKind = accountRuntimeKind(turnModel);
-      if (
-        assistantStart.state.started &&
-        runtimeKind &&
-        runRef.current?.context &&
-        (resultStatus === "error" || resultStatus === "aborted")
-      ) {
-        store.clearAccountRuntimeKind(id, runtimeKind);
-      } else if (resultStatus === "done" && assistantStart.state.started) {
-        if (codexModel) {
-          store.setAccountRuntime(id, {
-            codexLastSyncedMessageId: assistantMessageId,
-          });
-        } else if (claudeModel) {
-          store.setAccountRuntime(id, {
-            claudeLastSyncedMessageId: assistantMessageId,
-          });
-        } else if (opencodeModel) {
-          store.setAccountRuntime(id, {
-            opencodeLastSyncedMessageId: assistantMessageId,
-          });
-        } else if (piModel) {
-          store.setAccountRuntime(id, {
-            piLastSyncedMessageId: assistantMessageId,
-          });
-        }
-      }
-      if (assistantStart.state.started && pendingHotSwap?.toModel === turnModel) {
-        store.setPendingHotSwap(id, undefined);
-      }
-      const finalMetrics = assistantStart.state.started
-        ? responseMetricsForTurn({
-            startedAt,
-            endedAt,
-            pausedMs: approvalWaitDuration(runRef.current, endedAt),
-            model: turnModel,
-            providers,
-            codexModel,
-            claudeModel,
-            usage: metricsCapture.state.usage,
-            costUsd: metricsCapture.state.costUsd,
-            costSource: metricsCapture.state.costSource,
-            limits: metricsCapture.state.limits,
-          })
-        : undefined;
-      finalizeTurnRuntime({
-        sessionId: id,
-        model: turnModel,
-        status: resultStatus,
-        flush: () => streamBatcher.flush(),
-        metrics: finalMetrics,
-        commitResponseMetrics: (targetId, metrics) =>
-          commitResponseMetrics(targetId, assistantMessageId, metrics),
-        finalizeMessageArtifacts: (targetId) =>
-          store.finalizeMessageArtifacts(targetId, assistantMessageId),
-        clearController: (targetId) =>
-          generationControllersRef.current.delete(targetId),
-        setSessionGenerating: store.setSessionGenerating,
-        setSessionUnread: store.setSessionUnread,
-        activeSessionId: useSessions.getState().activeId,
-        stopChildThreadEventsIfIdle,
-        maybeGenerateAiThreadTitle,
-        flushUserState: () => flushDeferredUserStateWrites("milim.sessions"),
-        signal: controller.signal,
-      });
-    }
-    return {
-      status: resultStatus,
-      messages: sessionMessages(id, assistantStart.state.activeConversation),
-      error: resultError,
-    };
+    return runCanonicalControlTurn(convo, options, id, turnModel);
   }
 
   function send() {
@@ -8068,7 +6359,15 @@ export function ChatView({
     }
     const convo = editResendConversation(messages, index, text);
     if (!convo) return;
-    void runTurnAndDrain(convo, undefined, { legacyRuntime: true });
+    const replaceMessageId = messages[index].canonicalId?.trim() || messages[index].id?.trim();
+    if (!replaceMessageId) {
+      setChatNotice({
+        tone: "error",
+        message: "This legacy message has no stable ID, so milim cannot edit it safely.",
+      });
+      return;
+    }
+    void runTurnAndDrain(convo, undefined, { replaceMessageId });
   }
 
   async function stopSessionRun(sessionId: string) {

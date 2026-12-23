@@ -240,6 +240,17 @@ pub(super) fn configured_run_limits(
     }))
 }
 
+/// The developer toggle for hashline file patching, off unless it was enabled.
+pub(super) fn hashline_patch_enabled(store: &UserDataStore) -> bool {
+    store
+        .get_json("milim.ui")
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+        .and_then(|value| value.pointer("/state/experimentalHashlinePatch")?.as_bool())
+        .unwrap_or(false)
+}
+
 fn global_instructions(store: &UserDataStore) -> String {
     store
         .get_json(MODEL_FAVORITES_SETTINGS_KEY)

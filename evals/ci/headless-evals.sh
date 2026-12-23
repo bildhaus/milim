@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run evals/run.mjs against a fresh, headless launch of the real Tauri debug
 # binary (see "Headless" in evals/README.md), then stop the app. Used by the
-# Desktop integration workflow's eval subset and the pull-request regression
+# Desktop integration workflow's eval subset and the manual regression
 # gate. Run it from the repository root.
 #
 #   MILIM_EVAL_PROVIDER_KEY=... MILIM_EVAL_MODEL=... \

@@ -1340,6 +1340,16 @@ fn handle_line_with_diagnostics(
             }),
             None => {}
         }
+    } else if value.get("type").and_then(Value::as_str) == Some("assistant") {
+        // The stream opens a tool call before its input has arrived; the
+        // finished message carries the whole input.
+        if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+            out.extend(
+                blocks
+                    .iter()
+                    .filter_map(|block| claude_tool_input_event(block, tools)),
+            );
+        }
     } else if value.get("type").and_then(Value::as_str) == Some("user") {
         if let Some(blocks) = value
             .get("message")
@@ -1417,7 +1427,7 @@ fn handle_line_with_diagnostics(
         }
     } else if !matches!(
         value.get("type").and_then(Value::as_str),
-        Some("system" | "assistant") | None
+        Some("system") | None
     ) {
         let kind = value
             .get("type")
@@ -1469,7 +1479,7 @@ fn claude_tool_start_event(
     if tools.contains_key(&id) {
         return None;
     }
-    let detail = compact_json(block.get("input"));
+    let detail = claude_tool_detail(&name, block.get("input"));
     tools.insert(
         id.clone(),
         ClaudeToolState {
@@ -1477,14 +1487,68 @@ fn claude_tool_start_event(
             detail: detail.clone(),
         },
     );
-    Some(ClaudeStreamEvent::Tool {
+    Some(claude_tool_running_event(id, name, detail))
+}
+
+/// Fill in the details of an open tool call once its input is complete.
+fn claude_tool_input_event(
+    block: &Value,
+    tools: &mut BTreeMap<String, ClaudeToolState>,
+) -> Option<ClaudeStreamEvent> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+        return None;
+    }
+    let id = string_field(block, "id")?;
+    let tool = tools.get_mut(&id)?;
+    let detail = claude_tool_detail(&tool.name, block.get("input"))?;
+    if tool.detail.as_ref() == Some(&detail) {
+        return None;
+    }
+    tool.detail = Some(detail.clone());
+    Some(claude_tool_running_event(
         id,
-        name: name.clone(),
+        tool.name.clone(),
+        Some(detail),
+    ))
+}
+
+fn claude_tool_running_event(
+    id: String,
+    name: String,
+    detail: Option<String>,
+) -> ClaudeStreamEvent {
+    ClaudeStreamEvent::Tool {
+        id,
         status: "running".to_string(),
         label: Some(format!("Using {name}")),
         detail,
         icon: Some(claude_tool_icon(&name).to_string()),
-    })
+        name,
+    }
+}
+
+/// What a tool call acts on: the command, path, or query of Claude's own
+/// tools, and the whole input of any other tool.
+fn claude_tool_detail(name: &str, input: Option<&Value>) -> Option<String> {
+    let input = input?;
+    if input.as_object().is_some_and(|fields| fields.is_empty()) {
+        return None;
+    }
+    if !name.starts_with("mcp__") {
+        for key in [
+            "command",
+            "file_path",
+            "notebook_path",
+            "pattern",
+            "url",
+            "query",
+        ] {
+            if let Some(value) = string_field(input, key) {
+                return Some(value);
+            }
+        }
+    }
+    compact_json(Some(input))
 }
 
 fn claude_tool_progress_event(
@@ -1503,14 +1567,7 @@ fn claude_tool_progress_event(
             detail: None,
         },
     );
-    Some(ClaudeStreamEvent::Tool {
-        id,
-        name: name.clone(),
-        status: "running".to_string(),
-        label: Some(format!("Using {name}")),
-        detail: None,
-        icon: Some(claude_tool_icon(&name).to_string()),
-    })
+    Some(claude_tool_running_event(id, name, None))
 }
 
 fn close_claude_tools(
@@ -2389,7 +2446,6 @@ not json
     fn tool_inputs_keep_full_copy_text() {
         let command = format!("powershell -Command \"{}\"", "x".repeat(140));
         let input = json!({ "command": command });
-        let expected = input.to_string();
         let mut tools = BTreeMap::new();
         let event = claude_tool_start_event(
             &json!({
@@ -2403,8 +2459,57 @@ not json
         assert!(matches!(
             event,
             Some(ClaudeStreamEvent::Tool { detail: Some(detail), .. })
-                if detail == expected
+                if detail == command
         ));
+    }
+
+    #[test]
+    fn tool_details_arrive_with_the_finished_message() {
+        let mut content = Unredactor::new(BTreeMap::new());
+        let mut reasoning = Unredactor::new(BTreeMap::new());
+        let mut tools = BTreeMap::new();
+        let mut done = false;
+        let mut detail = |line: &str| {
+            let events = handle_line(line, &mut content, &mut reasoning, &mut tools, &mut done);
+            assert!(events.len() <= 1);
+            events.into_iter().next().map(|event| match event {
+                ClaudeStreamEvent::Tool { status, detail, .. } => (status, detail),
+                _ => panic!("expected a tool event"),
+            })
+        };
+        let finished = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"wc -l a.txt","description":"Count lines"}}]}}"#;
+        // Nothing to fill in for a call this turn never opened.
+        assert_eq!(detail(finished), None);
+        assert_eq!(
+            detail(
+                r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}}"#
+            ),
+            Some(("running".into(), None))
+        );
+        assert_eq!(
+            detail(finished),
+            Some(("running".into(), Some("wc -l a.txt".into())))
+        );
+        assert_eq!(detail(finished), None);
+        assert_eq!(
+            detail(
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"1"}]}}"#
+            ),
+            Some(("done".into(), Some("wc -l a.txt".into())))
+        );
+    }
+
+    #[test]
+    fn mcp_tool_details_keep_the_whole_input() {
+        let input = json!({ "query": "sales", "limit": 5 });
+        assert_eq!(
+            claude_tool_detail("mcp__crm__search", Some(&input)),
+            Some(input.to_string())
+        );
+        assert_eq!(
+            claude_tool_detail("WebSearch", Some(&json!({ "query": "sales" }))),
+            Some("sales".into())
+        );
     }
 
     #[test]

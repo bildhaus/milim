@@ -1,12 +1,9 @@
 import type {
   AgentEvent,
-  ChatMessage,
   ChatStreamEventIcon,
   ChatStreamPreviewPoint,
   ChatStreamPart,
   HarnessEvent,
-  ToolApprovalRequest,
-  ToolApprovalRequestKind,
 } from "../api";
 import { PROVIDER_RETRY_EVENT } from "./streamParts.js";
 
@@ -448,78 +445,4 @@ export function contextCompactedPart(event: {
       ? `About ${before.toLocaleString("en-US")} to ${after.toLocaleString("en-US")} tokens`
       : undefined,
   );
-}
-
-export function toolApprovalPart(
-  event: {
-    approval_id?: string;
-    name?: string;
-    arguments?: string;
-    decision?: "approve" | "deny";
-    /** Why the loop resolved the approval itself, e.g. `timed_out`. */
-    reason?: string;
-    status?: "decided" | "delivered";
-    message?: string;
-    request_kind?: ToolApprovalRequestKind;
-    request?: Record<string, unknown>;
-  },
-): ChatStreamEventPart {
-  const failed = event.message != null;
-  const progressing = event.status != null;
-  const resolved = event.decision != null && !progressing && !failed;
-  const approvalRequest = !resolved && !progressing && !failed && event.request_kind
-    ? ({ kind: event.request_kind, ...(event.request ?? {}) } as ToolApprovalRequest)
-    : undefined;
-  const requestLabel = approvalRequest?.kind === "permissions"
-    ? "Approve additional permissions"
-    : approvalRequest?.kind === "mcp_form"
-      ? "Provide MCP input"
-      : approvalRequest?.kind === "mcp_url"
-        ? "Continue MCP authorization"
-        : approvalRequest?.kind === "mcp_unsupported"
-          ? "Unsupported MCP request"
-          : `Approve ${event.name ?? "tool"}`;
-  const outcomeTarget = event.name === "command"
-    ? "Command"
-    : event.name === "file_change"
-      ? "File change"
-      : event.name === "permissions"
-        ? "Permissions"
-        : event.name ?? "Tool";
-  return {
-    kind: "event",
-    eventType: "status",
-    label: failed
-      ? "Approval delivery failed"
-      : progressing
-        ? event.status === "decided" ? "Approval submitted" : "Approval delivered"
-        : resolved
-          ? event.reason === "timed_out"
-            ? "Approval timed out"
-            : `${outcomeTarget} ${event.decision === "approve" ? "approved" : "denied"}`
-          : requestLabel,
-    detail: failed
-      ? event.message
-      : resolved || progressing
-        ? undefined
-      : approvalRequest && approvalRequest.kind !== "command" && approvalRequest.kind !== "file_change"
-        ? "message" in approvalRequest ? approvalRequest.message : "reason" in approvalRequest ? approvalRequest.reason ?? undefined : undefined
-        : event.arguments,
-    icon: toolEventIcon(event.name),
-    name: `approval:${event.approval_id}`,
-    status: failed ? "error" : progressing ? "running" : "done",
-    approvalId: event.approval_id,
-    approvalStatus: failed
-      ? "failed"
-      : progressing
-        ? event.status
-        : resolved
-          ? (event.decision === "approve" ? "approved" : "denied")
-          : "pending",
-    approvalRequest,
-  };
-}
-
-export function runtimeWarningMessage(label: string, detail: string): ChatMessage {
-  return { role: "assistant", content: "", streamParts: [statusPart(label, detail, "warning")] };
 }

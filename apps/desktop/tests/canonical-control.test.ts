@@ -2,14 +2,17 @@ import { strict as assert } from "node:assert";
 import {
   appendControlTimelineItems,
   canonicalNativeSessionAction,
+  completedToolNames,
   controlQueuedMessage,
   controlRunError,
   hostBusySessionIdsFromBootstrap,
+  isGoogleWorkspaceEditTool,
   mailboxMessagesFromTimeline,
   mergeMailboxMessages,
   mergeModelChangeMessages,
   mergeControlRunMessages,
   modelChangeMessagesFromTimeline,
+  nativeWorkerLifecycles,
   pendingInputsAfterProjection,
   pendingSteerMessages,
   projectControlRunMessages,
@@ -960,4 +963,72 @@ console.log("canonical control projection tests passed");
   assert.equal(projectControlRunMessages([
     review[1], item(3, "run_status", { status: "completed" }),
   ], "run-1").at(-1)?.reviewFromModel, "codex:gpt", "a reloaded tail needs only the final answer");
+}
+
+{
+  const chart = { type: "bar", title: "Sales", data: [{ x: "a", y: 1 }] };
+  const items = [
+    item(1, "message", { role: "user", id: "u", content: "draw it" }),
+    item(2, "tool_call", { call_id: "c1", name: "shell", arguments: '{"command":"cargo test"}' }),
+    item(3, "tool_result", { call_id: "c1", name: "shell", result: { exit_code: 0 } }),
+    item(4, "tool_call", { call_id: "c2", name: "render_chart", arguments: JSON.stringify(chart), mcp_app: { kind: "native_chart" } }),
+    item(5, "tool_result", { call_id: "c2", name: "render_chart", result: chart, mcp_app: { kind: "native_chart" }, mcp_app_result: chart }),
+    item(6, "tool_call", { call_id: "c3", name: "read_file", arguments: '{"path":"a.rs"}' }),
+    item(7, "tool_result", { call_id: "c3", name: "read_file", result: { error: "missing" } }),
+    item(8, "message", { role: "assistant", id: "a", content: "Done" }),
+  ];
+  const parts = (projectControlRunMessages(items, "run-1").at(-1)?.streamParts ?? [])
+    .flatMap((part) => part.kind === "event" ? [part] : []);
+  assert.deepEqual(
+    parts.map((part) => [part.label, part.detail, part.status]),
+    [
+      ["Ran command", "cargo test", "done"],
+      ["Rendered chart", undefined, "done"],
+      [parts[2].label, "a.rs: missing", "error"],
+    ],
+    "tool activity names what ran and keeps the arguments of the call",
+  );
+  assert.deepEqual(parts[1].mcpApp, { kind: "native_chart" }, "charts render in ordinary chats");
+  assert.deepEqual(parts[1].mcpAppResult, chart);
+  assert.equal(parts[1].toolArguments, JSON.stringify(chart));
+  assert.deepEqual(completedToolNames(items, "run-1"), ["shell", "render_chart"], "a failed tool did not complete");
+}
+
+{
+  const items = [
+    item(1, "tool_started", { id: "t1", name: "Bash", status: "running", label: "Running Bash", detail: "ls" }),
+    item(2, "tool_updated", { id: "t1", name: "Bash", status: "running", label: "Running Bash", detail: "ls -la" }),
+    item(3, "tool_finished", { id: "t1", name: "Bash", status: "completed", label: "Ran Bash" }),
+    item(4, "tool_finished", { id: "t2", name: "mcp__milim__google_docs_edit", status: "completed" }),
+    item(5, "tool_finished", { id: "t3", name: "Write", status: "failed", error: "denied" }),
+    item(6, "image_generated", { id: "i1", status: "completed", url: "data:image/png;base64,AAAA" }),
+    item(7, "native_worker_updated", { lifecycle: { runtime: "claude", call_id: "w", operation: "spawn", status: "running", worker_runtime_ids: [], workers: [] } }),
+    item(8, "native_worker_updated", { lifecycle: null }),
+  ];
+  const assistant = projectControlRunMessages(items, "run-1").at(-1);
+  assert.deepEqual(
+    assistant?.streamParts?.map((part) => part.kind === "event" ? [part.label, part.detail, part.status] : []),
+    [
+      ["Ran Bash", "ls -la", "done"],
+      ["Used mcp__milim__google_docs_edit", undefined, "done"],
+      ["Write failed", "denied", "error"],
+    ],
+    "account runtime tools fold into one line each",
+  );
+  assert.equal(assistant?.mediaResults?.[0].media[0].url, "data:image/png;base64,AAAA");
+  assert.equal(completedToolNames(items, "run-1").filter(isGoogleWorkspaceEditTool).length, 1);
+  assert.equal(isGoogleWorkspaceEditTool("google_docs_read"), false);
+  assert.equal(nativeWorkerLifecycles(items, "run-1").length, 1);
+}
+
+{
+  const joined = projectControlRunMessages([
+    item(1, "message", { role: "system", id: "w", content: "Worker Run r finished", workerRunId: "r" }),
+    item(2, "message", { role: "assistant", id: "a", content: "Summary" }),
+  ], "run-1");
+  assert.deepEqual(joined.map((message) => [message.role, message.workerRunId]), [["system", "r"], ["assistant", undefined]]);
+  const proposal = projectControlRunMessages([
+    item(1, "message", { role: "assistant", id: "p", content: "Shall I?", workerRunId: "r" }),
+  ], "run-1");
+  assert.equal(proposal.length, 1, "the reply that proposed a run is not a joined result");
 }

@@ -136,8 +136,8 @@ equal(chatView.includes("reasoningEffortForModel("), false, "chat turns should n
 equal(chatView.includes("setModelReasoningEffort"), false, "the in-chat effort menu should not retune the app-wide default");
 equal(
   (chatView.match(/reasoningEffortForThread\(/g) ?? []).length,
-  3,
-  "sends, compaction, and goal decisions should each resolve effort thread-first",
+  1,
+  "compaction should resolve effort thread-first; Rust resolves it for turns",
 );
 equal(modelPicker.includes("hasReasoningEffortChoices(m)"), true, "model picker should hide auto-only reasoning controls");
 equal(modelPicker.includes("cap !== \"reasoning\" || !hasEffortChoices"), true, "model picker should avoid duplicate reasoning icons");

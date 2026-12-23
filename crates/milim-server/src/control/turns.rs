@@ -40,10 +40,22 @@ impl RunManager {
         command: &ControlCommandV1,
     ) -> Result<ControlCommandResultV1> {
         let thread_id = required_thread_id(command)?.to_string();
-        let payload: TurnSendPayloadV1 =
-            serde_json::from_value(command.payload.clone()).map_err(|error| {
+        let mut payload: TurnSendPayloadV1 = serde_json::from_value(command.payload.clone())
+            .map_err(|error| {
                 Error::InvalidRequest(format!("invalid turn.send payload: {error}"))
             })?;
+        if let Some(run_id) = payload.worker_run_id.as_deref() {
+            if payload.answers_decision.is_some()
+                || payload.review_from_model.is_some()
+                || payload.replace_message_id.is_some()
+            {
+                return Err(Error::InvalidRequest(
+                    "worker_run_id cannot be combined with another kind of turn".into(),
+                ));
+            }
+            payload.text = self.worker_run_results(&state, &thread_id, run_id)?;
+            payload.display_text = Some("Continue with the Worker results".into());
+        }
         if payload.text.trim().is_empty() && payload.attachments.is_empty() {
             return Err(Error::InvalidRequest(
                 "turn.send requires text or at least one attachment".into(),
@@ -121,18 +133,25 @@ impl RunManager {
         let mut config =
             self.resolve_turn_config(&state, &thread, payload.attachments, "sending")?;
         config.plan_mode |= payload.review_from_model.is_some();
+        if payload.worker_run_id.is_some() {
+            config.delegation_policy = "off".into();
+        }
+        if let Some(message_id) = payload.replace_message_id.as_deref() {
+            self.truncate_from_message(&thread_id, message_id)?;
+        }
         let accepted = AcceptedTurnV1 {
             text: payload.text,
             client_message_id: payload.client_message_id,
             display_text: payload.display_text,
             config,
-            append_user: true,
+            append_user: payload.worker_run_id.is_none(),
             mailbox_origin: None,
             mailbox_context: Vec::new(),
             preview_runtime: sanitize_managed_preview_runtime(payload.preview_runtime),
             answers_decision: payload.answers_decision,
             review_from_model: payload.review_from_model,
             unattended: payload.unattended,
+            worker_run_id: payload.worker_run_id,
         };
         if let Some((response, pending)) = answered.as_ref() {
             self.resolve_user_decision(
@@ -281,6 +300,7 @@ impl RunManager {
             answers_decision: None,
             review_from_model: None,
             unattended: false,
+            worker_run_id: None,
         };
         let inbox_id = Uuid::new_v4().to_string();
         self.store.control_put_inbox(&ControlInboxRecord {
@@ -353,7 +373,10 @@ impl RunManager {
             .collect::<Vec<_>>();
         let user_index = messages
             .iter()
-            .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .rposition(|message| {
+                message.get("role").and_then(Value::as_str) == Some("user")
+                    || super::worker_results::joined_worker_run(message).is_some()
+            })
             .ok_or_else(|| Error::InvalidRequest("thread has no user turn to regenerate".into()))?;
         let user = &messages[user_index];
         let text = user
@@ -423,6 +446,9 @@ impl RunManager {
         config.linked_thread_grants = self.freeze_linked_thread_grants(&thread_id)?;
         if let Some(policy) = delegation_policy {
             config.delegation_policy = policy.to_string();
+        } else if user.get("role").and_then(Value::as_str) != Some("user") {
+            // Joined Worker results are answered without delegating again.
+            config.delegation_policy = "off".into();
         }
         if config.agent.is_none() {
             if let Some(agent_id) = thread_agent_id(&thread) {
@@ -448,6 +474,7 @@ impl RunManager {
             answers_decision: None,
             review_from_model,
             unattended: false,
+            worker_run_id: None,
         };
         let run_id = self.start_turn(state, thread_id.clone(), accepted)?;
         let (run_capabilities, native_session_id, revision) =
@@ -729,6 +756,22 @@ impl RunManager {
                     json!({"source": "turn.send"}),
                 )?;
             }
+        }
+        if let Some(worker_run_id) = accepted.worker_run_id.as_ref() {
+            self.persist_message_and_event(
+                &thread_id,
+                &run_id,
+                json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "role": "system",
+                    "content": accepted.text,
+                    "workerRunId": worker_run_id,
+                    "runId": run_id,
+                }),
+                None,
+                "worker_results_joined",
+                json!({ "worker_run_id": worker_run_id }),
+            )?;
         }
         let guard = RunTaskGuard::new(self.clone(), state.clone(), &thread_id, &run_id);
         let manager = self.clone();

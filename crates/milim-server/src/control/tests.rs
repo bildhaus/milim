@@ -2961,6 +2961,7 @@ async fn inbox_steering_requires_the_exact_active_steer_capable_run() {
                 answers_decision: None,
                 review_from_model: None,
                 unattended: false,
+                worker_run_id: None,
             })
             .unwrap(),
             agent_snapshot_json: None,
@@ -3187,6 +3188,7 @@ async fn linked_threads_freeze_reads_and_support_durable_mailbox_waits() {
                 answers_decision: None,
                 review_from_model: None,
                 unattended: false,
+                worker_run_id: None,
             },
             json!({
                 "name": "linked_thread_send",

@@ -106,6 +106,7 @@ impl RunManager {
                     "sandbox_enabled": accepted.config.sandbox,
                     "computer_use_enabled": accepted.config.computer_use,
                     "preview_tools_enabled": false,
+                    "experimental_hashline_patch": super::run_config::hashline_patch_enabled(&self.store),
                     "plan_mode": accepted.config.plan_mode,
                     "delegation_policy": accepted.config.delegation_policy,
                     "worker_model": accepted.config.worker_model,

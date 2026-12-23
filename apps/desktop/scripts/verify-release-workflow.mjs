@@ -61,10 +61,10 @@ for (const needle of [
   "path: apps/desktop/tester-artifacts/release-upgrade",
   "node scripts/generate-release-manifest.mjs",
   "node scripts/verify-release-manifest.mjs",
-  "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
+  pinned("actions/upload-artifact"),
   "release-manifest-${{ matrix.artifact }}",
   "updater-checksums-${{ matrix.artifact }}",
-  "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2",
+  pinned("actions/download-artifact"),
   "node apps/desktop/scripts/merge-release-manifests.mjs release-manifests release-published",
   "milim-windows-x64-portable.exe",
   "milim-macos-universal.dmg",
@@ -221,14 +221,14 @@ for (const needle of [
   "permissions:\n      contents: read",
   checkoutReleaseTagRef,
   "pnpm -C apps/desktop install --frozen-lockfile",
-  "uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
+  pinned("uses: actions/upload-artifact"),
 ]) {
   assertIncludes(runtimeEvidenceJob, needle, "runtime evidence job");
 }
 for (const line of [
   "        run: pnpm -C apps/desktop perf:canonical",
   "          MILIM_PERF_ARTIFACT_DIR: ${{ github.workspace }}/apps/desktop/tester-artifacts/runtime-evidence",
-  "        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
+  pinned("        uses: actions/upload-artifact"),
   "          name: runtime-evidence-windows",
   "          path: apps/desktop/tester-artifacts/runtime-evidence",
   "          if-no-files-found: error",
@@ -242,7 +242,7 @@ assertNotIncludes(runtimeEvidenceJob, "            . -> target", "runtime eviden
 assertBefore(
   runtimeEvidenceJob,
   "pnpm -C apps/desktop perf:canonical",
-  "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0",
+  pinned("actions/upload-artifact"),
   "runtime evidence job",
 );
 
@@ -254,8 +254,15 @@ function matrixRow({ os, args, artifact }) {
   return `- { os: ${os}, args: "${args}", artifact: "${artifact}" }`;
 }
 
+/** An action pinned to a full commit, whichever one: Dependabot moves it. */
+function pinned(action) {
+  const pattern = action.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`${pattern}@[0-9a-f]{40} # v\\d`);
+}
+
 function assertIncludes(text, needle, label) {
-  if (!text.includes(needle)) throw new Error(`${label} must include ${needle}`);
+  const found = needle instanceof RegExp ? needle.test(text) : text.includes(needle);
+  if (!found) throw new Error(`${label} must include ${needle}`);
 }
 
 function assertNotIncludes(text, needle, label) {
@@ -267,15 +274,16 @@ function assertEqual(actual, expected, label) {
 }
 
 function assertLineOccurrences(text, line, count, label) {
-  const actual = text.split(/\r?\n/).filter((candidate) => candidate === line).length;
+  const actual = text.split(/\r?\n/).filter((candidate) => (line instanceof RegExp ? line.test(candidate) : candidate === line)).length;
   if (actual !== count) {
     throw new Error(`${label} must contain ${count} exact line(s) ${line}; found ${actual}`);
   }
 }
 
 function assertBefore(text, first, second, label) {
-  const firstIndex = text.indexOf(first);
-  const secondIndex = text.indexOf(second);
+  const indexOf = (needle) => (needle instanceof RegExp ? text.search(needle) : text.indexOf(needle));
+  const firstIndex = indexOf(first);
+  const secondIndex = indexOf(second);
   if (firstIndex < 0) throw new Error(`${label} must include ${first}`);
   if (secondIndex < 0) throw new Error(`${label} must include ${second}`);
   if (firstIndex >= secondIndex) throw new Error(`${label} must run ${first} before ${second}`);

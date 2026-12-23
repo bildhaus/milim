@@ -1,6 +1,8 @@
 import {
   getControlTimeline,
   streamControlEvents,
+  type AccountNativeWorkerLifecycle,
+  type AgentEvent,
   type ChatAttachment,
   type ChatMessage,
   type ChatStreamPart,
@@ -8,6 +10,8 @@ import {
   type ControlPendingInputV1,
   type ControlQueuedTurnV1,
   type ControlTimelineItemV1,
+  type HarnessEvent,
+  type MediaGenerationResult,
   type WorkspaceCheckpoint,
 } from "../api.js";
 import {
@@ -15,7 +19,14 @@ import {
   discardStreamContent,
   dropTrailingUtf8Bytes,
 } from "./streamParts.js";
-import { contextCompactedPart, providerRetryPart } from "./turnEvents.js";
+import {
+  accountRuntimeToolPart,
+  contextCompactedPart,
+  providerRetryPart,
+  toolCompletedPart,
+  toolErrorMessage,
+  toolStartedPart,
+} from "./turnEvents.js";
 import { hookEventPart } from "./hookEvents.js";
 import { providerErrorFromValue, type ProviderErrorInfo } from "./providerErrors.js";
 import {
@@ -240,29 +251,28 @@ function streamEventName(item: ControlTimelineItemV1): string {
       : item.type;
 }
 
-function eventPart(item: ControlTimelineItemV1): ChatStreamPart | null {
+type AccountToolEvent = Extract<
+  HarnessEvent,
+  { type: "tool_started" | "tool_updated" | "tool_finished" }
+>;
+
+const ACCOUNT_TOOL_EVENTS = new Set(["tool_started", "tool_updated", "tool_finished"]);
+
+/** `toolArguments` are those of the call that a `tool_result` answers. */
+function eventPart(item: ControlTimelineItemV1, toolArguments?: string): ChatStreamPart | null {
   const data = item.data;
   const name = streamEventName(item);
   const callId = streamEventCallId(item);
   if (item.type === "tool_call" || item.type === "tool_start") {
-    return {
-      kind: "event",
-      eventType: "tool",
-      label: name,
-      name,
-      status: "running",
-      callId,
-    };
+    return { ...toolStartedPart(data as unknown as AgentEvent), name, callId };
   }
   if (item.type === "tool_result" || item.type === "tool_end") {
-    return {
-      kind: "event",
-      eventType: "tool",
-      label: name,
-      name,
-      status: data.error ? "error" : "done",
-      callId,
-    };
+    const part = toolCompletedPart({ arguments: toolArguments, ...data } as unknown as AgentEvent);
+    return { ...part, name, callId, status: data.error ? "error" : part.status };
+  }
+  if (ACCOUNT_TOOL_EVENTS.has(item.type)) {
+    const part = accountRuntimeToolPart({ ...data, type: item.type } as unknown as AccountToolEvent);
+    return { ...part, callId: callId ?? name };
   }
   if (item.type === "approval_requested" || item.type === "tool_approval_required") {
     const approvalId =
@@ -394,7 +404,7 @@ function appendStreamEvent(
       }
     }
   }
-  if (part.kind !== "event" || part.eventType !== "tool" || part.status === "running") {
+  if (part.kind !== "event" || part.eventType !== "tool") {
     parts.push(part);
     return;
   }
@@ -410,7 +420,7 @@ function appendStreamEvent(
         ) return index;
       }
     }
-    if (!part.callId) {
+    if (!part.callId && part.status !== "running") {
       for (let index = parts.length - 1; index >= 0; index -= 1) {
         const current = parts[index];
         if (
@@ -448,6 +458,61 @@ export function streamPlaceholderMessageId(runId: string): string {
   return `control-stream-${runId}`;
 }
 
+/** Names of the tools a run has finished successfully, oldest first. */
+export function completedToolNames(
+  items: readonly ControlTimelineItemV1[],
+  runId: string,
+): string[] {
+  return items.flatMap((item) =>
+    item.run_id === runId
+    && (item.type === "tool_finished"
+      ? item.data.status === "completed"
+      : (item.type === "tool_result" || item.type === "tool_end")
+        && !item.data.error
+        && !toolErrorMessage(item.data.result))
+      ? [streamEventName(item)]
+      : [],
+  );
+}
+
+export function isGoogleWorkspaceEditTool(name: string): boolean {
+  return /(?:^|_)google_(?:sheets|docs|slides)_edit$/.test(name);
+}
+
+/** Updates about sub-agents an account runtime started itself, oldest first. */
+export function nativeWorkerLifecycles(
+  items: readonly ControlTimelineItemV1[],
+  runId: string,
+): AccountNativeWorkerLifecycle[] {
+  return items.flatMap((item) => {
+    const lifecycle = item.data.lifecycle as AccountNativeWorkerLifecycle | undefined;
+    return item.run_id === runId
+      && item.type === "native_worker_updated"
+      && Array.isArray(lifecycle?.workers)
+      ? [lifecycle]
+      : [];
+  });
+}
+
+function generatedImage(data: Record<string, unknown>): MediaGenerationResult | null {
+  if (typeof data.id !== "string" || typeof data.url !== "string" || !data.url) return null;
+  return {
+    id: data.id,
+    object: "media.generation",
+    provider_id: "codex",
+    provider: "Codex",
+    provider_kind: "openai_compatible",
+    kind: "image",
+    model: "",
+    status: typeof data.status === "string" && data.status ? data.status : "completed",
+    output: typeof data.revised_prompt === "string" ? data.revised_prompt : undefined,
+    media: [{ url: data.url, kind: "image", mime: "image/png" }],
+    urls: { web: data.url },
+    privacy: { mode: "off", redacted: false, detections: 0, kinds: "" },
+    raw: data,
+  };
+}
+
 /** Fold the authoritative items for one run into its user-visible turns. */
 export function projectControlRunMessages(
   items: ControlTimelineItemV1[],
@@ -477,6 +542,8 @@ export function projectControlRunMessages(
   let streamingReasoning = "";
   let workspaceCheckpoint: WorkspaceCheckpoint | undefined;
   const streamParts: ChatStreamPart[] = [];
+  const images = new Map<string, MediaGenerationResult>();
+  const toolArguments = new Map<string, string>();
   let pendingRetry: { index: number; data: Record<string, unknown> } | null = null;
   const userDecision = userDecisionForRun(items, runId);
   for (const item of items) {
@@ -506,6 +573,10 @@ export function projectControlRunMessages(
     }
     if (item.type === "workspace_checkpoint") {
       workspaceCheckpoint = projectedWorkspaceCheckpoint(data.checkpoint) ?? workspaceCheckpoint;
+    }
+    if (item.type === "image_generated") {
+      const image = generatedImage(data);
+      if (image) images.set(image.id, image);
     }
     if (item.type === "assistant_delta") {
       const text = typeof data.text === "string" ? data.text : "";
@@ -562,7 +633,11 @@ export function projectControlRunMessages(
         });
       }
       if (typeof data.reviewFromModel === "string") message.reviewFromModel = data.reviewFromModel;
-      if (message.role === "user") users.push(message);
+      if (typeof data.workerRunId === "string") message.workerRunId = data.workerRunId;
+      // Joined Worker results open their turn in place of a user message.
+      if (message.role === "user" || (message.role === "system" && message.workerRunId)) {
+        users.push(message);
+      }
       if (message.role === "assistant") {
         if (userDecision) {
           // The card shows the decision; the text fallback is for clients
@@ -588,7 +663,9 @@ export function projectControlRunMessages(
       }
       continue;
     }
-    const part = eventPart(item);
+    const callId = streamEventCallId(item);
+    if (callId && typeof data.arguments === "string") toolArguments.set(callId, data.arguments);
+    const part = eventPart(item, callId ? toolArguments.get(callId) : undefined);
     if (part) appendStreamEvent(streamParts, part);
   }
   const placeholderId = streamPlaceholderMessageId(runId);
@@ -596,7 +673,7 @@ export function projectControlRunMessages(
     !assistant
     && !deletedRoles.has("assistant")
     && !deletedIds.has(placeholderId)
-    && (streamingText || streamingReasoning || streamParts.length)
+    && (streamingText || streamingReasoning || streamParts.length || images.size)
   ) {
     const firstStreamSeq = items.find(
       (item) => item.run_id === runId && item.type === "assistant_delta",
@@ -612,6 +689,7 @@ export function projectControlRunMessages(
     };
   }
   if (assistant) {
+    if (images.size) assistant.mediaResults = [...images.values()];
     // The timeline item keeps undo available when the run failed or stopped
     // after it started changing files.
     if (workspaceCheckpoint) assistant.workspaceCheckpoint = workspaceCheckpoint;

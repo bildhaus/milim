@@ -421,6 +421,7 @@ async fn steering_input_carries_its_image_attachments_to_the_model() {
                 answers_decision: None,
                 review_from_model: None,
                 unattended: false,
+                worker_run_id: None,
             })
             .unwrap(),
             created_at_ms: 1,
@@ -1148,6 +1149,7 @@ async fn turn_messages_follow_the_request_through_steering_and_summaries() {
                 answers_decision: None,
                 review_from_model: None,
                 unattended: false,
+                worker_run_id: None,
             })
             .unwrap(),
             created_at_ms: 1,

@@ -46,10 +46,8 @@ const {
 } = await import("../src/sessions/store.js");
 const {
   DEFAULT_GOAL_SETTINGS,
-  applyGoalDecision,
   goalChipVisible,
   normalizeGoalSettings,
-  parseGoalDecision,
 } = await import("../src/lib/goals.js");
 const {
   approvalWaitDuration,
@@ -61,7 +59,6 @@ const {
   formatThreadMetrics,
   formatThreadMetricsBreakdown,
   latestProviderLimits,
-  responseMetricsForTurn,
   summarizeMilimUsage,
   summarizeResponseMetrics,
   formatUsageCost,
@@ -763,70 +760,11 @@ equal(
   "paused",
   "hydration should convert running goals to paused",
 );
-deepEqual(
-  parseGoalDecision("{bad json"),
-  { status: "blocked", reason: "Goal decision was not valid JSON.", next: "" },
-  "invalid goal decision JSON should block the goal",
-);
-deepEqual(
-  parseGoalDecision(
-    '{"status":"continue","reason":"More work remains.","next":"Do step two."}',
-  ),
-  { status: "continue", reason: "More work remains.", next: "Do step two." },
-  "strict goal decision JSON should parse",
-);
-deepEqual(
-  parseGoalDecision(
-    '```json\n{"status":"complete","reason":"Done.","next":""}\n```',
-  ),
-  { status: "complete", reason: "Done.", next: "" },
-  "fenced goal decision JSON should parse",
-);
-deepEqual(
-  parseGoalDecision(
-    'Decision:\n{"status":"blocked","reason":"Missing {external} input.","next":""}\nThanks.',
-  ),
-  { status: "blocked", reason: "Missing {external} input.", next: "" },
-  "prose-wrapped goal decision JSON should parse",
-);
-deepEqual(
-  parseGoalDecision('{"status":"continue","reason":"unfinished","next":"'),
-  { status: "blocked", reason: "Goal decision was not valid JSON.", next: "" },
-  "incomplete goal decision JSON should block the goal",
-);
-let loopGoal = normalizeGoalSettings({
+const loopGoal = normalizeGoalSettings({
   ...DEFAULT_GOAL_SETTINGS,
   objective: "Loop test",
-  status: "running",
-});
-loopGoal = applyGoalDecision(loopGoal, {
-  status: "continue",
-  reason: "More work remains.",
-  next: "Do step two.",
-});
-equal(
-  loopGoal.status,
-  "running",
-  "continue decision should keep the goal running",
-);
-equal(loopGoal.turns, 1, "continue decision should increment turns");
-loopGoal = applyGoalDecision(loopGoal, {
-  status: "continue",
-  reason: "One more step remains.",
-  next: "Do final step.",
-});
-equal(
-  loopGoal.nextPrompt,
-  "Do final step.",
-  "continue decision should store the next prompt",
-);
-loopGoal = applyGoalDecision(loopGoal, {
   status: "complete",
-  reason: "All criteria satisfied.",
-  next: "",
 });
-equal(loopGoal.status, "complete", "complete decision should stop the loop");
-equal(loopGoal.turns, 3, "complete decision should increment the final turn");
 equal(
   goalChipVisible(
     normalizeGoalSettings({ ...loopGoal, updatedAt: 10, lastSeenAt: null }),
@@ -1275,99 +1213,17 @@ equal(
   0,
   "known free-model pricing should remain a complete zero-cost estimate",
 );
-const freeMetrics = responseMetricsForTurn({
+const freeMetrics = {
   startedAt: 10,
   endedAt: 40,
   model: "openrouter/free",
-  providers: freeProviders,
   usage,
-});
-equal(freeMetrics.costUsd, 0, "free-model response metrics should retain zero cost");
-equal(freeMetrics.costSource, "estimate", "free-model response metrics should retain pricing provenance");
+  costUsd: 0,
+  costSource: "estimate" as const,
+};
 const freeSummary = summarizeResponseMetrics([{ role: "assistant", content: "free", metrics: freeMetrics }]);
 equal(freeSummary.costUsd, 0, "free turns should contribute a zero-dollar total");
 equal(freeSummary.costPartial, undefined, "known free turns should not mark spend as incomplete");
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "openrouter/test",
-    providers: pricedProviders,
-    usage,
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "openrouter/test",
-    provider: "OpenRouter",
-    usage,
-    costUsd: 0.002,
-    costSource: "estimate",
-  },
-  "turn response metrics should derive duration, provider, and estimated cost",
-);
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "openrouter/test",
-    providers: pricedProviders,
-    usage: { ...usage, cost_usd: 0.1745104 },
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "openrouter/test",
-    provider: "OpenRouter",
-    usage: { ...usage, cost_usd: 0.1745104 },
-    costUsd: 0.1745104,
-    costSource: "provider",
-  },
-  "provider-reported usage cost should override the catalog estimate",
-);
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "codex:gpt-5",
-    providers: pricedProviders,
-    codexModel: "gpt-5",
-    usage,
-    costUsd: 0.5,
-    limits: [],
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "codex:gpt-5",
-    provider: "Codex",
-    usage,
-    costUsd: 0.5,
-    costSource: "provider",
-  },
-  "account-runtime turn metrics should use runtime provider and explicit cost only",
-);
-deepEqual(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 40,
-    model: "opencode:opencode/north-mini-code-free",
-    providers: pricedProviders,
-    usage,
-  }),
-  {
-    startedAt: 10,
-    endedAt: 40,
-    durationMs: 30,
-    model: "opencode:opencode/north-mini-code-free",
-    provider: "Local OpenCode CLI",
-    usage,
-  },
-  "OpenCode runtime metrics should retain native provenance without provider pricing",
-);
 equal(
   formatResponseMetrics({
     startedAt: 10,
@@ -1450,17 +1306,6 @@ equal(
   }, 40),
   20,
   "live approval waits should be clamped to the display clock",
-);
-equal(
-  responseMetricsForTurn({
-    startedAt: 10,
-    endedAt: 100,
-    pausedMs: 50,
-    model: "openrouter/test",
-    providers: pricedProviders,
-  }).durationMs,
-  40,
-  "turn duration should exclude approval wait time",
 );
 const usageSummary = summarizeMilimUsage(
   [

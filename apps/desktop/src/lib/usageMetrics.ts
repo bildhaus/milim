@@ -113,13 +113,6 @@ export interface MilimUsageSummary {
   hasUsage: boolean;
 }
 
-export function providerNameForModel(
-  model: string,
-  providers: ProviderInfo[],
-): string | undefined {
-  return providerForModel(model, providers)?.name;
-}
-
 export function estimateResponseCostUsd(
   model: string,
   usage: TokenUsage | undefined,
@@ -141,57 +134,6 @@ export function costSnapshotForAmount(
 ): { costUsd: number; costSource: CostSource } | undefined {
   const costUsd = normalizeCostUsd(amount);
   return costUsd == null ? undefined : { costUsd, costSource: source };
-}
-
-export function responseMetricsForTurn({
-  startedAt,
-  endedAt,
-  pausedMs = 0,
-  model,
-  providers,
-  codexModel,
-  claudeModel,
-  usage,
-  costUsd,
-  costSource,
-  limits,
-}: {
-  startedAt: number;
-  endedAt: number;
-  pausedMs?: number;
-  model: string;
-  providers: ProviderInfo[];
-  codexModel?: string | null;
-  claudeModel?: string | null;
-  usage?: TokenUsage;
-  costUsd?: number;
-  costSource?: CostSource;
-  limits?: ProviderLimitInfo[];
-}): ResponseMetrics {
-  const runtimeProvider = runtimeProviderName(model, { codexModel, claudeModel });
-  const provided = costSnapshotForAmount(
-    costUsd ?? usage?.cost_usd,
-    costSource ?? "provider",
-  );
-  const estimated =
-    !provided && !runtimeProvider
-      ? costSnapshotForAmount(
-          estimateResponseCostUsd(model, usage, providers),
-          "estimate",
-        )
-      : undefined;
-  const snapshot = provided ?? estimated;
-  return {
-    startedAt,
-    endedAt,
-    durationMs: Math.max(0, endedAt - startedAt - pausedMs),
-    model,
-    provider: runtimeProvider ?? providerNameForModel(model, providers),
-    usage,
-    costUsd: snapshot?.costUsd,
-    costSource: snapshot?.costSource,
-    limits: limits?.length ? limits : undefined,
-  };
 }
 
 export function summarizeResponseMetrics(

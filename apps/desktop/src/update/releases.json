@@ -1,4 +1,9 @@
 {
+  "0.2.80": {
+    "version": "0.2.80",
+    "summary": "milim 0.2.80 shows charts and Codex and Claude tool activity in your chats, and runs goals in the background instead of in the window.",
+    "items": []
+  },
   "0.2.79": {
     "version": "0.2.79",
     "summary": "milim 0.2.79 lets you compare model results, queue work across projects, and reuse the best parts of past chats.",

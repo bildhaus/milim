@@ -324,6 +324,7 @@ impl RunManager {
             answers_decision: None,
             review_from_model: None,
             unattended: false,
+            worker_run_id: None,
         };
         // Deliver under the target's thread lock, like a send or steer, so
         // its run cannot finish between the check below and the delivery.

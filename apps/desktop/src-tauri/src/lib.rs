@@ -692,6 +692,27 @@ async fn desktop_tasks(
 }
 
 #[tauri::command]
+async fn desktop_goals(
+    runtime: tauri::State<'_, DesktopServerRuntime>,
+    action: milim_server::control::goals::Action,
+) -> std::result::Result<Value, String> {
+    let runtime = runtime.0.clone();
+    let manager = runtime
+        .control
+        .clone()
+        .ok_or("Desktop control unavailable")?;
+    let state = runtime
+        .mobile_state
+        .clone()
+        .ok_or("Desktop state unavailable")?;
+    // Keep filesystem and SQLite access off the window and async threads.
+    tokio::task::spawn_blocking(move || manager.desktop_goals(state, action))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn mobile_lan_status(runtime: tauri::State<'_, DesktopServerRuntime>) -> MobileLanStatus {
     runtime.0.current_lan_status()
 }
@@ -5218,6 +5239,7 @@ pub fn run() {
             user_sessions_manifest_get,
             user_session_messages_page,
             desktop_tasks,
+            desktop_goals,
             user_session_snapshot,
             user_chat_search,
             user_sessions_set,

@@ -1,8 +1,6 @@
 import { artifactDisposition, artifactPreviewAutoOpenKey, defaultArtifactTargetPath, extractArtifactsFromContent, extractArtifactsFromRunTrace, extractLivePreviewArtifactFromContent, extractLocalhostUrlFromRunTrace, hasPreviewPackageJson, isArtifactBrowserUrl, isFileArtifact, isLocalhostPreviewUrl, isPreviewableArtifact, markdownTableToCsv, normalizeArtifactBrowserUrl, previewRuntimeBrowserUrl, previewRuntimeFiles, resolveArtifactBrowserInput } from "../src/lib/artifacts.js";
 import { artifactOccurrenceKey, artifactRevisionChoiceByOccurrence, artifactRevisionGroups } from "../src/lib/artifactRevisions.js";
 import { buildArtifactPreviewDocument } from "../src/lib/artifactPreview.js";
-import { planModeInstructionMessages, threadArtifactInstructionMessages } from "../src/lib/chatInstructions.js";
-import { skillDiscoveryMessage, skillInstructionMessage } from "../src/lib/skills.js";
 import type { ChatMessage } from "../src/api.js";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -160,15 +158,6 @@ const runtimeCssArtifacts = extractArtifactsFromContent([
 const runtimeCssFiles = previewRuntimeFiles(runtimeCssArtifacts);
 assert(hasPreviewPackageJson(runtimeCssFiles), "runtime files should keep package.json");
 assert(runtimeCssFiles.some((file) => file.path === "src/index.css" && file.content.includes("@tailwind")), "runtime staging should map the anonymous CSS block to the imported CSS path");
-const runtimeContextMessages = threadArtifactInstructionMessages("", [
-  { role: "assistant", content: "", artifacts: runtimeCssArtifacts },
-  { role: "user", content: "you can read src/index.css no?" },
-], "you can read src/index.css no?");
-equal(runtimeContextMessages.length, 2, "runtime troubleshooting turns should include staged preview files");
-equal(runtimeContextMessages[1].role, "system", "runtime preview context should be a system message");
-assert(runtimeContextMessages[1].content.includes("read-only context"), "runtime preview context should describe its scope");
-assert(runtimeContextMessages[1].content.includes("src/index.css"), "runtime preview context should include staged CSS path");
-assert(runtimeContextMessages[1].content.includes("@tailwind"), "runtime preview context should include staged CSS content");
 equal(previewRuntimeBrowserUrl({ status: "installing", url: "http://127.0.0.1:5173/" }), null, "runtime browser URL should wait for running status");
 equal(previewRuntimeBrowserUrl({ status: "running", url: " http://127.0.0.1:5173/ " }), "http://127.0.0.1:5173/", "runtime browser URL should open once running");
 
@@ -596,51 +585,6 @@ const earthPrompt = [
   "show a realistic planet Earth with toggles for atmospheric cloud cover flight traffic day and night and then night mode to show city streets",
   "make sure it loads efficiently on a regular web browser",
 ].join(" ");
-const regularNoFolderTurn = [
-  ...threadArtifactInstructionMessages(""),
-  { role: "user", content: earthPrompt },
-];
-equal(regularNoFolderTurn.length, 2, "regular no-folder artifact requests should receive one system instruction");
-equal(regularNoFolderTurn[0].role, "system", "no-folder artifact instruction should be a system message");
-assert(regularNoFolderTurn[0].content.includes("current chat's artifact panel"), "no-folder instruction should route generated files to chat artifacts");
-assert(regularNoFolderTurn[0].content.includes("```html file=index.html"), "no-folder instruction should teach named fenced HTML artifacts");
-assert(regularNoFolderTurn[0].content.includes("package.json"), "no-folder instruction should require named package.json for runnable apps");
-assert(regularNoFolderTurn[0].content.includes("anonymous tsx blocks"), "no-folder instruction should reject anonymous TSX app output");
-assert(regularNoFolderTurn[0].content.includes("Markdown tables should stay as markdown tables"), "no-folder instruction should keep markdown tables inline by default");
-assert(regularNoFolderTurn[0].content.includes("instead of asking for a folder"), "no-folder instruction should avoid blocking on folder selection for new artifacts");
-equal(regularNoFolderTurn[1].content, earthPrompt, "regression prompt should remain the user turn");
-equal(threadArtifactInstructionMessages("C:\\project").length, 0, "project chats should not receive no-folder artifact instructions");
-
-equal(planModeInstructionMessages(false).length, 0, "inactive plan mode should not inject instructions");
-const planInstruction = planModeInstructionMessages(true)[0];
-equal(planInstruction.role, "system", "plan mode should inject a system instruction");
-assert(planInstruction.content.includes("read-only inspection"), "plan mode should require read-only inspection");
-assert(planInstruction.content.includes("Do not implement"), "plan mode should defer execution");
-
-const skillMessage = skillInstructionMessage([
-  {
-    id: "skill-1",
-    name: "code-review",
-    description: "Use when reviewing diffs",
-    instructions: "List findings first.",
-    enabled: true,
-    source_kind: "manual",
-  },
-  {
-    id: "skill-2",
-    name: "disabled",
-    description: "",
-    instructions: "Do not include me.",
-    enabled: false,
-    source_kind: "manual",
-  },
-]);
-assert(skillMessage, "enabled skills should create a system message");
-equal(skillMessage.role, "system", "skill instructions should be injected as system context");
-assert(skillMessage.content.includes("code-review"), "skill name should be included");
-assert(skillMessage.content.includes("List findings first."), "skill instructions should be included");
-assert(!skillMessage.content.includes("Do not include me."), "disabled skills should not be included");
-equal(skillInstructionMessage([]), null, "empty skill selection should not create a system message");
 
 const lazySkill = {
   id: "lazy-skill",
@@ -650,21 +594,7 @@ const lazySkill = {
   enabled: true,
   source_kind: "manual",
 };
-const lazySkillMessage = skillDiscoveryMessage([lazySkill], []);
-assert(lazySkillMessage, "automatic skills should create discovery metadata");
-assert(lazySkillMessage.content.includes("load_skill"), "automatic skills should explain lazy loading");
-assert(lazySkillMessage.content.includes("..."), "long skill descriptions should be compacted");
-assert(!lazySkillMessage.content.includes(lazySkill.instructions), "automatic skills should omit full instructions");
-const explicitSkillMessage = skillDiscoveryMessage([lazySkill], [lazySkill.id]);
-assert(explicitSkillMessage?.content.includes(lazySkill.instructions), "explicit skills should keep their full instructions");
 
 const oversizedBody = "x".repeat(12_100);
-const wholeSkillMessage = skillInstructionMessage([
-  { ...lazySkill, id: "large", instructions: oversizedBody },
-  { ...lazySkill, id: "later", name: "Later Skill", instructions: "must be omitted whole" },
-]);
-assert(wholeSkillMessage?.content.includes(oversizedBody), "the first selected skill should never be sliced");
-assert(!wholeSkillMessage?.content.includes("must be omitted whole"), "later skills should be omitted rather than sliced");
-assert(wholeSkillMessage?.content.includes("1 additional skill omitted"), "whole-skill omission should be visible");
 
 export {};
