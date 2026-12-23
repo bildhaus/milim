@@ -3128,7 +3128,8 @@ mod tests {
             AgentRunConfig {
                 approval_broker: Some(broker.clone()),
                 limits: AgentRunLimits {
-                    max_duration: Some(Duration::from_millis(100)),
+                    // Wide enough that a busy machine reaches the call in time.
+                    max_duration: Some(Duration::from_secs(1)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3143,7 +3144,7 @@ mod tests {
                     // A person answers well after the run time limit.
                     let broker = broker.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        tokio::time::sleep(Duration::from_millis(1_200)).await;
                         broker.resolve(&approval_id, true);
                     });
                 }
@@ -3418,7 +3419,7 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(ExclusiveDelayTool {
             name: "slow",
-            delay: Duration::from_millis(150),
+            delay: Duration::from_millis(1_200),
         }));
         registry.register(Arc::new(ExclusiveDelayTool {
             name: "fast",
@@ -3435,7 +3436,8 @@ mod tests {
             None,
             AgentRunConfig {
                 limits: AgentRunLimits {
-                    max_duration: Some(Duration::from_millis(100)),
+                    // Wide enough that a busy machine reaches the call in time.
+                    max_duration: Some(Duration::from_secs(1)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -6746,7 +6748,7 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(ExclusiveDelayTool {
             name: "slow",
-            delay: Duration::from_millis(150),
+            delay: Duration::from_millis(1_200),
         }));
         registry.register(Arc::new(OverlapProbe {
             active: Arc::new(AtomicUsize::new(0)),
@@ -6761,7 +6763,8 @@ mod tests {
             vec![ChatMessage::text("user", "go")],
             AgentRunConfig {
                 limits: AgentRunLimits {
-                    max_duration: Some(Duration::from_millis(100)),
+                    // Wide enough that a busy machine reaches the call in time.
+                    max_duration: Some(Duration::from_secs(1)),
                     ..Default::default()
                 },
                 ..Default::default()
