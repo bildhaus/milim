@@ -165,10 +165,10 @@ agent.
 ## Integration evals
 
 The Desktop integration workflow (`.github/workflows/nightly.yml`) runs on pushes to `main` and manual dispatch, with no daily schedule. Its `desktop-macos-launch` job builds the
-real Tauri debug binary and runs the control smoke. After that it launches a
-fresh instance of the same binary (new `MILIM_HOME`) and runs a small, cheap
-task subset with `run.mjs` over the control file, but only when both of these
-are configured in the repository settings:
+real Tauri debug binary and runs the control smoke. On manual dispatch it then
+launches a fresh instance of the same binary (new `MILIM_HOME`) and runs a
+small, cheap task subset with `run.mjs` over the control file, but only when
+both of these are configured in the repository settings:
 
 | Setting | Kind | Meaning |
 |---|---|---|
@@ -197,12 +197,10 @@ accepts a `repeat` input and never runs on pull requests.
 
 ### Regression gate
 
-`.github/workflows/eval-gate.yml` runs on pull requests that touch the agent
-harness (`crates/milim-agents`, `crates/milim-tools`, `crates/milim-inference`,
-`crates/milim-core`, `crates/milim-skills`, `crates/milim-mcp-client`,
-`crates/milim-memory`, the server's `agent_prompt.rs`, `providers.rs`,
-`privacy.rs`, `control/`, and agent routes, the desktop host tools,
-`evals/`, and the gate itself) and on manual dispatch. It has two jobs:
+`.github/workflows/eval-gate.yml` runs only when dispatched by hand, so evals
+never run on their own in CI. Run them before a release or after changing the
+agent's prompts, tools, or loop, locally or with this workflow. It has two
+jobs:
 
 - **Eval gate preflight** (Linux, a few seconds) checks that the secret,
   the model variable, and the committed baseline for that model exist (see
@@ -231,8 +229,7 @@ job raises a warning annotation titled "Eval regression gate DID NOT RUN"
 with the reason, writes the same to the job summary, and the `Agent eval
 regression gate` job shows as skipped. A green run of this workflow is
 therefore not an eval pass; only a successful `Agent eval regression gate`
-job is. Pull requests from forks (which get no secrets) skip both jobs.
-The workflow is not a required check. Three samples per side is the smallest
+job is. Three samples per side is the smallest
 setting where one task can regress significantly (3/3 to 0/3); for a
 finer signal raise both the baseline's and the gate's repeat.
 

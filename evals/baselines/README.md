@@ -1,6 +1,6 @@
 # Eval baselines
 
-Committed `run.mjs` result files that the pull-request regression gate
+Committed `run.mjs` result files that the manual regression gate
 (`.github/workflows/eval-gate.yml`, see "Regression gate" in
 `evals/README.md`) compares against. Unlike `evals/results/`, this directory
 is tracked by git.

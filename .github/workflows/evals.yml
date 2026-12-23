@@ -3,9 +3,9 @@
 # the Vite dev server) through /control/v1, so it needs a self-hosted runner
 # where that app is already running and paired under Settings > Mobile.
 # GitHub-hosted runners have neither the app nor a model; the Desktop
-# integration workflow (nightly.yml: pushes to main and manual dispatch, no
-# schedule) and the pull-request regression gate (eval-gate.yml) instead
-# launch the debug binary themselves for a small task subset.
+# integration workflow (nightly.yml) and the regression gate (eval-gate.yml),
+# when dispatched by hand, instead launch the debug binary themselves for a
+# small task subset.
 #
 # The runner machine must provide MILIM_CONTROL_URL and MILIM_DEVICE_KEY (or
 # MILIM_E2E_CONTROL_FILE for a debug build) in its own environment, for

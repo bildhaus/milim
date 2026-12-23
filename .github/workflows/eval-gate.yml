@@ -1,41 +1,20 @@
-# Agent-quality regression gate (evals/README.md, "Regression gate"). On a
-# pull request that touches the agent harness, this runs a small task subset
-# with --repeat 3 against a fresh headless launch of the real Tauri debug
-# binary (the same build and launch as the Desktop integration workflow's
-# eval subset) and compares it with the committed baseline for the same
-# model, evals/baselines/<model id with every character outside
-# [A-Za-z0-9._-] replaced by _>.json, using compare.mjs --fail-on-regression.
+# Agent-quality regression gate (evals/README.md, "Regression gate"), on
+# demand. It runs a small task subset with --repeat 3 against a fresh headless
+# launch of the real Tauri debug binary (the same build and launch as the
+# Desktop integration workflow's eval subset) and compares it with the
+# committed baseline for the same model, evals/baselines/<model id with every
+# character outside [A-Za-z0-9._-] replaced by _>.json, using
+# compare.mjs --fail-on-regression.
 #
 # The gate cannot run without the MILIM_EVAL_PROVIDER_KEY secret, the model
 # variable, and the baseline file. When one is missing, the `Eval gate
 # preflight` job says so with a warning annotation and a job summary, and
 # the `Agent eval regression gate` job is reported as skipped. A green run
 # of this workflow therefore does not mean evals passed: only a successful
-# `Agent eval regression gate` job does. Pull requests from forks get no
-# secrets and never run it. This workflow is not a required check.
+# `Agent eval regression gate` job does.
 name: Eval regression gate
 
 on:
-  pull_request:
-    paths:
-      - crates/milim-agents/**
-      - crates/milim-server/src/agent_prompt.rs
-      - crates/milim-server/src/providers.rs
-      - crates/milim-server/src/privacy.rs
-      - crates/milim-server/src/control/**
-      - crates/milim-server/src/routes/agents/**
-      - crates/milim-server/src/routes/agents.rs
-      - apps/desktop/src-tauri/src/host_tools/**
-      - apps/desktop/src-tauri/src/host_tools.rs
-      - crates/milim-tools/**
-      - crates/milim-inference/**
-      - crates/milim-core/**
-      - crates/milim-skills/**
-      - crates/milim-mcp-client/**
-      - crates/milim-memory/**
-      - evals/**
-      - .github/workflows/eval-gate.yml
-      - .github/actions/desktop-debug-build/**
   workflow_dispatch:
 
 permissions:
@@ -45,7 +24,7 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: eval-gate-${{ github.event.pull_request.number || github.ref }}
+  group: eval-gate-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -53,7 +32,6 @@ jobs:
   # runner is started for it.
   plan:
     name: Eval gate preflight
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:

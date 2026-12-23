@@ -1,6 +1,6 @@
 # Runs the Windows WebView2 suites that are too slow for every pull request,
 # plus a macOS debug build and /control/v1 smoke of the real desktop binary,
-# and, when a provider key is configured, a small agent-eval subset on it.
+# and, on manual dispatch only, a small agent-eval subset on it.
 name: Desktop integration
 
 on:
@@ -247,14 +247,15 @@ jobs:
           fi
           echo "macOS debug binary passed the control smoke"
       # Agent evals (evals/README.md) on a small, cheap task subset, against
-      # a fresh launch of the same real Tauri debug binary. They run only when
-      # the MILIM_EVAL_PROVIDER_KEY secret and MILIM_EVAL_MODEL variable are
-      # set. evals/ci/headless-evals.sh gives the key only to the app, through
-      # its OpenAI-compatible fallback backend (MILIM_REMOTE_BASE_URL /
-      # MILIM_REMOTE_API_KEY), which model-run shell commands never inherit;
-      # the runner never sees it.
+      # a fresh launch of the same real Tauri debug binary. They run only on
+      # manual dispatch, when the MILIM_EVAL_PROVIDER_KEY secret and
+      # MILIM_EVAL_MODEL variable are set. evals/ci/headless-evals.sh gives the
+      # key only to the app, through its OpenAI-compatible fallback backend
+      # (MILIM_REMOTE_BASE_URL / MILIM_REMOTE_API_KEY), which model-run shell
+      # commands never inherit; the runner never sees it.
       - name: Agent evals (integration subset)
         id: evals
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         timeout-minutes: 45
         env:
