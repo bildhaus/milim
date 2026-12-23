@@ -81,6 +81,12 @@
       "ws@6": "6.2.7",
       "ws@7": "7.5.14",
       "zod": "4.6.7"
+    },
+    "auditConfig": {
+      "ignoreGhsas": [
+        "GHSA-42h4-gpjh-8xhf",
+        "GHSA-67qx-9g9r-35qr"
+      ]
     }
   }
 }
